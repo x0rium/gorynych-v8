@@ -88,7 +88,10 @@ $(BUILD)/test3-delta: engine/test3_delta.c engine/hydra_model.c engine/hydra_mod
 $(BUILD)/bench-solr: engine/bench_solr.c engine/hydra_model.c engine/hydra_model.h | $(BUILD)
 	$(CC) $(CFLAGS) -Iengine -DACCELERATE_NEW_LAPACK engine/bench_solr.c engine/hydra_model.c -framework Accelerate $(LDFLAGS) -o $@
 
-engine: $(BUILD)/hydra-train $(BUILD)/hydra-gen $(BUILD)/showdown-4m $(BUILD)/research-345 $(BUILD)/research-abc $(BUILD)/hydra-omega $(BUILD)/test3-delta $(BUILD)/bench-solr
+$(BUILD)/bench-breakthrough: engine/bench_breakthrough.c engine/hydra_model.c engine/hydra_model.h | $(BUILD)
+	$(CC) $(CFLAGS) -Iengine -DACCELERATE_NEW_LAPACK engine/bench_breakthrough.c engine/hydra_model.c -framework Accelerate $(LDFLAGS) -o $@
+
+engine: $(BUILD)/hydra-train $(BUILD)/hydra-gen $(BUILD)/showdown-4m $(BUILD)/research-345 $(BUILD)/research-abc $(BUILD)/hydra-omega $(BUILD)/test3-delta $(BUILD)/bench-solr $(BUILD)/bench-breakthrough
 
 self-test: $(BUILD)/showdown-4m
 	./$(BUILD)/showdown-4m --self-test-only

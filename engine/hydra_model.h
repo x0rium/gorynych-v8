@@ -18,6 +18,7 @@
 #define HYDRA_KAN_FWHT_PADE  4 /* Zero-matrix Fast Walsh-Hadamard (ODO) + 4 Padé curves per expert */
 #define HYDRA_KAN_FWHT2_PADE 5 /* Zero-matrix 2-Stage Butterfly FWHT (5 diagonals) + 4 Padé curves */
 #define HYDRA_KAN_SOLR_PADE  6 /* Structured Orthogonal (FWHT-ODO) + Low-Rank-r (exp_h) + Padé (SOLR) */
+#define HYDRA_KAN_DYN_PADE   7 /* 2-Stage Butterfly FWHT + Context-Controlled Dynamic-Pole Padé (6 diagonals) */
 #define HYDRA_KAN_GROUPS     4 /* Rational groups per expert */
 #define HYDRA_PADE_COEFFS    6 /* [a0, a1, a2, a3, b1, b2] */
 
@@ -53,8 +54,14 @@ typedef struct {
     int gla_multiscale;
     /* Experiment C: Pure translation-invariant streaming (skip learned pos_emb) */
     int no_pos_emb;
-    /* Test 3: Gated Delta-Rule associative erasure S_t = a*S_{t-1} + b_t*k_hat*(v_t - a*S_{t-1}^T*k_hat)^T */
+    /* Test 3 / Breakthrough #1:
+     *   0 = Additive Normalized GLA
+     *   1 = Positive Gated Delta-Rule beta in (0, 1)
+     *   2 = Householder Gated Delta-Rule beta in (0, 2) with positive keys
+     *   3 = Full-Sphere Householder Delta-Rule beta in (0, 2) with signed Padé/SiLU keys in S^(HD-1) */
     int gla_delta;
+    /* Breakthrough #2: Implicit Padé (1,1) rational residual integrator across depth/ticks */
+    int implicit_pade_res;
 } HydraConfig;
 
 /* Per-layer offsets inside flat float weight buffer */
@@ -77,6 +84,7 @@ typedef struct {
     size_t kan;      /* E * KAN_GROUPS * 6 (GR-KAN Padé coeffs, 0 if not GR-KAN) */
     size_t gw1;      /* GPU_H * D */
     size_t gw2;      /* D * GPU_H */
+    size_t imp_res;  /* D (Implicit Padé (1,1) residual contraction logits, 0 if implicit_pade_res==0) */
     size_t total;
 } HydraLayerLayout;
 
@@ -155,6 +163,7 @@ typedef struct {
     float *moe_pre;  /* [L, T, 2, EH] */
     float *gpu_pre;    /* [n_exec, T, GPU_H] */
     float *gpu_act;    /* [n_exec, T, GPU_H] */
+    float *res_raw;    /* [n_exec, T, D] raw pre-contraction x_in + dx (NULL if implicit_pade_res==0) */
     float *pass_prev;  /* [(n_loops - 1), T, D] raw previous-pass output before cross-pass gate */
     float *lnf_out;    /* [T, D] */
     float *lnf_inv;  /* [T] */

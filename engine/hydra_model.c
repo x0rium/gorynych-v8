@@ -59,14 +59,52 @@ static inline float pade_gla_phi_bwd_(float x, float d_phi, const float *c, floa
     return pade_bwd_(x, 2.0f * f * d_phi, c, dc);
 }
 
+/* Context-Controlled Dynamic-Pole Padé: q = b1*x + b2*x^2 + g(context) */
+static inline float dyn_pade_fwd_(float x, float g, const float *c) {
+    float x2 = x * x, x3 = x2 * x;
+    float P = c[0] + c[1] * x + c[2] * x2 + c[3] * x3;
+    float q = c[4] * x + c[5] * x2 + g;
+    return P / (1.0f + sqrtf(q * q + 1e-4f));
+}
+
+static inline float dyn_pade_bwd_(float x, float g, float dy, const float *c, float *dc, float *dg_out) {
+    float x2 = x * x, x3 = x2 * x;
+    float P = c[0] + c[1] * x + c[2] * x2 + c[3] * x3;
+    float q = c[4] * x + c[5] * x2 + g;
+    float r = sqrtf(q * q + 1e-4f);
+    float D = 1.0f + r;
+    float inv_D = 1.0f / D;
+    float y = P * inv_D;
+    float dP = dy * inv_D;
+    float dD = -dy * y * inv_D;
+    float dq = dD * (q / r);
+    dc[0] += dP; dc[1] += dP * x; dc[2] += dP * x2; dc[3] += dP * x3;
+    dc[4] += dq * x; dc[5] += dq * x2;
+    *dg_out = dq;
+    return dP * (c[1] + 2.0f * c[2] * x + 3.0f * c[3] * x2) + dq * (c[4] + 2.0f * c[5] * x);
+}
+
+/* Delta-Rule feature map selector (gla_delta==3 -> full signed sphere S^(HD-1), else positive orthant) */
+static inline float delta_feat_fwd_(float x, int gla_delta, const float *gk_h) {
+    if (gla_delta == 3) return gk_h ? pade_fwd_(x, gk_h) : silu_(x);
+    return gk_h ? pade_gla_phi_fwd_(x, gk_h) : phi_(x);
+}
+
+static inline float delta_feat_bwd_(float x, float dy, int gla_delta, const float *gk_h, float *dgk_h) {
+    if (gla_delta == 3) return gk_h ? pade_bwd_(x, dy, gk_h, dgk_h) : (dy * silu_g_(x));
+    return gk_h ? pade_gla_phi_bwd_(x, dy, gk_h, dgk_h) : (dy * phi_g_(x));
+}
+
 static inline int is_fwht_mode_(int kan_mode) {
     return (kan_mode == HYDRA_KAN_FWHT_RELU2) || (kan_mode == HYDRA_KAN_FWHT_PADE) ||
-           (kan_mode == HYDRA_KAN_FWHT2_PADE) || (kan_mode == HYDRA_KAN_SOLR_PADE);
+           (kan_mode == HYDRA_KAN_FWHT2_PADE) || (kan_mode == HYDRA_KAN_SOLR_PADE) ||
+           (kan_mode == HYDRA_KAN_DYN_PADE);
 }
 
 static inline int has_pade_experts_(int kan_mode) {
     return (kan_mode == HYDRA_KAN_GR_PADE) || (kan_mode == HYDRA_KAN_FWHT_PADE) ||
-           (kan_mode == HYDRA_KAN_FWHT2_PADE) || (kan_mode == HYDRA_KAN_SOLR_PADE);
+           (kan_mode == HYDRA_KAN_FWHT2_PADE) || (kan_mode == HYDRA_KAN_SOLR_PADE) ||
+           (kan_mode == HYDRA_KAN_DYN_PADE);
 }
 
 static inline size_t moe_pre_dim_(HydraConfig c) {
@@ -297,8 +335,9 @@ HydraConfig hydra_default_config(void) {
     c.gla_kan          = 0;
     c.kan_diverse_init = 0;
     c.gla_multiscale   = 0;
-    c.no_pos_emb       = 0;
-    c.gla_delta        = 0;
+    c.no_pos_emb        = 0;
+    c.gla_delta         = 0;
+    c.implicit_pade_res = 0;
     return c;
 }
 
@@ -396,6 +435,10 @@ static HydraLayerLayout compute_layer_layout(HydraConfig c) {
         off += E * 3 * D;
         l.ew1 = off; off += E * EH * D;
         l.ew2 = off; off += E * D * EH;
+    } else if (c.kan_mode == HYDRA_KAN_DYN_PADE) {
+        /* Zero dense matrices: 2-stage Butterfly FWHT + Dynamic-Pole diagonal (6 diagonals: s1,s4,s2,s5,s3,s_g) */
+        l.ew1 = off; off += E * 6 * D;
+        l.ew2 = off;
     } else if (c.kan_mode == HYDRA_KAN_FWHT2_PADE) {
         /* Zero dense matrices: 2-stage Butterfly FWHT (5 diagonals s1,s4,s2,s5,s3) */
         l.ew1 = off; off += E * 5 * D;
@@ -408,10 +451,11 @@ static HydraLayerLayout compute_layer_layout(HydraConfig c) {
         l.ew1 = off; off += E * EH * IN_E;
         l.ew2 = off; off += E * D * EH;
     }
-    l.kan    = off; off += has_pade_experts_(c.kan_mode) ? (E * HYDRA_KAN_GROUPS * HYDRA_PADE_COEFFS) : 0;
-    l.gw1    = off; off += GH * D;
-    l.gw2    = off; off += D * GH;
-    l.total  = off;
+    l.kan     = off; off += has_pade_experts_(c.kan_mode) ? (E * HYDRA_KAN_GROUPS * HYDRA_PADE_COEFFS) : 0;
+    l.gw1     = off; off += GH * D;
+    l.gw2     = off; off += D * GH;
+    l.imp_res = off; off += c.implicit_pade_res ? D : 0;
+    l.total   = off;
     return l;
 }
 
@@ -473,15 +517,18 @@ HydraModel *hydra_model_create(HydraConfig cfg, uint32_t seed) {
             }
         }
         if (cfg.gla_kan) {
-            /* Smooth positive Padé kernel init: F(0)=1 -> phi(0)=1.001, matching ELU+1 */
-            static const float PADE_GLA_INIT[6] = { 1.0f, 0.50f, 0.10f, 0.02f, 0.0f, 0.10f };
+            /* Signed odd Padé for Full-Sphere Householder (gla_delta==3), else positive Padé matching ELU+1 */
+            static const float PADE_GLA_POS_INIT[6]    = { 1.0f, 0.50f, 0.10f, 0.02f, 0.0f, 0.10f };
+            static const float PADE_GLA_SIGNED_INIT[6] = { 0.0f, 1.00f, 0.00f, 0.08f, 0.0f, 0.10f };
+            const float *src_g = (cfg.gla_delta == 3) ? PADE_GLA_SIGNED_INIT : PADE_GLA_POS_INIT;
             for (int h = 0; h < cfg.n_heads; h++) {
-                memcpy(lw + ly.gla_kan + (size_t)h * HYDRA_PADE_COEFFS, PADE_GLA_INIT, sizeof(PADE_GLA_INIT));
+                memcpy(lw + ly.gla_kan + (size_t)h * HYDRA_PADE_COEFFS, src_g, HYDRA_PADE_COEFFS * sizeof(float));
             }
         }
         if (cfg.gla_delta) {
             for (size_t i = 0; i < (size_t)cfg.n_heads * D; i++) lw[ly.w_beta + i] = rand_unif(&st) * s_d * 0.25f;
-            for (int h = 0; h < cfg.n_heads; h++) lw[ly.b_beta + h] = -1.0f; /* sigm(-1) ~ 0.27 */
+            float b0 = (cfg.gla_delta >= 2) ? -0.5f : -1.0f; /* Householder: 2*sigm(-0.5)~0.75; Pos: sigm(-1)~0.27 */
+            for (int h = 0; h < cfg.n_heads; h++) lw[ly.b_beta + h] = b0;
         }
         size_t IN_E = (cfg.kan_mode == HYDRA_KAN_CHEBY3) ? (3 * D) : D;
         float s_e1 = 1.0f / sqrtf((float)IN_E);
@@ -502,6 +549,21 @@ HydraModel *hydra_model_create(HydraConfig cfg, uint32_t seed) {
             for (size_t i = 0; i < (size_t)cfg.n_experts * cfg.exp_h * D; i++) lw[ly.ew1 + i] = rand_unif(&st) * s_d;
             float s_e2 = (1.0f / sqrtf((float)(cfg.exp_h * 4))) * s_res;
             for (size_t i = 0; i < (size_t)cfg.n_experts * D * cfg.exp_h; i++) lw[ly.ew2 + i] = rand_unif(&st) * s_e2;
+        } else if (cfg.kan_mode == HYDRA_KAN_DYN_PADE) {
+            /* 2-stage Butterfly FWHT + Dynamic-Pole diagonal s_g (6 diagonals: s1,s4,s2,s5,s3,s_g) */
+            for (int e = 0; e < cfg.n_experts; e++) {
+                float *base_d = lw + ly.ew1 + (size_t)e * 6 * D;
+                float *s1 = base_d, *s4 = base_d + D, *s2 = base_d + 2 * D, *s5 = base_d + 3 * D, *s3 = base_d + 4 * D, *sg = base_d + 5 * D;
+                for (size_t d = 0; d < D; d++) {
+                    float u1 = rand_unif(&st), u4 = rand_unif(&st), u2 = rand_unif(&st), u5 = rand_unif(&st);
+                    s1[d] = (u1 >= 0.0f ? 1.0f : -1.0f) * (0.9f + 0.2f * fabsf(u1));
+                    s4[d] = (u4 >= 0.0f ? 1.0f : -1.0f) * (0.9f + 0.2f * fabsf(u4));
+                    s2[d] = (u2 >= 0.0f ? 1.0f : -1.0f) * (0.9f + 0.2f * fabsf(u2));
+                    s5[d] = (u5 >= 0.0f ? 1.0f : -1.0f) * (0.9f + 0.2f * fabsf(u5));
+                    s3[d] = rand_unif(&st) * 0.35f * s_res;
+                    sg[d] = rand_unif(&st) * 0.25f; /* gentle initial dynamic pole shift */
+                }
+            }
         } else if (cfg.kan_mode == HYDRA_KAN_FWHT2_PADE) {
             /* 2-stage Butterfly FWHT: s1, s4, s2, s5 Rademacher +/-1 isometric + residual-scaled s3 */
             for (int e = 0; e < cfg.n_experts; e++) {
@@ -556,6 +618,9 @@ HydraModel *hydra_model_create(HydraConfig cfg, uint32_t seed) {
             for (size_t i = 0; i < (size_t)cfg.gpu_h * D; i++) lw[ly.gw1 + i] = rand_unif(&st) * s_d;
             float s_g2 = (1.0f / sqrtf((float)(cfg.gpu_h * 4))) * s_res;
             for (size_t i = 0; i < D * (size_t)cfg.gpu_h; i++) lw[ly.gw2 + i] = rand_unif(&st) * s_g2;
+        }
+        if (cfg.implicit_pade_res) {
+            for (size_t d = 0; d < D; d++) lw[ly.imp_res + d] = -2.0f; /* c_d = 0.25 * sigm(-2) ~ 0.030 */
         }
     }
 
@@ -778,6 +843,7 @@ HydraActs *hydra_acts_create(HydraConfig cfg) {
     a->moe_pre   = (float *)calloc(NE * T * 2 * moe_h, sizeof(float));
     a->gpu_pre   = GH ? (float *)calloc(NE * T * GH, sizeof(float)) : NULL;
     a->gpu_act   = GH ? (float *)calloc(NE * T * GH, sizeof(float)) : NULL;
+    a->res_raw   = cfg.implicit_pade_res ? (float *)calloc(NE * T * D, sizeof(float)) : NULL;
     a->pass_prev = (float *)calloc(NG * T * D, sizeof(float));
     a->lnf_out   = (float *)calloc(T * D, sizeof(float));
     a->lnf_inv   = (float *)calloc(T, sizeof(float));
@@ -798,7 +864,7 @@ void hydra_acts_free(HydraActs *a) {
     free(a->attn_p);
     free(a->C); free(a->mid); free(a->xm); free(a->inv2);
     free(a->top_idx); free(a->top_w); free(a->moe_pre);
-    free(a->gpu_pre); free(a->gpu_act); free(a->pass_prev);
+    free(a->gpu_pre); free(a->gpu_act); free(a->res_raw); free(a->pass_prev);
     free(a->lnf_out); free(a->lnf_inv); free(a->logits);
     free(a->bwd_tmp);
     free(a);
@@ -951,9 +1017,10 @@ static double hydra_forward_backward_f64(
             const float *dec = lw + ly.decay;
             const float *gkan_l = c.gla_kan ? (lw + ly.gla_kan) : NULL;
             if (c.gla_delta) {
-                /* Multi-Scale Gated Delta-Rule with L2-normalized Padé/ELU keys & data-dependent beta_t */
+                /* Multi-Scale Gated Delta-Rule: gla_delta=1 -> beta in (0,1); >=2 -> Householder beta in (0,2); ==3 -> Signed Sphere */
                 const float *w_beta = lw + ly.w_beta;
                 const float *b_beta = lw + ly.b_beta;
+                const float beta_scale = (c.gla_delta >= 2) ? 2.0f : 1.0f;
                 for (int h = 0; h < H; h++) {
                     int ho = h * HD;
                     float ah = sigm_(dec[h]);
@@ -977,14 +1044,14 @@ static double hydra_forward_backward_f64(
                             const float *qrow = Q    + (size_t)t * D + ho;
                             const float *krow = K    + (size_t)t * D + ho;
                             const float *vrow = Vbuf + (size_t)t * D + ho;
-                            float bt = sigm_(dot_f32_neon(wb_h, xct, D) + bb_h);
+                            float bt = beta_scale * sigm_(dot_f32_neon(wb_h, xct, D) + bb_h);
                             Dh_base[t] = bt;
 
                             float fq[64], fk[64], vp[64], del[64];
                             float nq2 = 1e-8f, nk2 = 1e-8f;
                             for (int d = 0; d < HD; d++) {
-                                float qv = gk_h ? pade_gla_phi_fwd_(qrow[d], gk_h) : phi_(qrow[d]);
-                                float kv = gk_h ? pade_gla_phi_fwd_(krow[d], gk_h) : phi_(krow[d]);
+                                float qv = delta_feat_fwd_(qrow[d], c.gla_delta, gk_h);
+                                float kv = delta_feat_fwd_(krow[d], c.gla_delta, gk_h);
                                 fq[d] = qv; nq2 += qv * qv;
                                 fk[d] = kv; nk2 += kv * kv;
                             }
@@ -1197,6 +1264,38 @@ static double hydra_forward_backward_f64(
                     }
                 }
             }
+        } else if (c.kan_mode == HYDRA_KAN_DYN_PADE) {
+            /* Zero-Matrix 2-Stage Butterfly FWHT + Context-Controlled Dynamic-Pole Padé (6 diagonals) */
+            const int g_sz = D / HYDRA_KAN_GROUPS;
+            const float *kan_l = lw + ly.kan;
+            float ubuf[512], zbuf[512], pbuf[512], hbuf[512];
+            for (int t = 0; t < T; t++) {
+                const float *xmt = xm + (size_t)t * D;
+                float *xnt_out = x_next + (size_t)t * D;
+                for (int k = 0; k < 2; k++) {
+                    int tk = t * 2 + k;
+                    int e = tidx[tk];
+                    float ew = tw[tk];
+                    const float *base_d = ew1 + (size_t)e * 6 * D;
+                    const float *s1 = base_d, *s4 = base_d + D, *s2 = base_d + 2 * D,
+                                *s5 = base_d + 3 * D, *s3 = base_d + 4 * D, *sg = base_d + 5 * D;
+                    const float *kane = kan_l + (size_t)e * HYDRA_KAN_GROUPS * HYDRA_PADE_COEFFS;
+                    for (int d = 0; d < D; d++) ubuf[d] = s1[d] * xmt[d];
+                    fwht_inplace(ubuf, D);
+                    for (int d = 0; d < D; d++) zbuf[d] = s4[d] * ubuf[d];
+                    fwht_inplace(zbuf, D);
+                    memcpy(mpre + (size_t)tk * D, zbuf, (size_t)D * sizeof(float));
+                    for (int d = 0; d < D; d++) {
+                        float g_ctx = sg[d] * ubuf[d];
+                        float a_v = dyn_pade_fwd_(zbuf[d], g_ctx, kane + (size_t)(d / g_sz) * HYDRA_PADE_COEFFS);
+                        pbuf[d] = s2[d] * a_v;
+                    }
+                    fwht_inplace(pbuf, D);
+                    for (int d = 0; d < D; d++) hbuf[d] = s5[d] * pbuf[d];
+                    fwht_inplace(hbuf, D);
+                    for (int d = 0; d < D; d++) xnt_out[d] += ew * (s3[d] * hbuf[d]);
+                }
+            }
         } else if (c.kan_mode == HYDRA_KAN_FWHT2_PADE) {
             /* Zero-Matrix 2-Stage Butterfly FWHT (5 diagonals s1,s4,s2,s5,s3) + Padé */
             const int g_sz = D / HYDRA_KAN_GROUPS;
@@ -1338,6 +1437,23 @@ static double hydra_forward_backward_f64(
                 }
             }
         }
+
+        /* Breakthrough #2: Implicit Padé (1,1) Rational Depth Integrator x_out = u / (1 + c_d * sqrt(u^2 + 1e-4)) */
+        if (c.implicit_pade_res) {
+            float *raw_s = a->res_raw + (size_t)s * T * D;
+            memcpy(raw_s, x_next, (size_t)T * D * sizeof(float));
+            const float *ir = lw + ly.imp_res;
+            float cd[512];
+            for (int d = 0; d < D; d++) cd[d] = 0.25f * sigm_(ir[d]);
+            for (int t = 0; t < T; t++) {
+                float *xt = x_next + (size_t)t * D;
+                for (int d = 0; d < D; d++) {
+                    float u = xt[d];
+                    float denom = 1.0f + cd[d] * sqrtf(u * u + 1e-4f);
+                    xt[d] = u / denom;
+                }
+            }
+        }
     }
 
     /* 3. Final RMSNorm + AMX BLAS LM Head + Cross-Entropy Loss */
@@ -1406,6 +1522,32 @@ static double hydra_forward_backward_f64(
         int l = exec_layer_idx(c, s);
         const float *lw  = m->w + m->off_layers + (size_t)l * ly.total;
         float       *dlw = grad_out + m->off_layers + (size_t)l * ly.total;
+
+        /* Backward through Implicit Padé (1,1) Depth Integrator */
+        if (c.implicit_pade_res) {
+            const float *raw_s = a->res_raw + (size_t)s * T * D;
+            const float *ir = lw + ly.imp_res;
+            float *dir = dlw + ly.imp_res;
+            float cd[512], dcd_scale[512];
+            for (int d = 0; d < D; d++) {
+                float sg = sigm_(ir[d]);
+                cd[d] = 0.25f * sg;
+                dcd_scale[d] = 0.25f * sg * (1.0f - sg);
+            }
+            for (int t = 0; t < T; t++) {
+                const float *ut = raw_s + (size_t)t * D;
+                float *dxt = d_x + (size_t)t * D;
+                for (int d = 0; d < D; d++) {
+                    float u = ut[d], dy = dxt[d];
+                    float r = sqrtf(u * u + 1e-4f);
+                    float inv_D = 1.0f / (1.0f + cd[d] * r);
+                    float y = u * inv_D;
+                    float dD = -dy * y * inv_D;
+                    dir[d] += dD * r * dcd_scale[d];
+                    dxt[d] = dy * (1.0f + cd[d] * 1e-4f / r) * (inv_D * inv_D);
+                }
+            }
+        }
 
         const float *x_in = a->x_in + (size_t)s * T * D;
         const float *xn1  = a->xn1  + (size_t)s * T * D;
@@ -1533,6 +1675,74 @@ static double hydra_forward_backward_f64(
                         }
                     }
                     d_ew_all[tk] = rew;
+                }
+            }
+        } else if (c.kan_mode == HYDRA_KAN_DYN_PADE) {
+            /* Exact analytical backward through 2-Stage Butterfly FWHT + Dynamic-Pole Padé */
+            const int g_sz = D / HYDRA_KAN_GROUPS;
+            const float *kan_l = lw + ly.kan;
+            float      *dkan_l = dlw + ly.kan;
+            float ubuf[512], abuf[512], pbuf[512], hbuf[512], dh[512], dp[512], dz[512], du[512], dg_buf[512];
+            for (int t = 0; t < T; t++) {
+                const float *xmt = xm + (size_t)t * D;
+                const float *dot = d_x + (size_t)t * D;
+                float *dxmt = d_xm + (size_t)t * D;
+                for (int k = 0; k < 2; k++) {
+                    int tk = t * 2 + k;
+                    int e = tidx[tk];
+                    float ew = tw[tk];
+                    const float *base_d = ew1 + (size_t)e * 6 * D;
+                    const float *s1 = base_d, *s4 = base_d + D, *s2 = base_d + 2 * D,
+                                *s5 = base_d + 3 * D, *s3 = base_d + 4 * D, *sg = base_d + 5 * D;
+                    float *dbase = dew1 + (size_t)e * 6 * D;
+                    float *ds1 = dbase, *ds4 = dbase + D, *ds2 = dbase + 2 * D,
+                          *ds5 = dbase + 3 * D, *ds3 = dbase + 4 * D, *dsg = dbase + 5 * D;
+                    const float *kane = kan_l + (size_t)e * HYDRA_KAN_GROUPS * HYDRA_PADE_COEFFS;
+                    float *dkane      = dkan_l + (size_t)e * HYDRA_KAN_GROUPS * HYDRA_PADE_COEFFS;
+                    const float *z    = mpre + (size_t)tk * D;
+
+                    for (int d = 0; d < D; d++) ubuf[d] = s1[d] * xmt[d];
+                    fwht_inplace(ubuf, D);
+                    for (int d = 0; d < D; d++) {
+                        float g_ctx = sg[d] * ubuf[d];
+                        abuf[d] = dyn_pade_fwd_(z[d], g_ctx, kane + (size_t)(d / g_sz) * HYDRA_PADE_COEFFS);
+                        pbuf[d] = s2[d] * abuf[d];
+                    }
+                    fwht_inplace(pbuf, D);
+                    for (int d = 0; d < D; d++) hbuf[d] = s5[d] * pbuf[d];
+                    fwht_inplace(hbuf, D);
+
+                    float rew = 0.0f;
+                    for (int d = 0; d < D; d++) {
+                        float dy_r = dot[d];
+                        rew += dy_r * (s3[d] * hbuf[d]);
+                        float dy_sc = ew * dy_r;
+                        ds3[d] += dy_sc * hbuf[d];
+                        dh[d] = dy_sc * s3[d];
+                    }
+                    d_ew_all[tk] = rew;
+                    fwht_inplace(dh, D);
+                    for (int d = 0; d < D; d++) { ds5[d] += dh[d] * pbuf[d]; dp[d] = dh[d] * s5[d]; }
+                    fwht_inplace(dp, D);
+                    for (int d = 0; d < D; d++) {
+                        ds2[d] += dp[d] * abuf[d];
+                        float da = dp[d] * s2[d];
+                        int grp = d / g_sz;
+                        float g_ctx = sg[d] * ubuf[d];
+                        float dg = 0.0f;
+                        dz[d] = dyn_pade_bwd_(z[d], g_ctx, da,
+                                              kane + (size_t)grp * HYDRA_PADE_COEFFS,
+                                              dkane + (size_t)grp * HYDRA_PADE_COEFFS, &dg);
+                        dg_buf[d] = dg;
+                    }
+                    fwht_inplace(dz, D);
+                    for (int d = 0; d < D; d++) {
+                        ds4[d] += dz[d] * ubuf[d];
+                        dsg[d] += dg_buf[d] * ubuf[d];
+                        du[d]   = dz[d] * s4[d] + dg_buf[d] * sg[d];
+                    }
+                    fwht_inplace(du, D);
+                    for (int d = 0; d < D; d++) { ds1[d] += du[d] * xmt[d]; dxmt[d] += du[d] * s1[d]; }
                 }
             }
         } else if (c.kan_mode == HYDRA_KAN_FWHT2_PADE) {
@@ -1847,6 +2057,7 @@ static double hydra_forward_backward_f64(
 
             if (c.gla_delta) {
                 /* Exact Chunkwise BPTT through Multi-Scale Gated Delta-Rule (C=32) */
+                const float beta_scale = (c.gla_delta >= 2) ? 2.0f : 1.0f;
                 float *S_chunk = (float *)malloc((size_t)(HYDRA_GLA_CHUNK + 1) * (size_t)HD2 * sizeof(float));
                 float *dS      = (float *)malloc((size_t)HD2 * sizeof(float));
                 float *dS_prev = (float *)malloc((size_t)HD2 * sizeof(float));
@@ -1883,8 +2094,8 @@ static double hydra_forward_backward_f64(
 
                             float nq2 = 1e-8f, nk2 = 1e-8f;
                             for (int d = 0; d < HD; d++) {
-                                float qv = gk_h ? pade_gla_phi_fwd_(qrow[d], gk_h) : phi_(qrow[d]);
-                                float kv = gk_h ? pade_gla_phi_fwd_(krow[d], gk_h) : phi_(krow[d]);
+                                float qv = delta_feat_fwd_(qrow[d], c.gla_delta, gk_h);
+                                float kv = delta_feat_fwd_(krow[d], c.gla_delta, gk_h);
                                 qh[d] = qv; nq2 += qv * qv;
                                 kh[d] = kv; nk2 += kv * kv;
                             }
@@ -1948,7 +2159,8 @@ static double hydra_forward_backward_f64(
                                 }
                             }
                             float d_bt = dot_f32_neon(u, del, HD);
-                            d_bpre[(size_t)t * H + h] = d_bt * bt * (1.0f - bt);
+                            float s_bt = bt / beta_scale;
+                            d_bpre[(size_t)t * H + h] = d_bt * beta_scale * s_bt * (1.0f - s_bt);
 
                             /* 3. Delta backward: del = v - ah * vp */
                             float *dvt = dV + (size_t)t * D + ho;
@@ -1978,13 +2190,8 @@ static double hydra_forward_backward_f64(
                             for (int d = 0; d < HD; d++) {
                                 float dfq = (dqh[d] - sq * qh[d]) * irq;
                                 float dfk = (dkh[d] - sk * kh[d]) * irk;
-                                if (gk_h) {
-                                    dqt[d] = pade_gla_phi_bwd_(qrow[d], dfq, gk_h, dgk_h);
-                                    dkt[d] = pade_gla_phi_bwd_(krow[d], dfk, gk_h, dgk_h);
-                                } else {
-                                    dqt[d] = dfq * phi_g_(qrow[d]);
-                                    dkt[d] = dfk * phi_g_(krow[d]);
-                                }
+                                dqt[d] = delta_feat_bwd_(qrow[d], dfq, c.gla_delta, gk_h, dgk_h);
+                                dkt[d] = delta_feat_bwd_(krow[d], dfk, c.gla_delta, gk_h, dgk_h);
                             }
                         }
                     }
@@ -2467,17 +2674,18 @@ void hydra_decode_step(
             if (c.gla_delta) {
                 const float *w_beta = lw + ly.w_beta;
                 const float *b_beta = lw + ly.b_beta;
+                const float beta_scale = (c.gla_delta >= 2) ? 2.0f : 1.0f;
                 for (int h = 0; h < H; h++) {
                     int ho = h * HD;
                     float ah = sigm_(dec[h]);
-                    float bt = sigm_(dot_f32_neon(w_beta + (size_t)h * D, xc, D) + b_beta[h]);
+                    float bt = beta_scale * sigm_(dot_f32_neon(w_beta + (size_t)h * D, xc, D) + b_beta[h]);
                     const float *gk_h = gkan_l ? (gkan_l + (size_t)h * HYDRA_PADE_COEFFS) : NULL;
                     float *S = S_all + (size_t)h * HD2;
                     float fq[64], fk[64], vp[64], del[64];
                     float nq2 = 1e-8f, nk2 = 1e-8f;
                     for (int d = 0; d < HD; d++) {
-                        float qval = gk_h ? pade_gla_phi_fwd_(q[ho + d], gk_h)  : phi_(q[ho + d]);
-                        float kval = gk_h ? pade_gla_phi_fwd_(kv[ho + d], gk_h) : phi_(kv[ho + d]);
+                        float qval = delta_feat_fwd_(q[ho + d], c.gla_delta, gk_h);
+                        float kval = delta_feat_fwd_(kv[ho + d], c.gla_delta, gk_h);
                         fq[d] = qval; nq2 += qval * qval;
                         fk[d] = kval; nk2 += kval * kval;
                     }
@@ -2602,6 +2810,30 @@ void hydra_decode_step(
                     float y_lr = dot_f32_neon(w2e + (size_t)d * EH, a_lr, EH);
                     x[d] += ew * (s3[d] * hbuf[d] + y_lr);
                 }
+            }
+        } else if (c.kan_mode == HYDRA_KAN_DYN_PADE) {
+            const float *ew1 = lw + ly.ew1;
+            float ubuf[512], zbuf[512], pbuf[512], hbuf[512];
+            for (int k = 0; k < 2; k++) {
+                int e = exps[k];
+                float ew = ews[k];
+                const float *base_d = ew1 + (size_t)e * 6 * D;
+                const float *s1 = base_d, *s4 = base_d + D, *s2 = base_d + 2 * D,
+                            *s5 = base_d + 3 * D, *s3 = base_d + 4 * D, *sg = base_d + 5 * D;
+                const float *kane = kan_l + (size_t)e * HYDRA_KAN_GROUPS * HYDRA_PADE_COEFFS;
+                for (int d = 0; d < D; d++) ubuf[d] = s1[d] * xm[d];
+                fwht_inplace(ubuf, D);
+                for (int d = 0; d < D; d++) zbuf[d] = s4[d] * ubuf[d];
+                fwht_inplace(zbuf, D);
+                for (int d = 0; d < D; d++) {
+                    float g_ctx = sg[d] * ubuf[d];
+                    float a_v = dyn_pade_fwd_(zbuf[d], g_ctx, kane + (size_t)(d / g_sz) * HYDRA_PADE_COEFFS);
+                    pbuf[d] = s2[d] * a_v;
+                }
+                fwht_inplace(pbuf, D);
+                for (int d = 0; d < D; d++) hbuf[d] = s5[d] * pbuf[d];
+                fwht_inplace(hbuf, D);
+                for (int d = 0; d < D; d++) x[d] += ew * (s3[d] * hbuf[d]);
             }
         } else if (c.kan_mode == HYDRA_KAN_FWHT2_PADE) {
             const float *ew1 = lw + ly.ew1;
@@ -2731,6 +2963,16 @@ void hydra_decode_step(
             for (int h = 0; h < GH; h++) ga[h] = silu_(dot_f32_neon(gw1 + (size_t)h * D, xm, D));
             for (int d = 0; d < D; d++) x[d] += dot_f32_neon(gw2 + (size_t)d * GH, ga, GH);
         }
+
+        /* Breakthrough #2: Implicit Padé (1,1) Depth Integrator */
+        if (c.implicit_pade_res) {
+            const float *ir = lw + ly.imp_res;
+            for (int d = 0; d < D; d++) {
+                float u = x[d];
+                float cd = 0.25f * sigm_(ir[d]);
+                x[d] = u / (1.0f + cd * sqrtf(u * u + 1e-4f));
+            }
+        }
     }
 
     rmsnorm_fwd_seq(x, m->w + m->off_lnf, xn1, NULL, 1, D);
@@ -2814,18 +3056,24 @@ int hydra_run_self_tests(const HydraModel *m) {
             ? (l0 + ly.ew1 + (size_t)active_e * 3 * (size_t)c.d_model + 11)
             : (c.kan_mode == HYDRA_KAN_FWHT2_PADE
                 ? (l0 + ly.ew1 + (size_t)active_e * 5 * (size_t)c.d_model + (size_t)c.d_model + 11)
-                : (l0 + ly.ew1 + (size_t)active_e * c.exp_h * ((c.kan_mode == HYDRA_KAN_CHEBY3) ? (3 * (size_t)c.d_model) : (size_t)c.d_model) + 11)),
+                : (c.kan_mode == HYDRA_KAN_DYN_PADE
+                    ? (l0 + ly.ew1 + (size_t)active_e * 6 * (size_t)c.d_model + 5 * (size_t)c.d_model + 11)
+                    : (l0 + ly.ew1 + (size_t)active_e * c.exp_h * ((c.kan_mode == HYDRA_KAN_CHEBY3) ? (3 * (size_t)c.d_model) : (size_t)c.d_model) + 11))),
         (c.kan_mode == HYDRA_KAN_FWHT_RELU2 || c.kan_mode == HYDRA_KAN_FWHT_PADE)
             ? (l0 + ly.ew1 + (size_t)active_e * 3 * (size_t)c.d_model + 2 * (size_t)c.d_model + 13)
             : (c.kan_mode == HYDRA_KAN_FWHT2_PADE
                 ? (l0 + ly.ew1 + (size_t)active_e * 5 * (size_t)c.d_model + 4 * (size_t)c.d_model + 13)
-                : (l0 + ly.ew2 + (size_t)active_e * c.d_model * c.exp_h + 13)),
+                : (c.kan_mode == HYDRA_KAN_DYN_PADE
+                    ? (l0 + ly.ew1 + (size_t)active_e * 6 * (size_t)c.d_model + 4 * (size_t)c.d_model + 13)
+                    : (l0 + ly.ew2 + (size_t)active_e * c.d_model * c.exp_h + 13))),
         has_pade_experts_(c.kan_mode)
             ? (l0 + ly.kan + (size_t)active_e * HYDRA_KAN_GROUPS * HYDRA_PADE_COEFFS + 1)
             : (c.gpu_h > 0 ? (l0 + ly.gw1 + 7 * (size_t)c.d_model + 4) : (l0 + ly.ln2 + 1)),
-        c.kan_mode == HYDRA_KAN_SOLR_PADE
-            ? (l0 + ly.fwht_d + (size_t)active_e * 3 * (size_t)c.d_model + 7)
-            : (c.gpu_h > 0 ? (l0 + ly.gw1 + 7 * (size_t)c.d_model + 4) : (l0 + ly.ln2 + 2)),
+        c.implicit_pade_res
+            ? (l0 + ly.imp_res + 5)
+            : (c.kan_mode == HYDRA_KAN_SOLR_PADE
+                ? (l0 + ly.fwht_d + (size_t)active_e * 3 * (size_t)c.d_model + 7)
+                : (c.gpu_h > 0 ? (l0 + ly.gw1 + 7 * (size_t)c.d_model + 4) : (l0 + ly.ln2 + 2))),
         c.gpu_h > 0 ? (l0 + ly.gw2 + 2 * (size_t)c.gpu_h + 9) : (is_fwht_mode_(c.kan_mode) ? (l0 + ly.ew1 + (size_t)active_e * 3 * (size_t)c.d_model + (size_t)c.d_model + 7) : (l0 + ly.ln2 + 3)),
         hydra_is_attn_step(c, c.n_layers - 1) ? (l_last + ly.wq + 3 * (size_t)c.d_model + 7) : (l_last + ly.decay + (size_t)(c.n_heads - 1)),
         (c.n_loops > 1) ? (m->off_loop_gates + 5) : (m->off_lnf + 3),
