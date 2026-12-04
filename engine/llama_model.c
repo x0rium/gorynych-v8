@@ -264,6 +264,7 @@ static double llama_forward_backward_f64(
     const LlamaModel *m,
     LlamaActs *a,
     const uint8_t *tokens,
+    const float *loss_mask,
     float *grad_out,
     float grad_scale
 ) {
@@ -358,6 +359,13 @@ static double llama_forward_backward_f64(
     matmul_nt(T, V, D, a->lnf_out, m->w + m->off_head, a->logits, 0.0f);
 
     double loss = 0.0;
+    double wsum = 0.0;
+    if (loss_mask) {
+        for (int t = 0; t < T; t++) wsum += (double)loss_mask[t];
+        if (wsum < 1e-8) wsum = 1.0;
+    } else {
+        wsum = (double)T;
+    }
     float *d_logits = a->bwd_tmp;
     for (int t = 0; t < T; t++) {
         float *lt = a->logits + (size_t)t * V;
@@ -368,16 +376,21 @@ static double llama_forward_backward_f64(
         double inv_s = 1.0 / sum;
         int tgt = tokens[t + 1] % V;
         double p_tgt = (double)lt[tgt] * inv_s;
-        loss -= log(p_tgt > 1e-12 ? p_tgt : 1e-12);
+        float wt = loss_mask ? loss_mask[t] : 1.0f;
+        loss -= (double)wt * log(p_tgt > 1e-12 ? p_tgt : 1e-12);
         if (grad_out) {
             float *dlt = d_logits + (size_t)t * V;
-            float sc = grad_scale / (float)T;
-            for (int v = 0; v < V; v++) {
-                dlt[v] = ((float)((double)lt[v] * inv_s) - (v == tgt ? 1.0f : 0.0f)) * sc;
+            if (wt == 0.0f) {
+                memset(dlt, 0, (size_t)V * sizeof(float));
+            } else {
+                float sc = grad_scale * wt / (float)wsum;
+                for (int v = 0; v < V; v++) {
+                    dlt[v] = ((float)((double)lt[v] * inv_s) - (v == tgt ? 1.0f : 0.0f)) * sc;
+                }
             }
         }
     }
-    loss /= (double)T;
+    loss /= wsum;
     if (!grad_out) return loss;
 
     /* 4. Backward through LM Head & Final RMSNorm */
@@ -518,7 +531,18 @@ float llama_forward_backward(
     float *grad_out,
     float grad_scale
 ) {
-    return (float)llama_forward_backward_f64(m, a, tokens, grad_out, grad_scale);
+    return (float)llama_forward_backward_f64(m, a, tokens, NULL, grad_out, grad_scale);
+}
+
+float llama_forward_backward_masked(
+    const LlamaModel *m,
+    LlamaActs *a,
+    const uint8_t *tokens,
+    const float *loss_mask,
+    float *grad_out,
+    float grad_scale
+) {
+    return (float)llama_forward_backward_f64(m, a, tokens, loss_mask, grad_out, grad_scale);
 }
 
 /* ---- O(T) KV-Cache Autoregressive Decode ---- */
@@ -649,7 +673,7 @@ int llama_run_self_tests(const LlamaModel *m) {
 
     /* Gate A: Prefill probabilities */
     float *probs_prefill = (float *)malloc((size_t)T * V * sizeof(float));
-    llama_forward_backward_f64(m, a, toks, NULL, 0.0f);
+    llama_forward_backward_f64(m, a, toks, NULL, NULL, 0.0f);
     for (int t = 0; t < T; t++) {
         float *lt = a->logits + (size_t)t * V;
         float sum = 0.0f;
@@ -661,7 +685,7 @@ int llama_run_self_tests(const LlamaModel *m) {
     uint8_t *toks_pert = (uint8_t *)malloc((size_t)(T + 1));
     memcpy(toks_pert, toks, (size_t)(T + 1));
     toks_pert[T / 2] = (uint8_t)((toks[T / 2] + 17) % V);
-    llama_forward_backward_f64(m, a, toks_pert, NULL, 0.0f);
+    llama_forward_backward_f64(m, a, toks_pert, NULL, NULL, 0.0f);
     float max_causal_leak = 0.0f;
     for (int t = 0; t < T / 2; t++) {
         float *lt = a->logits + (size_t)t * V;
@@ -692,7 +716,7 @@ int llama_run_self_tests(const LlamaModel *m) {
 
     /* Gate D: Numerical Gradient Check across every component type */
     float *grad = (float *)calloc(m->total_params, sizeof(float));
-    llama_forward_backward_f64(m, a, toks, grad, 1.0f);
+    llama_forward_backward_f64(m, a, toks, NULL, grad, 1.0f);
     size_t l0 = m->off_layers;
     size_t l_last = m->off_layers + (size_t)(c.n_layers - 1) * ly.total;
     size_t probe_idx[] = {
@@ -724,9 +748,9 @@ int llama_run_self_tests(const LlamaModel *m) {
         if (idx >= m->total_params) continue;
         float orig = w_mut[idx];
         w_mut[idx] = orig + eps;
-        double lp = llama_forward_backward_f64(m, a, toks, NULL, 0.0f);
+        double lp = llama_forward_backward_f64(m, a, toks, NULL, NULL, 0.0f);
         w_mut[idx] = orig - eps;
-        double lm = llama_forward_backward_f64(m, a, toks, NULL, 0.0f);
+        double lm = llama_forward_backward_f64(m, a, toks, NULL, NULL, 0.0f);
         w_mut[idx] = orig;
         float num = (float)((lp - lm) / (2.0 * (double)eps));
         float ana = grad[idx];

@@ -85,6 +85,15 @@ float llama_forward_backward(
     float grad_scale
 );
 
+float llama_forward_backward_masked(
+    const LlamaModel *m,
+    LlamaActs *a,
+    const uint8_t *tokens,
+    const float *loss_mask,
+    float *grad_out,
+    float grad_scale
+);
+
 LlamaDecodeState *llama_decode_state_create(const LlamaModel *m, int max_ctx);
 void llama_decode_state_reset(LlamaDecodeState *st);
 void llama_decode_state_free(LlamaDecodeState *st);

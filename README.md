@@ -193,6 +193,14 @@ Building on the spectral analysis in [docs/ISOMETRIC_KAN_NOTE.md](docs/ISOMETRIC
 - **Mechanistic Router Interpretability:** Top-2 router cleanly dispatches syntax to Padé archetypes — **`83.6%`** of whitespace/indentation and **`45.9%`** of operators route to Arch 0 (cubic amplifier), **`49.3%`** of digits route to Arch 3 (soft saturating tanh), and **`36.1%`** of uppercase types route to Arch 1 (`SiLU/ReLU`).
 - **Cross-Domain Online TTT (`enwik8 → unseen llama_model.c`, `272–280 ms` on M5 Max):** Adapting **only `6.8 KB` (`0.04%`)** of Padé curves cuts unseen perplexity by **`-26.8%`** (`25.07 → 18.34`); adapting **`107.9 KB` (`0.63%`: Padé + Router + Conv + Norms, `99.37%` frozen)** cuts perplexity by **`-36.4%`** (`25.07 → 15.95`).
 
+### 11. Post-Transformer Experiments A, B, and C (`./build/research-abc`)
+
+Full empirical report & honest failure-mode analysis in [docs/POST_TRANSFORMER_ABC.md](docs/POST_TRANSFORMER_ABC.md):
+
+- **Exp A — Isometric Neural CPU (`1L × K=1..8`):** `Muon` prevents deep weight-tied loop collapse at `K=8` where `AdamW` explodes (`enwik8`: `1.5628` vs AdamW `2.4599` / `RMS 13.63`; pointer chasing: `Loss 1.17` vs AdamW `2.31` / rank `1.0`). Doubling `K=1 → 2` on the same `1.25M` layer cuts `enwik8` ppl by `-6.1%` (`5.06 → 4.75`), saturating past `K=2` on a 1-layer core.
+- **Exp B — Free Geometry (`FWHT` Zero-Matrix Orthogonal Experts + `Padé`):** Replacing **`8.00 MB`** of dense MoE matrices with 0-byte Fast Walsh–Hadamard (`FWHT`) + 3 diagonals + Padé (**`198 KB` — `41.4×` smaller experts, `-46%` total weights**) stays within **`+1.5%` ppl** on `enwik8` (`1.5149` vs `1.4991`, faster train & decode) and **beats** `4.42M` dense MoE on `code_corpus.txt` (`1.5685` vs `1.6276`, **`-5.7%` ppl**). Pure zero-dense-FFN (`gpu_h=0`, `1.32M`) runs at **`12.5k tok/s`** FP32 decode (`2.0×` faster).
+- **Exp C — Pure $O(1)$ Multi-Scale Sharp Memory (`256 → 8192` Zero-Shot Recall):** Log-spaced half-lives (`2..32K`) + `NoPE` + `Padé` GLA kernels (`264 KB` RAM, zero Softmax/KV-cache) autonomously sharpen slow heads to **`327×–2151×`**, beating `MultiScale + ELU` at `L=8192` (`39.1%` vs `21.9%`, `+17.2 pts`) and matching `16.4 MB` Hybrid `3:1` RoPE Attention (`40.6%`, `50.0%` vs `46.9%` at `L=4096`) at **`63×` less RAM**.
+
 ---
 
 ## Quickstart

@@ -11,11 +11,13 @@
 #define HYDRA_Q4_GROUP  32
 
 /* CPU L2 Micro-Expert nonlinearity / Kolmogorov-Arnold modes */
-#define HYDRA_KAN_NONE    0 /* Standard ReLU^2 micro-experts */
-#define HYDRA_KAN_GR_PADE 1 /* Group-Rational KAN (KAT): 4 Padé rational curves per expert */
-#define HYDRA_KAN_CHEBY3  2 /* True Edge-Wise Degree-3 Chebyshev-KAN + SiLU micro-experts */
-#define HYDRA_KAN_GROUPS  4 /* Rational groups per expert (EH / 4 neurons per group) */
-#define HYDRA_PADE_COEFFS 6 /* [a0, a1, a2, a3, b1, b2] */
+#define HYDRA_KAN_NONE       0 /* Standard ReLU^2 micro-experts */
+#define HYDRA_KAN_GR_PADE    1 /* Group-Rational KAN (KAT): 4 Padé rational curves per expert */
+#define HYDRA_KAN_CHEBY3     2 /* True Edge-Wise Degree-3 Chebyshev-KAN + SiLU micro-experts */
+#define HYDRA_KAN_FWHT_RELU2 3 /* Zero-matrix Fast Walsh-Hadamard (ODO) + ReLU^2 experts */
+#define HYDRA_KAN_FWHT_PADE  4 /* Zero-matrix Fast Walsh-Hadamard (ODO) + 4 Padé curves per expert */
+#define HYDRA_KAN_GROUPS     4 /* Rational groups per expert */
+#define HYDRA_PADE_COEFFS    6 /* [a0, a1, a2, a3, b1, b2] */
 
 /* Quantization modes for CPU L2-resident micro-experts during decode */
 #define HYDRA_QUANT_FP32       0
@@ -45,6 +47,10 @@ typedef struct {
     int gla_kan;
     /* Direction #4: Heterogeneous 4-archetype Padé initialization across experts from step 0 */
     int kan_diverse_init;
+    /* Experiment C: Log-spaced multi-scale GLA half-lives (2 .. 32768 tokens) */
+    int gla_multiscale;
+    /* Experiment C: Pure translation-invariant streaming (skip learned pos_emb) */
+    int no_pos_emb;
 } HydraConfig;
 
 /* Per-layer offsets inside flat float weight buffer */
@@ -175,6 +181,16 @@ float hydra_forward_backward(
     HydraActs *a,
     const uint8_t *tokens, /* length >= seq_len + 1 */
     float *grad_out,       /* NULL for eval-only */
+    float grad_scale
+);
+
+/* Masked-loss variant: loss_mask[seq_len] weights each target position (NULL == uniform 1.0). */
+float hydra_forward_backward_masked(
+    const HydraModel *m,
+    HydraActs *a,
+    const uint8_t *tokens,
+    const float *loss_mask,
+    float *grad_out,
     float grad_scale
 );
 

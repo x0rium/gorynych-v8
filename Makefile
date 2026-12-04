@@ -76,7 +76,10 @@ $(BUILD)/showdown-4m: engine/showdown_4m.c engine/hydra_model.c engine/hydra_mod
 $(BUILD)/research-345: engine/research_345.c engine/hydra_model.c engine/hydra_model.h | $(BUILD)
 	$(CC) $(CFLAGS) -Iengine -DACCELERATE_NEW_LAPACK engine/research_345.c engine/hydra_model.c -framework Accelerate $(LDFLAGS) -o $@
 
-engine: $(BUILD)/hydra-train $(BUILD)/hydra-gen $(BUILD)/showdown-4m $(BUILD)/research-345
+$(BUILD)/research-abc: engine/research_abc.c engine/hydra_model.c engine/hydra_model.h engine/llama_model.c engine/llama_model.h | $(BUILD)
+	$(CC) $(CFLAGS) -Iengine -DACCELERATE_NEW_LAPACK engine/research_abc.c engine/hydra_model.c engine/llama_model.c -framework Accelerate $(LDFLAGS) -o $@
+
+engine: $(BUILD)/hydra-train $(BUILD)/hydra-gen $(BUILD)/showdown-4m $(BUILD)/research-345 $(BUILD)/research-abc
 
 self-test: $(BUILD)/showdown-4m
 	./$(BUILD)/showdown-4m --self-test-only
