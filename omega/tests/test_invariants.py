@@ -164,6 +164,24 @@ def main():
     )
     test_causality_and_prefill_decode_equivalence(cfg_loop, "HYDRA-Omega Looped+ImpPadé", seq_len=75)
 
+    # HYDRA-Omega v4-Loop Sandwich (Prelude 1L -> Core 2L x K=3 -> Coda 1L = 8 eff layers) + Loop-Specific Padé!
+    cfg_v4_loop = OmegaConfig(
+        vocab_size=256, d_model=128, n_layers=4, n_heads=4, n_experts=8, shared_ffn_dim=256,
+        n_prelude=1, n_coda=1, n_loops=3, loop_specific_pade=True,
+        gated_decay=True, tie_embeddings=True,
+    )
+    test_causality_and_prefill_decode_equivalence(cfg_v4_loop, "HYDRA-v4-Loop Sandwich", seq_len=64)
+
+    # Verify dynamic test-time depth extrapolation (K_test = 5 > K_train = 3) & multi-exit output!
+    m_loop = HydraOmega(cfg_v4_loop)
+    mx.eval(m_loop.parameters())
+    toks = mx.random.randint(0, 256, (1, 64), dtype=mx.int32)
+    exits, _ = m_loop(toks, n_loops=5, return_all_exits=True)
+    assert len(exits) == 5
+    lg5, _ = m_loop(toks, n_loops=5)
+    assert float(mx.max(mx.abs(exits[-1] - lg5)).item()) < 1e-5
+    print(f"[TEST] Dynamic K-Extrapolation (K=3->5) & Multi-Exit: OK (5 exits, exact match)")
+
     # Mixed-precision BF16 + full-step @mx.compile + all fused Metal kernels
     test_bf16_compiled_training()
 

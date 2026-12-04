@@ -39,6 +39,7 @@ class Butterfly2PadeMoE(nn.Module):
         n_groups: int = 4,
         diverse_init: bool = True,
         res_scale: float = 1.0,
+        n_pade_banks: int = 1,
     ):
         super().__init__()
         assert d_model % n_groups == 0
@@ -47,6 +48,7 @@ class Butterfly2PadeMoE(nn.Module):
         self.top_k = top_k
         self.n_groups = n_groups
         self.group_size = d_model // n_groups
+        self.n_pade_banks = n_pade_banks
 
         # Router: [E, D]
         self.router = nn.Linear(d_model, n_experts, bias=False)
@@ -61,15 +63,21 @@ class Butterfly2PadeMoE(nn.Module):
         self.s5 = _rademacher_diag((n_experts, d_model))
         self.s3 = mx.random.uniform(-0.35 * res_scale, 0.35 * res_scale, shape=(n_experts, d_model))
 
-        # 4 Padé curves per expert: [E, G, 6]
-        self.pade = init_expert_pade(n_experts, n_groups, diverse=diverse_init)
+        # 4 Padé curves per expert: [E, G, 6] (or [n_pade_banks, E, G, 6] for Loop-Specific Padé!)
+        base_pade = init_expert_pade(n_experts, n_groups, diverse=diverse_init)
+        if n_pade_banks > 1:
+            self.pade = mx.stack([base_pade for _ in range(n_pade_banks)], axis=0)
+        else:
+            self.pade = base_pade
 
-    def __call__(self, x: mx.array) -> mx.array:
+    def __call__(self, x: mx.array, loop_idx: int = 0) -> mx.array:
         """x: [B, T, D] -> y: [B, T, D]."""
         B, T, D = x.shape
         K = self.top_k
         G = self.n_groups
         GS = self.group_size
+
+        pade_bank = self.pade[min(loop_idx, self.n_pade_banks - 1)] if self.n_pade_banks > 1 else self.pade
 
         # Top-K routing
         scores = self.router(x)                                                   # [B, T, E]
@@ -79,7 +87,7 @@ class Butterfly2PadeMoE(nn.Module):
 
         if can_use_fused_b2(D, G):
             # Single-launch fused Metal kernel: 4 FWHTs + 5 diagonals + Padé(3,2) in SRAM!
-            yk = butterfly2_pade_fast(x, top_idx, self.s1, self.s4, self.s2, self.s5, self.s3, self.pade)
+            yk = butterfly2_pade_fast(x, top_idx, self.s1, self.s4, self.s2, self.s5, self.s3, pade_bank)
             return mx.sum(yk * mx.expand_dims(top_w, axis=-1), axis=-2)
 
         # Pure-MLX fallback (CPU or uncommon D)
@@ -88,7 +96,7 @@ class Butterfly2PadeMoE(nn.Module):
         s2 = self.s2[top_idx]
         s5 = self.s5[top_idx]
         s3 = self.s3[top_idx]
-        c  = self.pade[top_idx]                                 # [B, T, K, G, 6]
+        c  = pade_bank[top_idx]                                 # [B, T, K, G, 6]
 
         xk = mx.expand_dims(x, axis=-2)                         # [B, T, 1, D]
         u = fwht(s1 * xk)

@@ -65,6 +65,7 @@ class HouseholderPadeMemory(nn.Module):
         output_gate: bool = False,
         conv_taps: tuple[int, ...] = (0, 1, 2, 4, 8, 16, 32),
         res_scale: float = 1.0,
+        n_pade_banks: int = 1,
     ):
         super().__init__()
         self.d_model = d_model
@@ -79,6 +80,7 @@ class HouseholderPadeMemory(nn.Module):
         self.output_gate = output_gate
         self.conv_taps = conv_taps
         self.ring_size = max(conv_taps) + 1
+        self.n_pade_banks = n_pade_banks
 
         # Multi-tap causal DilConv weights: [n_taps, D]
         conv_rows = []
@@ -128,9 +130,13 @@ class HouseholderPadeMemory(nn.Module):
             self.w_gate = nn.Linear(d_model, d_model, bias=False)
             self.w_gate.weight = mx.random.uniform(-s_d, s_d, shape=(d_model, d_model))
 
-        # Per-head positive Padé kernel coefficients: [H, 6]
+        # Per-head positive Padé kernel coefficients: [H, 6] (or [n_pade_banks, H, 6]!)
         if gla_pade:
-            self.gla_pade_c = init_gla_pade(n_heads)
+            base_c = init_gla_pade(n_heads)
+            if n_pade_banks > 1:
+                self.gla_pade_c = mx.stack([base_c for _ in range(n_pade_banks)], axis=0)
+            else:
+                self.gla_pade_c = base_c
 
     def _apply_dilconv(self, xn1: mx.array, cache: LayerCache | None = None) -> tuple[mx.array, mx.array | None]:
         """Causal dilated conv across [B, T, D], single-pad zero-copy slices."""
@@ -157,13 +163,14 @@ class HouseholderPadeMemory(nn.Module):
         new_ring = hist[:, -R:, :]
         return xn1 + _softsign(acc), new_ring
 
-    def _feature_map_and_norm(self, q: mx.array, k: mx.array) -> tuple[mx.array, mx.array]:
+    def _feature_map_and_norm(self, q: mx.array, k: mx.array, loop_idx: int = 0) -> tuple[mx.array, mx.array]:
         """Apply positive Padé (or ELU+1) feature map and smooth L2-normalization.
 
         q, k: [B, H, T, HD] -> q_hat, k_hat: [B, H, T, HD] with ||.||_2 < 1 strictly.
         """
         if self.gla_pade:
-            c = self.gla_pade_c[None, :, None, None, :]  # [1, H, 1, 1, 6]
+            c_bank = self.gla_pade_c[min(loop_idx, self.n_pade_banks - 1)] if self.n_pade_banks > 1 else self.gla_pade_c
+            c = c_bank[None, :, None, None, :]  # [1, H, 1, 1, 6]
             fq = pade_positive_kernel(q, c)
             fk = pade_positive_kernel(k, c)
         else:
@@ -321,6 +328,7 @@ class HouseholderPadeMemory(nn.Module):
         self,
         xn1: mx.array,
         cache: LayerCache | None = None,
+        loop_idx: int = 0,
     ) -> tuple[mx.array, mx.array, LayerCache | None]:
         """Returns (gla_out, conv_delta, new_cache) where mid = x_in + conv_delta + gla_out."""
         B, T, D = xn1.shape
@@ -351,7 +359,7 @@ class HouseholderPadeMemory(nn.Module):
             else None
         )
 
-        q_hat, k_hat = self._feature_map_and_norm(q, k)
+        q_hat, k_hat = self._feature_map_and_norm(q, k, loop_idx=loop_idx)
 
         if cache is not None and T == 1:
             c_out, S_new = self._single_step_delta(q_hat, k_hat, v, beta, log_alpha, cache.S)

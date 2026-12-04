@@ -23,13 +23,26 @@ class OmegaConfig:
     tie_embeddings: bool = True   # Share tok_emb & lm_head weights (saves 25.7M params at V=50K!)
     diverse_pade_init: bool = True
     implicit_pade_res: bool = False  # Optional Padé (1,1) depth contraction for deep loops
-    n_loops: int = 1              # Optional weight-tied looping (1 = standard unlooped)
+    n_prelude: int = 0            # Looped sandwich: unlooped prelude layers before core
+    n_coda: int = 0               # Looped sandwich: unlooped coda layers after core
+    n_loops: int = 1              # Core recurrence iterations K (1 = standard unlooped)
+    loop_specific_pade: bool = False  # Tiny per-loop Padé banks (+~10 KB/loop!) inside shared core
     conv_taps: tuple[int, ...] = (0, 1, 2, 4, 8, 16, 32)
 
     @property
     def head_dim(self) -> int:
         assert self.d_model % self.n_heads == 0
         return self.d_model // self.n_heads
+
+    @property
+    def n_core(self) -> int:
+        c = self.n_layers - self.n_prelude - self.n_coda
+        assert c >= 1, f"n_layers ({self.n_layers}) must exceed n_prelude ({self.n_prelude}) + n_coda ({self.n_coda})"
+        return c
+
+    @property
+    def n_effective_layers(self) -> int:
+        return self.n_prelude + self.n_core * self.n_loops + self.n_coda
 
     @classmethod
     def tiny_2m(cls, vocab_size: int = 256) -> "OmegaConfig":

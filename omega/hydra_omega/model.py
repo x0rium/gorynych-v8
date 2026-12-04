@@ -32,7 +32,7 @@ class HydraOmegaBlock(nn.Module):
         3. Optional Implicit Padé (1,1) rational depth contraction
     """
 
-    def __init__(self, cfg: OmegaConfig, n_effective_layers: int):
+    def __init__(self, cfg: OmegaConfig, n_effective_layers: int, n_pade_banks: int = 1):
         super().__init__()
         res_scale = 1.0 / math.sqrt(2.0 * n_effective_layers)
         self.ln1 = nn.RMSNorm(cfg.d_model, eps=1e-5)
@@ -48,6 +48,7 @@ class HydraOmegaBlock(nn.Module):
             output_gate=cfg.output_gate,
             conv_taps=cfg.conv_taps,
             res_scale=res_scale,
+            n_pade_banks=n_pade_banks,
         )
         self.ln2 = nn.RMSNorm(cfg.d_model, eps=1e-5)
         self.moe = Butterfly2PadeMoE(
@@ -57,6 +58,7 @@ class HydraOmegaBlock(nn.Module):
             n_groups=cfg.pade_groups,
             diverse_init=cfg.diverse_pade_init,
             res_scale=res_scale,
+            n_pade_banks=n_pade_banks,
         )
         self.shared_ffn = (
             SharedDenseFFN(cfg.d_model, cfg.shared_ffn_dim, res_scale=res_scale)
@@ -68,14 +70,14 @@ class HydraOmegaBlock(nn.Module):
             self.imp_res_logits = mx.full((cfg.d_model,), -2.0, dtype=mx.float32)
 
     def __call__(
-        self, x: mx.array, cache: LayerCache | None = None
+        self, x: mx.array, cache: LayerCache | None = None, loop_idx: int = 0
     ) -> tuple[mx.array, LayerCache | None]:
         xn1 = self.ln1(x)
-        gla_out, conv_delta, new_cache = self.memory(xn1, cache)
+        gla_out, conv_delta, new_cache = self.memory(xn1, cache, loop_idx=loop_idx)
         mid = x + conv_delta + gla_out
 
         xm = self.ln2(mid)
-        out = mid + self.moe(xm)
+        out = mid + self.moe(xm, loop_idx=loop_idx)
         if self.shared_ffn is not None:
             out = out + self.shared_ffn(xm)
 
@@ -86,17 +88,26 @@ class HydraOmegaBlock(nn.Module):
 
 
 class HydraOmega(nn.Module):
-    """HYDRA-Omega v3 Language Model (NoPE, strict O(1) inference memory)."""
+    """HYDRA-Omega v4 Language Model (NoPE, strict O(1) RAM, optional Ouro/Huginn Looped Sandwich)."""
 
     def __init__(self, cfg: OmegaConfig):
         super().__init__()
         self.cfg = cfg
-        n_eff = cfg.n_layers * cfg.n_loops
+        n_eff = cfg.n_effective_layers
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
         self.tok_emb.weight = mx.random.uniform(-0.04, 0.04, shape=(cfg.vocab_size, cfg.d_model))
 
-        self.layers = [HydraOmegaBlock(cfg, n_eff) for _ in range(cfg.n_layers)]
+        # Partition physical layers into [Prelude | Looped Core | Coda]
+        # (When n_prelude=0, n_coda=0, all n_layers form the core — 100% backward compatible!)
+        core_banks = cfg.n_loops if (cfg.loop_specific_pade and cfg.n_loops > 1) else 1
+        self.layers = []
+        for idx in range(cfg.n_layers):
+            in_core = cfg.n_prelude <= idx < (cfg.n_layers - cfg.n_coda)
+            banks = core_banks if in_core else 1
+            self.layers.append(HydraOmegaBlock(cfg, n_eff, n_pade_banks=banks))
+
         if cfg.n_loops > 1:
+            # Anchor injection gate: h_in = (1 - g) * h_anchor + g * h_prev (sigmoid(1.0) ~ 0.73)
             self.loop_gates = mx.ones((cfg.n_loops - 1, cfg.d_model), dtype=mx.float32)
 
         self.ln_f = nn.RMSNorm(cfg.d_model, eps=1e-5)
@@ -105,58 +116,121 @@ class HydraOmega(nn.Module):
             self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
             self.lm_head.weight = mx.random.uniform(-0.04, 0.04, shape=(cfg.vocab_size, cfg.d_model))
 
-    def init_cache(self, batch_size: int = 1, dtype=None) -> list[LayerCache]:
-        """Allocate strict O(1) streaming cache (independent of sequence length!)."""
+    def _prelude_layers(self) -> list[HydraOmegaBlock]:
+        return self.layers[: self.cfg.n_prelude]
+
+    def _core_layers(self) -> list[HydraOmegaBlock]:
+        end = self.cfg.n_layers - self.cfg.n_coda
+        return self.layers[self.cfg.n_prelude : end]
+
+    def _coda_layers(self) -> list[HydraOmegaBlock]:
+        return self.layers[self.cfg.n_layers - self.cfg.n_coda :] if self.cfg.n_coda > 0 else []
+
+    def init_cache(self, batch_size: int = 1, dtype=None, n_loops: int | None = None) -> list[LayerCache]:
+        """Allocate strict O(1) streaming cache (supports dynamic test-time `n_loops`!)."""
         if dtype is None:
             dtype = self.tok_emb.weight.dtype
-        n_eff = self.cfg.n_layers * self.cfg.n_loops
-        return [
-            self.layers[s % self.cfg.n_layers].memory.init_cache(batch_size, dtype=dtype)
-            for s in range(n_eff)
-        ]
+        K = self.cfg.n_loops if n_loops is None else n_loops
+        caches: list[LayerCache] = []
+        for layer in self._prelude_layers():
+            caches.append(layer.memory.init_cache(batch_size, dtype=dtype))
+        for _ in range(K):
+            for layer in self._core_layers():
+                caches.append(layer.memory.init_cache(batch_size, dtype=dtype))
+        for layer in self._coda_layers():
+            caches.append(layer.memory.init_cache(batch_size, dtype=dtype))
+        return caches
 
-    def cache_bytes(self, batch_size: int = 1, dtype_bytes: int = 4) -> int:
-        n_eff = self.cfg.n_layers * self.cfg.n_loops
+    def cache_bytes(self, batch_size: int = 1, dtype_bytes: int = 4, n_loops: int | None = None) -> int:
+        K = self.cfg.n_loops if n_loops is None else n_loops
+        n_eff = self.cfg.n_prelude + self.cfg.n_core * K + self.cfg.n_coda
         ring_f = (max(self.cfg.conv_taps) + 1) * self.cfg.d_model
         s_f = self.cfg.n_heads * self.cfg.head_dim * self.cfg.head_dim
         return batch_size * n_eff * (ring_f + s_f) * dtype_bytes
+
+    def _project_logits(self, x: mx.array) -> mx.array:
+        xf = self.ln_f(x)
+        return self.tok_emb.as_linear(xf) if self.tie_embeddings else self.lm_head(xf)
+
+    def _run_coda(self, x: mx.array, cache: list[LayerCache] | None, step_offset: int) -> tuple[mx.array, list[LayerCache]]:
+        out_c = []
+        step = step_offset
+        for layer in self._coda_layers():
+            c_in = cache[step] if cache is not None else None
+            x, c_out = layer(x, c_in, loop_idx=0)
+            if cache is not None:
+                out_c.append(c_out)
+            step += 1
+        return x, out_c
 
     def __call__(
         self,
         tokens: mx.array,
         cache: list[LayerCache] | None = None,
-    ) -> tuple[mx.array, list[LayerCache] | None]:
-        """tokens: [B, T] int32 -> (logits [B, T, V], new_cache)."""
+        n_loops: int | None = None,
+        return_all_exits: bool = False,
+    ):
+        """tokens: [B, T] int32 -> (logits [B, T, V], new_cache) or (list[logits_k], new_cache)."""
+        K = self.cfg.n_loops if n_loops is None else n_loops
         x = self.tok_emb(tokens)
-        h_base = x
         new_cache = [] if cache is not None else None
-
         step = 0
-        for loop_idx in range(self.cfg.n_loops):
+
+        # 1. Prelude (unlooped encoder into latent reasoning space)
+        for layer in self._prelude_layers():
+            c_in = cache[step] if cache is not None else None
+            x, c_out = layer(x, c_in, loop_idx=0)
+            if new_cache is not None:
+                new_cache.append(c_out)
+            step += 1
+
+        # Anchor input for recurrent depth injection
+        h_anchor = x
+        all_exits = []
+
+        # 2. Looped Core x K (supports dynamic test-time K > train K!)
+        core = self._core_layers()
+        max_gate_idx = (self.cfg.n_loops - 2) if self.cfg.n_loops > 1 else 0
+        for loop_idx in range(K):
             if loop_idx > 0:
-                g = mx.sigmoid(self.loop_gates[loop_idx - 1])
-                x = (1.0 - g) * h_base + g * x
-            for layer in self.layers:
+                if hasattr(self, "loop_gates"):
+                    g = mx.sigmoid(self.loop_gates[min(loop_idx - 1, max_gate_idx)])
+                else:
+                    g = mx.array(0.73, dtype=x.dtype)
+                x = (1.0 - g) * h_anchor + g * x
+            for layer in core:
                 c_in = cache[step] if cache is not None else None
-                x, c_out = layer(x, c_in)
+                x, c_out = layer(x, c_in, loop_idx=loop_idx)
                 if new_cache is not None:
                     new_cache.append(c_out)
                 step += 1
 
-        xf = self.ln_f(x)
-        logits = self.tok_emb.as_linear(xf) if self.tie_embeddings else self.lm_head(xf)
-        return logits, new_cache
+            if return_all_exits:
+                # Ouro-style multi-exit readout at every loop step k = 1..K (training: cache is None)
+                x_exit, _ = self._run_coda(x, None, 0)
+                all_exits.append(self._project_logits(x_exit))
+
+        # 3. Coda (unlooped decoder from latent reasoning space to vocab logits)
+        if return_all_exits:
+            return all_exits, new_cache
+
+        x, coda_caches = self._run_coda(x, cache, step)
+        if new_cache is not None:
+            new_cache.extend(coda_caches)
+
+        return self._project_logits(x), new_cache
 
     def generate(
         self,
         prompt_tokens: list[int],
         max_new_tokens: int = 128,
         temperature: float = 0.7,
+        n_loops: int | None = None,
     ) -> list[int]:
-        """O(1)-RAM autoregressive generation (prefill + single-token streaming)."""
-        cache = self.init_cache(batch_size=1)
+        """O(1)-RAM autoregressive generation (supports dynamic test-time `n_loops`!)."""
+        cache = self.init_cache(batch_size=1, n_loops=n_loops)
         x = mx.array([prompt_tokens], dtype=mx.int32)
-        logits, cache = self(x, cache)
+        logits, cache = self(x, cache, n_loops=n_loops)
         next_logits = logits[0, -1, :]
         out = list(prompt_tokens)
 
@@ -166,6 +240,6 @@ class HydraOmega(nn.Module):
             else:
                 tok = int(mx.random.categorical(next_logits / temperature).item())
             out.append(tok)
-            logits, cache = self(mx.array([[tok]], dtype=mx.int32), cache)
+            logits, cache = self(mx.array([[tok]], dtype=mx.int32), cache, n_loops=n_loops)
             next_logits = logits[0, -1, :]
         return out

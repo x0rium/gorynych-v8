@@ -30,7 +30,8 @@ omega/
 ├── train.py               # Byte or GPT-2/cl100k BPE GPU trainer (BF16 + @mx.compile by default)
 ├── bench_scale.py         # M5 Max GPU BPE showdown (68M, 205M, and T=512..4096 vs Llama-3 Muon)
 ├── bench_decode.py        # M5 Max 1K -> 64K streaming decode showdown (HYDRA-v4 vs Llama-3)
-└── bench_long_run.py      # Full 25M-token single-pass BPE showdown + 8K extrapolation + live gen + TTT
+├── bench_long_run.py      # Full 25M-token single-pass BPE showdown + 8K extrapolation + live gen + TTT
+└── bench_looped.py        # Ouro/Huginn Looped Sandwich + Loop-Specific Padé + Multi-Hop reasoning arena
 ```
 
 ## Quickstart
@@ -105,3 +106,21 @@ Trained **strictly at `T = 512`** (`6,100` steps × `B = 8` × `T = 512` = `24.9
 - At `T = 512` (Llama-3's exact quadratic training length), `HYDRA-Ω v4 12L` (`51.65M`, `0` dense MoE matrices) matches `Llama-3 8L` (`53.00M`) within **`+0.0107` nats** (`ppl 22.45` vs `22.22`) while using **`225×` less RAM @ 16K**.
 - Beyond `T = 512`, `RoPE Llama-3` stalls and collapses (`ppl 24.4 → 54.5`), whereas `NoPE + Data-Dependent Householder HYDRA-Ω v4` **actively improves with longer context** (`ppl 24.2 → 20.4 → 13.2` at `4K`, holding `16.8` at `8K` — **`3.25×` lower perplexity than Llama-3**)!
 - Post-convergence `TTT-Padé` on unseen C source code (`1024 → 1024`): frozen `ppl 73.04` → `72.40` (`-0.88%` on `10.1 KB` Padé curves) → **`71.60` (`-1.97%` on `970 KB` Butterfly bank in `294 ms`)**.
+
+### Showdown 7: **`HYDRA-Ω v4-Loop+`** (Ouro/Huginn Looped Sandwich + `Loop-Specific Padé` + Multi-Exit, `bench_looped.py`)
+
+**Arena 1 — BPE LM (`6.14M` unique tokens, `D=512`, `T=512`, `Muon + BF16`, EXACT SAME `43.01M` weights as 8L!):**
+
+| Architecture | Params | Eff Layers | `Val@512` | `ppl@512` | `ppl@4K` | `ppl@8K` | Anytime Exits (`K=1..4`) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `Llama-3 8L` (Unlooped, `256 MB` KV) | `53.00M` | `8` | `4.0239` | `55.92` | `49.16` | `134.60` | — |
+| `HYDRA-v4 8L` (Unlooped, `0.76 MB`) | `43.01M` | `8` | `3.9552` | `52.21` | `24.30` | `41.44` | — |
+| `HYDRA-v4-Loop` (Shared Padé, SingleExit) | `43.01M` | `16` | `3.9554` | `52.22` | `24.37` | `41.72` | `63.2 → 54.0 → 52.2 → 52.8` |
+| **`HYDRA-v4-Loop+` (`Loop-Padé + MultiExit`)** 🏆 | **`43.01M`** | **`16`** | **`3.9321`** | **`51.02`** | **`24.05`** | **`41.35`** | **`52.9 → 51.2 → 51.0 → 51.4`** |
+
+- Naive single-exit looping gave zero gain (`3.9554` vs `3.9552`), whereas adding **`Loop-Specific Padé` (`+10 KB` = `0.02%` params) + Ouro Multi-Exit Deep Supervision** beat unlooped `HYDRA-v4 8L` by **`-0.0231` nats (`-1.19 ppl`)** and `53M Llama-3` by **`-4.90 ppl`** at `512` (`3.26×` better at `8K`) with **zero extra heavy weights** and smooth anytime exits `K=1→2→3`!
+
+**Arena 2 — Pure Latent Multi-Hop Pointer Chasing (`1..4` hops in 10-node permutation graph, ZERO CoT, `4` physical layers):**
+- `Llama-3 4L` (`3.23M`): `19.0% / 19.7% / 21.3% / 29.4%` (`1..4`-hop)
+- **`HYDRA-v4 4L` (`2.18M`, `-33%` smaller)**: **`100.0% / 100.0% / 100.0% / 100.0%`**
+- **`HYDRA-v4-Loop+` (`2.18M`, `1+2×K+1`)**: **`K=1` (`92.7%` on 4-hop) → `K=2..4` (`100.0%` across all `1..4` hops!)**
