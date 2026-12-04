@@ -61,6 +61,66 @@ def load_or_tokenize_fineweb(ckpt_dir: Path, max_train_tokens: int = 60_000_000,
     return tr, va, enc
 
 
+# Strictly DISJOINT from eval_iq.py entities (Alderbrook..Ironcrest) & template ("verification code")!
+_TRAIN_ENTITIES = (
+    "Alpha", "Beta", "Gamma", "Delta", "Orion", "Vega", "Nova", "Pulsar",
+    "Zephyr", "Quartz", "Cobalt", "Amber", "Cedar", "Maple", "Harbor", "Summit",
+    "Beacon", "Prism", "Nexus", "Vertex", "Canyon", "Glacier", "Meadow", "Ridge",
+    "Solstice", "Horizon", "Vector", "Matrix", "Orbit", "Comet", "Nebula", "Quasar",
+)
+_TRAIN_TEMPLATES = (
+    ("\nRemember that the access PIN for {e} is {c}.\n", "\nThe access PIN for {e} is {c}.\n"),
+    ("\nIn our records, the serial ID assigned to {e} is {c}.\n", "\nAccording to our records, the serial ID assigned to {e} is {c}.\n"),
+    ("\nNote: project {e} uses reference number {c}.\n", "\nEarlier we noted that project {e} uses reference number {c}.\n"),
+    ("\nThe catalog entry for {e} lists token {c}.\n", "\nRecall that the catalog entry for {e} lists token {c}.\n"),
+    ("\nArchive key for sector {e}: {c}.\n", "\nRepeating the archive key for sector {e}: {c}.\n"),
+)
+
+
+def inject_long_range_recall(seq: np.ndarray, enc, rng: np.random.Generator, min_dist: int) -> np.ndarray:
+    """Splice 2 disjoint (entity, 4-digit code) facts strictly > min_dist tokens before their queries.
+
+    Forces the O(1) KeyExpand 2x Householder Pade-Delta layers to learn genuine multi-key
+    associative storage & retrieval beyond SWA window W, while touching only ~5% of the sequence.
+    """
+    L = len(seq)  # seq_len + 1
+    if L < min_dist + 120:
+        return seq
+    out = seq.copy()
+    e_idxs = rng.choice(len(_TRAIN_ENTITIES), size=2, replace=False)
+    t_idxs = rng.choice(len(_TRAIN_TEMPLATES), size=2, replace=True)
+    pairs = []
+    for k in range(2):
+        ent = _TRAIN_ENTITIES[int(e_idxs[k])]
+        code = f"{int(rng.integers(1000, 9999))}"
+        st_tpl, q_tpl = _TRAIN_TEMPLATES[int(t_idxs[k])]
+        st_ids = enc.encode(st_tpl.format(e=ent, c=code), disallowed_special=())
+        q_ids = enc.encode(q_tpl.format(e=ent, c=code), disallowed_special=())
+        pairs.append((st_ids, q_ids))
+
+    # Place queries near the end of the sequence, needles strictly > min_dist tokens earlier!
+    q_order = [0, 1] if rng.random() < 0.5 else [1, 0]
+    q0, q1 = pairs[q_order[0]][1], pairs[q_order[1]][1]
+    q_tot = len(q0) + len(q1)
+    q_start = L - q_tot - int(rng.integers(2, 16))
+    # Max needle end so EVERY needle -> query distance strictly exceeds min_dist (+32 margin)
+    n_limit = max(48, q_start - min_dist - 32)
+    n0, n1 = pairs[0][0], pairs[1][0]
+    if n_limit <= len(n0) + len(n1) + 8:
+        return seq
+
+    p0 = int(rng.integers(4, max(5, n_limit // 2 - len(n0))))
+    p1 = int(rng.integers(max(p0 + len(n0) + 2, n_limit // 2), max(p0 + len(n0) + 3, n_limit - len(n1))))
+    if p1 + len(n1) >= q_start - min_dist:
+        p1 = max(p0 + len(n0) + 1, q_start - min_dist - len(n1) - 4)
+
+    out[p0 : p0 + len(n0)] = n0
+    out[p1 : p1 + len(n1)] = n1
+    out[q_start : q_start + len(q0)] = q0
+    out[q_start + len(q0) : q_start + q_tot] = q1
+    return out
+
+
 def eval_windows(model: HydraOmega, va: np.ndarray, seq_len: int, n_windows: int = 24) -> float:
     max_off = len(va) - seq_len - 1
     losses = []
@@ -88,6 +148,7 @@ def train_model(
     ckpt_dir: Path,
     iq_limit: int = 400,
     run_niah: bool = False,
+    retrieval_prob: float = 0.0,
 ):
     mx.random.seed(42)
     model = HydraOmega(cfg)
@@ -141,6 +202,7 @@ def train_model(
     t0 = time.perf_counter()
     ptr = 0
     ema = None
+    ret_rng = np.random.default_rng(777)
     log_every = max(250, steps // 6)
     for st in range(1, steps + 1):
         idxs = []
@@ -150,7 +212,13 @@ def train_model(
                 ptr = 0
             idxs.append(int(win_order[ptr]) * seq_len)
             ptr += 1
-        seqs = np.stack([tr[o : o + seq_len + 1] for o in idxs], axis=0)
+        batch_list = []
+        for o in idxs:
+            s = tr[o : o + seq_len + 1]
+            if retrieval_prob > 0.0 and ret_rng.random() < retrieval_prob:
+                s = inject_long_range_recall(s, enc, ret_rng, min_dist=cfg.swa_window)
+            batch_list.append(s)
+        seqs = np.stack(batch_list, axis=0)
         lr = peak_lr * (st / warm) if st < warm else peak_lr * (0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * (st - warm) / max(1, steps - warm))))
         loss = step_fn(mx.array(seqs[:, :-1]), mx.array(seqs[:, 1:]), mx.array(lr, dtype=mx.float32))
         mx.eval(loss, state)
@@ -199,6 +267,7 @@ def main():
     ap.add_argument("--lr", type=float, default=2.5e-3)
     ap.add_argument("--iq-limit", type=int, default=400)
     ap.add_argument("--tag-suffix", type=str, default="", help="Optional suffix for checkpoint filename")
+    ap.add_argument("--retrieval-prob", type=float, default=0.0, help="Prob per seq of splicing 2 disjoint long-range recall pairs (> W_swa)")
     ap.add_argument("--niah", action="store_true", help="Run zero-shot Needle-in-a-Haystack 512..8K after IQ suite")
     ap.add_argument("--models", type=str, default="v5,v5loop", help="Comma-separated: v5, v5loop")
     args = ap.parse_args()
@@ -215,8 +284,9 @@ def main():
             key_expand=2, swa_every=4, swa_window=args.swa_window,
             shared_ffn_dim=1024, gated_decay=True, tie_embeddings=True,
         )
-        lbl = f"HYDRA-v5 8L (46M, T={args.seq_len}, W={args.swa_window})"
-        train_model(f"hydra_v5_46m{suf}", lbl, cfg_v5, tr, va, enc, args.steps, args.batch, args.seq_len, args.lr, False, ckpt_dir, args.iq_limit, args.niah)
+        rtag = f", ret={int(args.retrieval_prob*100)}%" if args.retrieval_prob > 0 else ""
+        lbl = f"HYDRA-v5 8L (46M, T={args.seq_len}, W={args.swa_window}{rtag})"
+        train_model(f"hydra_v5_46m{suf}", lbl, cfg_v5, tr, va, enc, args.steps, args.batch, args.seq_len, args.lr, False, ckpt_dir, args.iq_limit, args.niah, args.retrieval_prob)
 
     if "v5loop" in selected:
         # Prelude 2L -> Core 4L (3x KeyExp2 + 1x SWA) x K=2 -> Coda 2L = 12 effective layers, EXACT SAME 46M params!
@@ -226,8 +296,9 @@ def main():
             n_prelude=2, n_coda=2, n_loops=2, loop_specific_pade=True,
             shared_ffn_dim=1024, gated_decay=True, tie_embeddings=True,
         )
-        lbl = f"HYDRA-v5-Loop+ (46M, K=2, W={args.swa_window})"
-        train_model(f"hydra_v5_loop_46m{suf}", lbl, cfg_v5l, tr, va, enc, args.steps, args.batch, args.seq_len, args.lr, True, ckpt_dir, args.iq_limit, args.niah)
+        rtag = f", ret={int(args.retrieval_prob*100)}%" if args.retrieval_prob > 0 else ""
+        lbl = f"HYDRA-v5-Loop+ (46M, K=2, W={args.swa_window}{rtag})"
+        train_model(f"hydra_v5_loop_46m{suf}", lbl, cfg_v5l, tr, va, enc, args.steps, args.batch, args.seq_len, args.lr, True, ckpt_dir, args.iq_limit, args.niah, args.retrieval_prob)
 
 
 if __name__ == "__main__":

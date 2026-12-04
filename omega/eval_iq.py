@@ -224,14 +224,14 @@ def eval_needle_haystack(
     print("\n" + "=" * 96, flush=True)
     print("  ZERO-SHOT NEEDLE-IN-A-HAYSTACK (4-way exact-needle acc & NLL gain vs no-needle, O(1) RAM)", flush=True)
     print("=" * 96, flush=True)
-    print(f"  {'Context L':>10} | {'4-Way Acc (rand=25%)':>20} | {'NLL Gain (nats)':>16} | {'Depths 10% / 50% / 90%':>26}", flush=True)
-    print("  " + "-" * 80, flush=True)
+    print(f"  {'Context L':>10} | {'4-Way Acc (rand=25%)':>20} | {'Avg NLL Gain':>13} | {'NLL Gain @ 10% / 50% / 90%':>28}", flush=True)
+    print("  " + "-" * 84, flush=True)
 
     for L in lengths:
         hits = 0
         total = 0
         nll_gains = []
-        depth_hits = {d: [0, 0] for d in depths}
+        depth_gains = {d: [] for d in depths}
         for t in range(n_trials):
             place, code = names[(t * 3 + L) % len(names)]
             distractors = [f"{rng.integers(1000, 9999)}" for _ in range(3)]
@@ -251,16 +251,6 @@ def eval_needle_haystack(
             for d in depths:
                 ins = int(hay_len * d)
                 ctx_ids = hay_slice[:ins] + needle_ids + hay_slice[ins:] + query_ids
-                # Prefill ctx once via streaming O(1) cache, then score the 4 short candidates!
-                # Actually, run forward on ctx once to get final-position cache? Even simpler & exact:
-                # Prefill ctx[:-1] with chunked forward, or single-step?
-                # Wait: model.forward() doesn't return cache; step() is O(1) per token, or chunked forward on B=4 is super fast up to 8K!
-                # Better: run forward on ctx + each candidate ONLY at the last few tokens?
-                # Since candidates are only 1-2 tokens, let's check first token logit at ctx[-1] (single forward pass!)
-                # Wait: 4-digit numbers in GPT-2 BPE are 1-2 tokens. Let's check exact candidate log-prob!
-                # Fast exact trick: run 1 forward pass on `ctx_ids` for token-0 logit; for 2-token codes, only 1 extra step!
-                # Even cleaner: `forward_with_state`? No, B=4 at L=4096 is only 16K tokens = 0.25s on M5 Max!
-                # For L=8192, run sequentially over the 4 candidates (B=1) to keep memory tiny: ~0.15s per pass!
                 scores = []
                 for cids in cand_ids:
                     full = ctx_ids + cids
@@ -272,7 +262,6 @@ def eval_needle_haystack(
                     mx.eval(nll)
                     scores.append(-float(nll.item()))
 
-                # Baseline without needle (only once per trial/L? No, depth-independent -> compute once at d==depths[0])
                 if d == depths[0]:
                     no_needle_ctx = hay_slice + query_ids
                     full_nn = no_needle_ctx + cand_ids[0]
@@ -284,18 +273,18 @@ def eval_needle_haystack(
                     mx.eval(nll_nn)
                     base_score = -float(nll_nn.item())
 
-                nll_gains.append(scores[0] - base_score)
+                g = scores[0] - base_score
+                nll_gains.append(g)
+                depth_gains[d].append(g)
                 ok = int(np.argmax(scores) == 0)
                 hits += ok
                 total += 1
-                depth_hits[d][0] += ok
-                depth_hits[d][1] += 1
 
         acc = 100.0 * hits / max(1, total)
         gain = float(np.mean(nll_gains))
-        d_str = " / ".join(f"{100.0 * depth_hits[d][0] / max(1, depth_hits[d][1]):4.0f}%" for d in depths)
-        print(f"  {L:>10d} | {acc:19.1f}% | {gain:+15.3f} | {d_str:>26}", flush=True)
-        results[L] = {"acc": acc, "nll_gain": gain}
+        d_str = " / ".join(f"{float(np.mean(depth_gains[d])):+6.2f}" for d in depths)
+        print(f"  {L:>10d} | {acc:19.1f}% | {gain:+12.3f} | {d_str:>28}", flush=True)
+        results[L] = {"acc": acc, "nll_gain": gain, "depth_gains": {d: float(np.mean(depth_gains[d])) for d in depths}}
     return results
 
 
