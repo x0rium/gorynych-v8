@@ -201,6 +201,13 @@ Full empirical report & honest failure-mode analysis in [docs/POST_TRANSFORMER_A
 - **Exp B — Free Geometry (`FWHT` Zero-Matrix Orthogonal Experts + `Padé`):** Replacing **`8.00 MB`** of dense MoE matrices with 0-byte Fast Walsh–Hadamard (`FWHT`) + 3 diagonals + Padé (**`198 KB` — `41.4×` smaller experts, `-46%` total weights**) stays within **`+1.5%` ppl** on `enwik8` (`1.5149` vs `1.4991`, faster train & decode) and **beats** `4.42M` dense MoE on `code_corpus.txt` (`1.5685` vs `1.6276`, **`-5.7%` ppl**). Pure zero-dense-FFN (`gpu_h=0`, `1.32M`) runs at **`12.5k tok/s`** FP32 decode (`2.0×` faster).
 - **Exp C — Pure $O(1)$ Multi-Scale Sharp Memory (`256 → 8192` Zero-Shot Recall):** Log-spaced half-lives (`2..32K`) + `NoPE` + `Padé` GLA kernels (`264 KB` RAM, zero Softmax/KV-cache) autonomously sharpen slow heads to **`327×–2151×`**, beating `MultiScale + ELU` at `L=8192` (`39.1%` vs `21.9%`, `+17.2 pts`) and matching `16.4 MB` Hybrid `3:1` RoPE Attention (`40.6%`, `50.0%` vs `46.9%` at `L=4096`) at **`63×` less RAM**.
 
+### 12. `HYDRA-Ω` Unified Architecture & Scaling Law (`D = 128 → 256 → 512`)
+
+Unifying all four pillars (`NoPE + Multi-Scale Padé-GLA + Top-2 FWHT-Padé + Muon Isometric Core`, full spec in [docs/HYDRA_OMEGA_SPEC.md](docs/HYDRA_OMEGA_SPEC.md), `./build/hydra-omega`):
+
+- **Unified Showdown (all models trained with `Muon`):** **`HYDRA-Ω-Lite` (`1.38M`, `2L×2`, `3.21×` smaller than `Llama-3 4.43M`)** beats `Llama-3 4.43M (Muon)` on **both** `enwik8 10 MB` (`1.7225` vs `1.7346`) and `big_code_corpus.txt` (`0.8378` vs `0.8531`) with **`248×` less RAM@8K** (`264 KB` vs `64.0 MB`), **`1.49×` faster training**, and **`2.1×` faster decode** (`6.7k` vs `3.2k tok/s`). **`HYDRA-Ω-4L` (`2.57M`, `-42%` weights)** reaches `1.6806` (`enwik8`) and `0.8215` (code — within `+0.0099` nats of `4.42M` dense `HYDRA-GR-KAN`).
+- **Scaling Law Falsification (`D = 128 → 256 → 512` on `10 MB enwik8`):** The gap $\mathcal{L}(\text{FWHT+Padé}) - \mathcal{L}(\text{Dense GR-KAN})$ **halved** from `D=128` (`+0.0620`) to `D=256` (`+0.0311`) and **stayed flat at `D=512` (`+0.0346`)** even as expert compression reached **`84.1×`** (`390 KB` vs `32.01 MB`, **`-48%` total weights**: `8.93M` vs `17.22M`) and training speedup widened to **`+17%`** (`13.3k` vs `11.4k tok/s`). `E = 16` saturates Top-2 diversity (`E = 64` adds `±0.002` nats).
+
 ---
 
 ## Quickstart
