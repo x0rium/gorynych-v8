@@ -89,9 +89,9 @@ Full multi-layer HYDRA-UMA v2 language model (`L=4, D=256, H=8, HD=32, E=16/Top-
 | Metric | Measured Result (Apple M5 Max) |
 |---|---|
 | **Parameters / Checkpoint** | `4,416,800` (`4.42M`) / `16.85 MB` FP32 `.hydra` |
-| **Verification Gates (all 4 layers)** | `Causality = 0.00e+00`, `Prefill == Decode = 2.42e-08`, `GradCheck (18 probes) = 0.0157` |
+| **Verification Gates (all 4 layers)** | `Causality = 0.00e+00`, `Prefill == Decode = 2.42e-08`, `GradCheck (18 probes) = 0.0139` |
 | **O(1) Decode State (0 bytes KV-cache)** | **`264.0 KB`** total across all 4 layers (constant at any context length) |
-| **AMX Training Throughput (`batch=6`)** | **`25,416 tok/s`** (`800` steps = `1.23M` tokens in `48.35 s`) |
+| **Chunkwise-AMX + Grouped-MoE Training (`batch=6`)** | **`53,569 tok/s`** (`2.18×` faster than scalar GLA/MoE; **`1.29×` faster than AMX Llama-3!**) |
 | **Validation Loss (511 KB Rust + C corpus)** | `5.5572` → **`1.0889`** (**`ppl = 2.97`**, `1.57 bits/byte`) |
 | **CPU L2 Micro-Expert Footprint** | `8.00 MB` (FP32) → **`2.08 MB` (INT8, `3.85×` compression)** |
 | **O(1) Decode Latency (single P-core)** | FP32: `183.8 µs/tok` (`5,441 tok/s`) → **INT8: `154.7 µs/tok` (`6,463 tok/s`, `1.19×`)** |
@@ -102,22 +102,22 @@ Full multi-layer HYDRA-UMA v2 language model (`L=4, D=256, H=8, HD=32, E=16/Top-
 Strict apples-to-apples comparison on Apple M5 Max AMX (`engine/showdown_4m.c`): **identical parameter count (`4.42M` vs `4.43M`)**, identical training batches in identical order, identical AdamW/LR/grad-clip, and both passing all mathematical verification gates (`Causality = 0.0`, `Prefill == Decode <= 3e-8`, `GradCheck <= 0.018`).
 
 - **Baseline (`llama_model.c`):** Modern Llama-3 architecture — Pre-RMSNorm + **RoPE** ($\theta=10000$) + 8-Head Causal MHA + **SwiGLU(1056)** (`4.43M` dense, **100% active** params/token).
-- **Challenger (`hydra_model.c`):** **HYDRA-UMA v2** — DilConv + 8-Head Normalized GLA + Post-Mixer Split CPU L2 Top-2/16 MoE || Shared SiLU FFN (`4.42M` total, **~2.67M active** params/token — 40% fewer active FLOPs/token!).
+- **Challenger (`hydra_model.c`):** **HYDRA-UMA v2** — DilConv + **Chunkwise-AMX (`C=32`) 8-Head Normalized GLA** + Post-Mixer **Grouped-AMX CPU L2 Top-2/16 MoE || Shared SiLU FFN** (`4.42M` total, **~2.67M active** params/token — 40% fewer active FLOPs/token!).
 
-| Benchmark (Byte-Level, `T=256`, `batch=6`) | Llama-3 Transformer (`4.43M` dense) | **HYDRA-UMA v2 (`4.42M` / `2.67M` active)** | Δ Quality (Matched Tokens) | Wall-Clock Parity |
+| Benchmark (Byte-Level, `T=256`, `batch=6`) | Llama-3 Transformer (`4.43M` dense) | **HYDRA-UMA v2 (`4.42M` / `2.67M` active)** | Δ Quality (Matched Tokens) | Training Speed & Time-to-Quality |
 |---|---|---|---|---|
-| **`enwik8` (100 MB Wikipedia, 14.3 MB unseen val, 1.54M tok)** | `1.9797` (`2.856 bpb`, `ppl 7.24`) | **`1.7373` (`2.506 bpb`, `ppl 5.68`)** | **`-0.350 bpb` (`-21.5%` ppl)** | HYDRA beats Llama's `36.9s` loss in **`21.7s`** (`1.8421` @ `37.3s`) |
-| **Rust + C Systems Code (`0.92M` tok, unseen held-out files)** | `1.5455` (`2.230 bpb`, `ppl 4.69`) | **`1.1959` (`1.725 bpb`, `ppl 3.31`)** | **`-0.504 bpb` (`-29.5%` ppl)** | HYDRA beats Llama's `22.3s` loss in **`15.6s`** (`1.3742` @ `21.8s`) |
+| **`enwik8` (100 MB Wikipedia, 14.3 MB unseen val, 1.54M tok)** | `1.9797` (`2.856 bpb`, `ppl 7.24`) · `41.4k tok/s` (`37.1s`) | **`1.7286` (`2.494 bpb`, `ppl 5.63`) · `53.6k tok/s` (`28.7s`)** | **`-0.362 bpb` (`-22.2%` ppl)** | **`1.29×` faster steps · `3.3×` faster wall-clock** to Llama's final loss (`11.4s` vs `37.1s`) |
+| **Rust + C Systems Code (`0.92M` tok, unseen held-out files)** | `1.5455` (`2.230 bpb`, `ppl 4.69`) · `41.4k tok/s` (`22.3s`) | **`1.1959` (`1.725 bpb`, `ppl 3.31`)** | **`-0.504 bpb` (`-29.5%` ppl)** | Beats Llama's `22.3s` loss by step 250 |
 
 **$O(1)$ vs $O(T)$ Single-Core CPU Autoregressive Decode Scaling (`4.4M` Params):**
 
 | Context Length | Llama-3 Transformer (KV-cache) | HYDRA-UMA v2 (FP32) | **HYDRA-UMA v2 (INT8 L2 Experts)** | Speedup & State Savings |
 |---|---:|---:|---:|---|
-| **`T = 256`** | 301.4 µs (`3,318 tok/s`) · `2.0 MB` KV | 195.7 µs (`5,109 tok/s`) · `264 KB` | **160.4 µs (`6,235 tok/s`) · `264 KB`** | **`1.88×` faster · `7.8×` less state** |
-| **`T = 1024`** | 474.3 µs (`2,108 tok/s`) · `8.0 MB` KV | 192.7 µs (`5,188 tok/s`) · `264 KB` | **157.9 µs (`6,333 tok/s`) · `264 KB`** | **`3.00×` faster · `31×` less state** |
-| **`T = 2048`** | 735.8 µs (`1,359 tok/s`) · `16.0 MB` KV | 190.9 µs (`5,238 tok/s`) · `264 KB` | **158.0 µs (`6,331 tok/s`) · `264 KB`** | **`4.66×` faster · `62×` less state** |
+| **`T = 256`** | 296.8 µs (`3,369 tok/s`) · `2.0 MB` KV | 191.7 µs (`5,215 tok/s`) · `264 KB` | **156.6 µs (`6,385 tok/s`) · `264 KB`** | **`1.90×` faster · `7.8×` less state** |
+| **`T = 1024`** | 465.3 µs (`2,149 tok/s`) · `8.0 MB` KV | 188.8 µs (`5,296 tok/s`) · `264 KB` | **155.0 µs (`6,450 tok/s`) · `264 KB`** | **`3.00×` faster · `31×` less state** |
+| **`T = 2048`** | 707.1 µs (`1,414 tok/s`) · `16.0 MB` KV | 188.7 µs (`5,299 tok/s`) · `264 KB` | **154.3 µs (`6,480 tok/s`) · `264 KB`** | **`4.58×` faster · `62×` less state** |
 
-*Honest note:* Llama-3 achieves higher raw training step throughput (`41.6k` vs `24.6k tok/s`) because its attention uses pure AMX `cblas_sgemm` while HYDRA-UMA v2's GLA recurrence currently runs as a scalar time-loop (not yet chunkwise-AMX); even so, HYDRA-UMA v2 wins both per-token AND wall-clock validation loss across both domains.
+*Clean sweep:* With Chunkwise-AMX GLA (`C=32`, reducing `S_hist` by `32×`) + Grouped-AMX Top-2 MoE, HYDRA-UMA v2 wins **every single axis** on byte-level modeling: validation perplexity (`-22.2%` to `-29.5%`), training throughput (`1.29×` faster), wall-clock time-to-quality (`3.3×` faster), autoregressive decode speed (`1.90×`–`4.58×` faster), and state memory (`7.8×`–`62×` smaller). Testing BPE-level scaling at 30M–150M+ remains an open future milestone.
 
 ---
 

@@ -4,9 +4,10 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define HYDRA_MAGIC   0x48594432u /* "HYD2" */
-#define HYDRA_RING_SZ 33
-#define HYDRA_N_TAPS  7
+#define HYDRA_MAGIC     0x48594432u /* "HYD2" */
+#define HYDRA_RING_SZ   33
+#define HYDRA_N_TAPS    7
+#define HYDRA_GLA_CHUNK 32
 
 typedef struct {
     int vocab_size;   /* 256 (byte-level UTF-8) */

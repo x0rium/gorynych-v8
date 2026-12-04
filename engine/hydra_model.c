@@ -339,8 +339,9 @@ HydraActs *hydra_acts_create(HydraConfig cfg) {
     a->Q       = (float *)calloc(L * T * D, sizeof(float));
     a->K       = (float *)calloc(L * T * D, sizeof(float));
     a->V       = (float *)calloc(L * T * D, sizeof(float));
-    a->S_hist  = (float *)calloc(L * H * T * HD * HD, sizeof(float));
-    a->Z_hist  = (float *)calloc(L * H * T * HD, sizeof(float));
+    size_t n_chunks = (T + HYDRA_GLA_CHUNK - 1) / HYDRA_GLA_CHUNK;
+    a->S_hist  = (float *)calloc(L * H * n_chunks * HD * HD, sizeof(float));
+    a->Z_hist  = (float *)calloc(L * H * n_chunks * HD, sizeof(float));
     a->D_hist  = (float *)calloc(L * H * T, sizeof(float));
     a->C       = (float *)calloc(L * T * D, sizeof(float));
     a->mid     = (float *)calloc(L * T * D, sizeof(float));
@@ -355,8 +356,8 @@ HydraActs *hydra_acts_create(HydraConfig cfg) {
     a->lnf_inv = (float *)calloc(T, sizeof(float));
     a->logits  = (float *)calloc(T * V, sizeof(float));
 
-    /* Scratch buffers for backward pass (d_x, d_mix, d_xm, dC, dQ, dK, dV, d_xc, d_xn1, d_gh, d_logits) */
-    size_t max_buf = 9 * T * D + T * GH + T * V + T * (size_t)cfg.n_experts;
+    /* Scratch buffers for backward pass + grouped-AMX MoE temporary workspaces */
+    size_t max_buf = 9 * T * D + T * GH + T * V + T * (size_t)cfg.n_experts + 6 * T * D + 4 * T * EH;
     a->bwd_tmp = (float *)calloc(max_buf, sizeof(float));
     a->bwd_tmp_floats = max_buf;
     return a;
@@ -413,8 +414,9 @@ static double hydra_forward_backward_f64(
         float *Q      = a->Q    + (size_t)l * T * D;
         float *K      = a->K    + (size_t)l * T * D;
         float *Vbuf   = a->V    + (size_t)l * T * D;
-        float *Sh_l   = a->S_hist + (size_t)l * H * T * HD2;
-        float *Zh_l   = a->Z_hist + (size_t)l * H * T * HD;
+        const int n_chunks = (T + HYDRA_GLA_CHUNK - 1) / HYDRA_GLA_CHUNK;
+        float *Sh_l   = a->S_hist + (size_t)l * H * n_chunks * HD2;
+        float *Zh_l   = a->Z_hist + (size_t)l * H * n_chunks * HD;
         float *Dh_l   = a->D_hist + (size_t)l * H * T;
         float *Cbuf   = a->C    + (size_t)l * T * D;
         float *mid    = a->mid  + (size_t)l * T * D;
@@ -449,44 +451,99 @@ static double hydra_forward_backward_f64(
         matmul_nt(T, D, D, xc, lw + ly.wk, K, 0.0f);
         matmul_nt(T, D, D, xc, lw + ly.wv, Vbuf, 0.0f);
 
-        /* O(1) Normalized Multi-Scale GLA Recurrence */
+        /* Chunkwise-AMX O(1) Normalized Multi-Scale GLA Recurrence (C=32) */
         const float *dec = lw + ly.decay;
         for (int h = 0; h < H; h++) {
             int ho = h * HD;
             float ah = sigm_(dec[h]);
+            float pow_a[HYDRA_GLA_CHUNK + 1];
+            pow_a[0] = 1.0f;
+            for (int r = 1; r <= HYDRA_GLA_CHUNK; r++) pow_a[r] = pow_a[r - 1] * ah;
+
             float S[64 * 64]; /* HD <= 64 */
             float Z[64];
             memset(S, 0, (size_t)HD2 * sizeof(float));
             memset(Z, 0, (size_t)HD * sizeof(float));
-            float *Sh_base = Sh_l + (size_t)h * T * HD2;
-            float *Zh_base = Zh_l + (size_t)h * T * HD;
+            float *Sh_base = Sh_l + (size_t)h * n_chunks * HD2;
+            float *Zh_base = Zh_l + (size_t)h * n_chunks * HD;
             float *Dh_base = Dh_l + (size_t)h * T;
 
-            for (int t = 0; t < T; t++) {
-                const float *qt = Q + (size_t)t * D + ho;
-                const float *kt = K + (size_t)t * D + ho;
-                const float *vt = Vbuf + (size_t)t * D + ho;
-                float fq[64], fk[64];
-                for (int d = 0; d < HD; d++) {
-                    fq[d] = phi_(qt[d]) * inv_hd;
-                    fk[d] = phi_(kt[d]) * inv_hd;
+            float fq[HYDRA_GLA_CHUNK * 64];
+            float fk[HYDRA_GLA_CHUNK * 64];
+            float qt_buf[HYDRA_GLA_CHUNK * 64];
+            float kt_buf[HYDRA_GLA_CHUNK * 64];
+            float v_buf[HYDRA_GLA_CHUNK * 64];
+            float A_mat[HYDRA_GLA_CHUNK * HYDRA_GLA_CHUNK];
+            float num_buf[HYDRA_GLA_CHUNK * 64];
+
+            for (int ci = 0; ci < n_chunks; ci++) {
+                int t0 = ci * HYDRA_GLA_CHUNK;
+                int Lc = (t0 + HYDRA_GLA_CHUNK <= T) ? HYDRA_GLA_CHUNK : (T - t0);
+
+                /* Save chunk entry states S^(c), Z^(c) for exact chunkwise BPTT */
+                memcpy(Sh_base + (size_t)ci * HD2, S, (size_t)HD2 * sizeof(float));
+                memcpy(Zh_base + (size_t)ci * HD,  Z, (size_t)HD  * sizeof(float));
+
+                for (int r = 0; r < Lc; r++) {
+                    int t = t0 + r;
+                    const float *qrow = Q    + (size_t)t * D + ho;
+                    const float *krow = K    + (size_t)t * D + ho;
+                    const float *vrow = Vbuf + (size_t)t * D + ho;
+                    float pr = pow_a[r + 1];
+                    float wr = pow_a[Lc - 1 - r];
+                    float *fqr = fq + r * HD;
+                    float *fkr = fk + r * HD;
+                    float *qtr = qt_buf + r * HD;
+                    float *ktr = kt_buf + r * HD;
+                    float *vr  = v_buf + r * HD;
+                    for (int d = 0; d < HD; d++) {
+                        float qv = phi_(qrow[d]) * inv_hd;
+                        float kv = phi_(krow[d]) * inv_hd;
+                        fqr[d] = qv;
+                        fkr[d] = kv;
+                        qtr[d] = qv * pr;
+                        ktr[d] = kv * wr;
+                        vr[d]  = vrow[d];
+                    }
                 }
+
+                /* Intra-chunk attention matrix A[Lc, Lc] = (fq @ fk^T) * causal_decay */
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                            Lc, Lc, HD, 1.0f, fq, HD, fk, HD, 0.0f, A_mat, Lc);
+                for (int r = 0; r < Lc; r++) {
+                    float *ar = A_mat + r * Lc;
+                    float row_sum = 0.0f;
+                    for (int s = 0; s <= r; s++) {
+                        float v = ar[s] * pow_a[r - s];
+                        ar[s] = v;
+                        row_sum += v;
+                    }
+                    for (int s = r + 1; s < Lc; s++) ar[s] = 0.0f;
+                    float den = 1e-4f + dot_f32_neon(qt_buf + r * HD, Z, HD) + row_sum;
+                    Dh_base[t0 + r] = den;
+                }
+
+                /* Num[Lc, HD] = qt_buf @ S + A_mat @ v_buf (2 AMX sgemms!) */
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                            Lc, HD, HD, 1.0f, qt_buf, HD, S, HD, 0.0f, num_buf, HD);
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                            Lc, HD, Lc, 1.0f, A_mat, Lc, v_buf, HD, 1.0f, num_buf, HD);
+
+                for (int r = 0; r < Lc; r++) {
+                    float inv_den = 1.0f / Dh_base[t0 + r];
+                    float *ct = Cbuf + (size_t)(t0 + r) * D + ho;
+                    const float *nr = num_buf + r * HD;
+                    for (int j = 0; j < HD; j++) ct[j] = nr[j] * inv_den;
+                }
+
+                /* Advance chunk state: S = a^Lc * S + kt_buf^T @ v_buf (1 AMX sgemm!) */
+                float aL = pow_a[Lc];
+                cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans,
+                            HD, HD, Lc, 1.0f, kt_buf, HD, v_buf, HD, aL, S, HD);
                 for (int i = 0; i < HD; i++) {
-                    float ki = fk[i];
-                    Z[i] = ah * Z[i] + ki;
-                    float *Si = S + i * HD;
-                    for (int j = 0; j < HD; j++) Si[j] = ah * Si[j] + ki * vt[j];
-                }
-                memcpy(Sh_base + (size_t)t * HD2, S, (size_t)HD2 * sizeof(float));
-                memcpy(Zh_base + (size_t)t * HD, Z, (size_t)HD * sizeof(float));
-                float denom = 1e-4f + dot_f32_neon(fq, Z, HD);
-                Dh_base[t] = denom;
-                float inv_den = 1.0f / denom;
-                float *ct = Cbuf + (size_t)t * D + ho;
-                for (int j = 0; j < HD; j++) {
-                    float acc = 0.0f;
-                    for (int i = 0; i < HD; i++) acc += fq[i] * S[i * HD + j];
-                    ct[j] = acc * inv_den;
+                    float acc = aL * Z[i];
+                    for (int r = 0; r < Lc; r++) acc += kt_buf[r * HD + i];
+                    Z[i] = acc;
                 }
             }
         }
@@ -506,10 +563,12 @@ static double hydra_forward_backward_f64(
         for (size_t i = 0; i < (size_t)T * GH; i++) gact[i] = silu_(gpre[i]);
         matmul_nt(T, D, GH, gact, lw + ly.gw2, x_next, 1.0f);
 
-        /* Branch A (CPU L2 Top-2-of-16 ReLU^2 Micro-MoE) -> accumulates into x_next! */
+        /* Branch A (CPU L2 Top-2-of-16 ReLU^2 Micro-MoE via Grouped AMX sgemm!) */
         matmul_nt(T, E, D, xm, lw + ly.router, router_scores, 0.0f);
         const float *ew1 = lw + ly.ew1;
         const float *ew2 = lw + ly.ew2;
+        int e_cnt[64];
+        memset(e_cnt, 0, (size_t)E * sizeof(int));
         for (int t = 0; t < T; t++) {
             const float *rs = router_scores + (size_t)t * E;
             int e0 = 0, e1 = 1;
@@ -521,34 +580,59 @@ static double hydra_forward_backward_f64(
             float mx = s0 > s1 ? s0 : s1;
             float w0 = expf(s0 - mx), w1 = expf(s1 - mx);
             float inv_w = 1.0f / (w0 + w1);
-            w0 *= inv_w; w1 *= inv_w;
             tidx[t * 2 + 0] = e0; tidx[t * 2 + 1] = e1;
-            tw[t * 2 + 0]   = w0; tw[t * 2 + 1]   = w1;
+            tw[t * 2 + 0]   = w0 * inv_w; tw[t * 2 + 1] = w1 * inv_w;
+            e_cnt[e0]++;
+            e_cnt[e1]++;
+        }
+        int e_off[65];
+        e_off[0] = 0;
+        for (int e = 0; e < E; e++) e_off[e + 1] = e_off[e] + e_cnt[e];
+        int e_cur[64];
+        memcpy(e_cur, e_off, (size_t)E * sizeof(int));
+        /* Pack routed (t, k) pairs into contiguous per-expert buckets (max 2*T <= 2048) */
+        int bucket_tk[4096];
+        for (int t = 0; t < T; t++) {
+            int e0 = tidx[t * 2 + 0], e1 = tidx[t * 2 + 1];
+            bucket_tk[e_cur[e0]++] = t * 2 + 0;
+            bucket_tk[e_cur[e1]++] = t * 2 + 1;
+        }
+        float *moe_X   = router_scores + (size_t)T * E; /* [2*T, D] */
+        float *moe_Out = moe_X   + (size_t)2 * T * D;   /* [2*T, D] */
+        float *moe_Pre = moe_Out + (size_t)2 * T * D;   /* [2*T, EH] */
+        float *moe_Act = moe_Pre + (size_t)2 * T * EH;  /* [2*T, EH] */
 
-            const float *xmt = xm + (size_t)t * D;
-            float *xnt_out = x_next + (size_t)t * D;
-            int exps[2] = {e0, e1};
-            float ews[2] = {w0, w1};
-            for (int k = 0; k < 2; k++) {
-                int e = exps[k];
-                float ew = ews[k];
-                const float *w1e = ew1 + (size_t)e * EH * D;
-                const float *w2e = ew2 + (size_t)e * D * EH;
-                float *pre = mpre + (size_t)(t * 2 + k) * EH;
-                float act[128];
+        for (int e = 0; e < E; e++) {
+            int n = e_cnt[e];
+            if (n == 0) continue;
+            int base = e_off[e];
+            for (int i = 0; i < n; i++) {
+                int tk = bucket_tk[base + i];
+                int t = tk >> 1;
+                memcpy(moe_X + (size_t)i * D, xm + (size_t)t * D, (size_t)D * sizeof(float));
+            }
+            const float *w1e = ew1 + (size_t)e * EH * D;
+            const float *w2e = ew2 + (size_t)e * D * EH;
+            matmul_nt(n, EH, D, moe_X, w1e, moe_Pre, 0.0f);
+            for (int i = 0; i < n; i++) {
+                int tk = bucket_tk[base + i];
+                const float *pr = moe_Pre + (size_t)i * EH;
+                float *dst_pre  = mpre + (size_t)tk * EH;
+                float *ar       = moe_Act + (size_t)i * EH;
                 for (int h = 0; h < EH; h++) {
-                    float s = dot_f32_neon(w1e + (size_t)h * D, xmt, D);
-                    pre[h] = s;
-                    act[h] = s > 0.0f ? (s * s) : 0.0f;
+                    float s = pr[h];
+                    dst_pre[h] = s;
+                    ar[h] = s > 0.0f ? (s * s) : 0.0f;
                 }
-                for (int d = 0; d < D; d++) {
-                    const float *wd = w2e + (size_t)d * EH;
-                    float s = 0.0f;
-                    for (int h = 0; h < EH; h++) {
-                        if (act[h] > 0.0f) s += wd[h] * act[h];
-                    }
-                    xnt_out[d] += ew * s;
-                }
+            }
+            matmul_nt(n, D, EH, moe_Act, w2e, moe_Out, 0.0f);
+            for (int i = 0; i < n; i++) {
+                int tk = bucket_tk[base + i];
+                int t = tk >> 1;
+                float ew = tw[tk];
+                float *xnt_out = x_next + (size_t)t * D;
+                const float *oe = moe_Out + (size_t)i * D;
+                for (int d = 0; d < D; d++) xnt_out[d] += ew * oe[d];
             }
         }
     }
@@ -612,8 +696,9 @@ static double hydra_forward_backward_f64(
         const float *Q    = a->Q    + (size_t)l * T * D;
         const float *K    = a->K    + (size_t)l * T * D;
         const float *Vbuf = a->V    + (size_t)l * T * D;
-        const float *Sh_l = a->S_hist + (size_t)l * H * T * HD2;
-        const float *Zh_l = a->Z_hist + (size_t)l * H * T * HD;
+        const int n_chunks = (T + HYDRA_GLA_CHUNK - 1) / HYDRA_GLA_CHUNK;
+        const float *Sh_l = a->S_hist + (size_t)l * H * n_chunks * HD2;
+        const float *Zh_l = a->Z_hist + (size_t)l * H * n_chunks * HD;
         const float *Dh_l = a->D_hist + (size_t)l * H * T;
         const float *Cbuf = a->C    + (size_t)l * T * D;
         const float *mid  = a->mid  + (size_t)l * T * D;
@@ -632,59 +717,95 @@ static double hydra_forward_backward_f64(
         matmul_tn(GH, D, T, d_gh, xm, dlw + ly.gw1, 1.0f);
         matmul_nn(T, D, GH, d_gh, lw + ly.gw1, d_xm, 0.0f);
 
-        /* CPU Top-2 MoE backward -> accumulates into SAME d_xm */
+        /* CPU Top-2 MoE backward via Grouped AMX sgemm -> accumulates into SAME d_xm */
         const float *rtr = lw + ly.router, *ew1 = lw + ly.ew1, *ew2 = lw + ly.ew2;
         float *drtr = dlw + ly.router, *dew1 = dlw + ly.ew1, *dew2 = dlw + ly.ew2;
+        int e_cnt[64], e_off[65], e_cur[64];
+        memset(e_cnt, 0, (size_t)E * sizeof(int));
         for (int t = 0; t < T; t++) {
-            const float *dot = d_x + (size_t)t * D;
-            const float *xmt = xm + (size_t)t * D;
-            float *dxmt = d_xm + (size_t)t * D;
-            int exps[2] = {tidx[t * 2 + 0], tidx[t * 2 + 1]};
-            float ews[2] = {tw[t * 2 + 0], tw[t * 2 + 1]};
-            float d_ew[2] = {0.0f, 0.0f};
+            e_cnt[tidx[t * 2 + 0]]++;
+            e_cnt[tidx[t * 2 + 1]]++;
+        }
+        e_off[0] = 0;
+        for (int e = 0; e < E; e++) e_off[e + 1] = e_off[e] + e_cnt[e];
+        memcpy(e_cur, e_off, (size_t)E * sizeof(int));
+        int bucket_tk[4096];
+        for (int t = 0; t < T; t++) {
+            bucket_tk[e_cur[tidx[t * 2 + 0]]++] = t * 2 + 0;
+            bucket_tk[e_cur[tidx[t * 2 + 1]]++] = t * 2 + 1;
+        }
 
-            for (int k = 0; k < 2; k++) {
-                int e = exps[k];
-                float ew = ews[k];
-                const float *w1e = ew1 + (size_t)e * EH * D;
-                const float *w2e = ew2 + (size_t)e * D * EH;
-                float *dw1e = dew1 + (size_t)e * EH * D;
-                float *dw2e = dew2 + (size_t)e * D * EH;
-                const float *pre = mpre + (size_t)(t * 2 + k) * EH;
-                float act[128], d_act[128];
+        float *moe_X     = d_gh      + (size_t)T * GH;       /* [2*T, D] */
+        float *moe_dYraw = moe_X     + (size_t)2 * T * D;    /* [2*T, D] (reused as moe_dX) */
+        float *moe_dYsc  = moe_dYraw + (size_t)2 * T * D;    /* [2*T, D] */
+        float *moe_Act   = moe_dYsc  + (size_t)2 * T * D;    /* [2*T, EH] */
+        float *moe_dAct  = moe_Act   + (size_t)2 * T * EH;   /* [2*T, EH] (reused as moe_dPre) */
+        float d_ew_all[4096];
+
+        for (int e = 0; e < E; e++) {
+            int n = e_cnt[e];
+            if (n == 0) continue;
+            int base = e_off[e];
+            for (int i = 0; i < n; i++) {
+                int tk = bucket_tk[base + i];
+                int t = tk >> 1;
+                float ew = tw[tk];
+                const float *xmt = xm + (size_t)t * D;
+                const float *dot = d_x + (size_t)t * D;
+                memcpy(moe_X + (size_t)i * D, xmt, (size_t)D * sizeof(float));
+                memcpy(moe_dYraw + (size_t)i * D, dot, (size_t)D * sizeof(float));
+                float *dysc = moe_dYsc + (size_t)i * D;
+                for (int d = 0; d < D; d++) dysc[d] = ew * dot[d];
+                const float *pre = mpre + (size_t)tk * EH;
+                float *ar = moe_Act + (size_t)i * EH;
+                for (int h = 0; h < EH; h++) ar[h] = pre[h] > 0.0f ? (pre[h] * pre[h]) : 0.0f;
+            }
+            const float *w1e = ew1 + (size_t)e * EH * D;
+            const float *w2e = ew2 + (size_t)e * D * EH;
+            float *dw1e = dew1 + (size_t)e * EH * D;
+            float *dw2e = dew2 + (size_t)e * D * EH;
+
+            /* dew2_e += dY_scaled^T @ Act_e (AMX) */
+            matmul_tn(D, EH, n, moe_dYsc, moe_Act, dw2e, 1.0f);
+            /* dAct_raw = dY_raw @ w2e (AMX) */
+            matmul_nn(n, EH, D, moe_dYraw, w2e, moe_dAct, 0.0f);
+
+            for (int i = 0; i < n; i++) {
+                int tk = bucket_tk[base + i];
+                float ew = tw[tk];
+                const float *pre = mpre + (size_t)tk * EH;
+                const float *ar  = moe_Act + (size_t)i * EH;
+                float *dar       = moe_dAct + (size_t)i * EH;
+                /* Exact router weight gradient: dot(d_x[t], y_ed) == dot(d_x[t] @ w2e, Act_e) */
+                d_ew_all[tk] = dot_f32_neon(dar, ar, EH);
                 for (int h = 0; h < EH; h++) {
-                    act[h] = pre[h] > 0.0f ? (pre[h] * pre[h]) : 0.0f;
-                    d_act[h] = 0.0f;
-                }
-                for (int d = 0; d < D; d++) {
-                    float g = dot[d];
-                    const float *wd = w2e + (size_t)d * EH;
-                    float *dwd = dw2e + (size_t)d * EH;
-                    float y_ed = 0.0f;
-                    for (int h = 0; h < EH; h++) {
-                        if (act[h] > 0.0f) {
-                            y_ed += wd[h] * act[h];
-                            dwd[h] += (ew * g) * act[h];
-                            d_act[h] += (ew * g) * wd[h];
-                        }
-                    }
-                    d_ew[k] += g * y_ed;
-                }
-                for (int h = 0; h < EH; h++) {
-                    if (pre[h] > 0.0f) {
-                        float dp = d_act[h] * (2.0f * pre[h]);
-                        const float *wh = w1e + (size_t)h * D;
-                        float *dwh = dw1e + (size_t)h * D;
-                        for (int d = 0; d < D; d++) {
-                            dwh[d] += dp * xmt[d];
-                            dxmt[d] += dp * wh[d];
-                        }
-                    }
+                    dar[h] = (pre[h] > 0.0f) ? (ew * dar[h] * (2.0f * pre[h])) : 0.0f;
                 }
             }
-            float dot_w = ews[0] * d_ew[0] + ews[1] * d_ew[1];
+            /* dew1_e += dPre^T @ X_e (AMX); dX_e = dPre @ w1e (AMX, reuses moe_dYraw) */
+            matmul_tn(EH, D, n, moe_dAct, moe_X, dw1e, 1.0f);
+            matmul_nn(n, D, EH, moe_dAct, w1e, moe_dYraw, 0.0f);
+
+            for (int i = 0; i < n; i++) {
+                int tk = bucket_tk[base + i];
+                int t = tk >> 1;
+                float *dxmt = d_xm + (size_t)t * D;
+                const float *dxe = moe_dYraw + (size_t)i * D;
+                for (int d = 0; d < D; d++) dxmt[d] += dxe[d];
+            }
+        }
+        /* Router backward */
+        for (int t = 0; t < T; t++) {
+            const float *xmt = xm + (size_t)t * D;
+            float *dxmt = d_xm + (size_t)t * D;
+            int e0 = tidx[t * 2 + 0], e1 = tidx[t * 2 + 1];
+            float w0 = tw[t * 2 + 0], w1 = tw[t * 2 + 1];
+            float de0 = d_ew_all[t * 2 + 0], de1 = d_ew_all[t * 2 + 1];
+            float dot_w = w0 * de0 + w1 * de1;
+            int exps[2] = {e0, e1};
+            float dscs[2] = { w0 * (de0 - dot_w), w1 * (de1 - dot_w) };
             for (int k = 0; k < 2; k++) {
-                float dsc = ews[k] * (d_ew[k] - dot_w);
+                float dsc = dscs[k];
                 const float *re = rtr + (size_t)exps[k] * D;
                 float *dre = drtr + (size_t)exps[k] * D;
                 for (int d = 0; d < D; d++) {
@@ -701,7 +822,7 @@ static double hydra_forward_backward_f64(
         matmul_tn(D, D, T, d_x, Cbuf, dlw + ly.wo, 1.0f);
         matmul_nn(T, D, D, d_x, lw + ly.wo, dC, 0.0f);
 
-        /* BPTT through Normalized Multi-Scale GLA */
+        /* Exact Chunkwise-AMX BPTT through Normalized Multi-Scale GLA (C=32) */
         memset(dQ, 0, (size_t)T * D * sizeof(float));
         memset(dK, 0, (size_t)T * D * sizeof(float));
         memset(dV, 0, (size_t)T * D * sizeof(float));
@@ -710,65 +831,183 @@ static double hydra_forward_backward_f64(
         for (int h = 0; h < H; h++) {
             int ho = h * HD;
             float ah = sigm_(dec[h]);
-            const float *Sh_base = Sh_l + (size_t)h * T * HD2;
-            const float *Zh_base = Zh_l + (size_t)h * T * HD;
+            float pow_a[HYDRA_GLA_CHUNK + 1];
+            pow_a[0] = 1.0f;
+            for (int r = 1; r <= HYDRA_GLA_CHUNK; r++) pow_a[r] = pow_a[r - 1] * ah;
+
+            const float *Sh_base = Sh_l + (size_t)h * n_chunks * HD2;
+            const float *Zh_base = Zh_l + (size_t)h * n_chunks * HD;
             const float *Dh_base = Dh_l + (size_t)h * T;
             float dS[64 * 64], dZ[64];
             memset(dS, 0, (size_t)HD2 * sizeof(float));
             memset(dZ, 0, (size_t)HD * sizeof(float));
             float d_ah = 0.0f;
 
-            for (int t = T - 1; t >= 0; t--) {
-                const float *qt  = Q    + (size_t)t * D + ho;
-                const float *kt  = K    + (size_t)t * D + ho;
-                const float *vt  = Vbuf + (size_t)t * D + ho;
-                const float *ct  = Cbuf + (size_t)t * D + ho;
-                const float *dct = dC   + (size_t)t * D + ho;
-                const float *St  = Sh_base + (size_t)t * HD2;
-                const float *Zt  = Zh_base + (size_t)t * HD;
-                float inv_den = 1.0f / Dh_base[t];
-                float *dqt = dQ + (size_t)t * D + ho;
-                float *dkt = dK + (size_t)t * D + ho;
-                float *dvt = dV + (size_t)t * D + ho;
+            float fq[HYDRA_GLA_CHUNK * 64];
+            float fk[HYDRA_GLA_CHUNK * 64];
+            float qt_buf[HYDRA_GLA_CHUNK * 64];
+            float kt_buf[HYDRA_GLA_CHUNK * 64];
+            float v_buf[HYDRA_GLA_CHUNK * 64];
+            float dnum[HYDRA_GLA_CHUNK * 64];
+            float dden[HYDRA_GLA_CHUNK];
+            float G_mat[HYDRA_GLA_CHUNK * HYDRA_GLA_CHUNK];
+            float A_mat[HYDRA_GLA_CHUNK * HYDRA_GLA_CHUNK];
+            float dA_mat[HYDRA_GLA_CHUNK * HYDRA_GLA_CHUNK];
+            float dG_mat[HYDRA_GLA_CHUNK * HYDRA_GLA_CHUNK];
+            float dQ_c[HYDRA_GLA_CHUNK * 64];
+            float dK_c[HYDRA_GLA_CHUNK * 64];
+            float dV_c[HYDRA_GLA_CHUNK * 64];
+            float dQt[HYDRA_GLA_CHUNK * 64];
+            float dKt[HYDRA_GLA_CHUNK * 64];
 
-                float fq[64], fk[64], d_num[64];
-                for (int d = 0; d < HD; d++) {
-                    fq[d] = phi_(qt[d]) * inv_hd;
-                    fk[d] = phi_(kt[d]) * inv_hd;
-                }
-                float d_denom = 0.0f;
-                for (int j = 0; j < HD; j++) {
-                    d_num[j] = dct[j] * inv_den;
-                    d_denom -= dct[j] * ct[j] * inv_den;
-                }
-                for (int i = 0; i < HD; i++) {
-                    float dfq = d_denom * Zt[i];
-                    dZ[i] += d_denom * fq[i];
-                    const float *Si = St + i * HD;
-                    float *dSi = dS + i * HD;
-                    for (int j = 0; j < HD; j++) {
-                        dfq += d_num[j] * Si[j];
-                        dSi[j] += fq[i] * d_num[j];
+            for (int ci = n_chunks - 1; ci >= 0; ci--) {
+                int t0 = ci * HYDRA_GLA_CHUNK;
+                int Lc = (t0 + HYDRA_GLA_CHUNK <= T) ? HYDRA_GLA_CHUNK : (T - t0);
+                const float *Sc = Sh_base + (size_t)ci * HD2;
+                const float *Zc = Zh_base + (size_t)ci * HD;
+
+                for (int r = 0; r < Lc; r++) {
+                    int t = t0 + r;
+                    const float *qrow = Q    + (size_t)t * D + ho;
+                    const float *krow = K    + (size_t)t * D + ho;
+                    const float *vrow = Vbuf + (size_t)t * D + ho;
+                    const float *ct   = Cbuf + (size_t)t * D + ho;
+                    const float *dct  = dC   + (size_t)t * D + ho;
+                    float pr = pow_a[r + 1];
+                    float wr = pow_a[Lc - 1 - r];
+                    float inv_den = 1.0f / Dh_base[t];
+                    float *fqr = fq + r * HD;
+                    float *fkr = fk + r * HD;
+                    float *qtr = qt_buf + r * HD;
+                    float *ktr = kt_buf + r * HD;
+                    float *vr  = v_buf + r * HD;
+                    float *dnr = dnum + r * HD;
+                    float dd = 0.0f;
+                    for (int d = 0; d < HD; d++) {
+                        float qv = phi_(qrow[d]) * inv_hd;
+                        float kv = phi_(krow[d]) * inv_hd;
+                        fqr[d] = qv;
+                        fkr[d] = kv;
+                        qtr[d] = qv * pr;
+                        ktr[d] = kv * wr;
+                        vr[d]  = vrow[d];
+                        dnr[d] = dct[d] * inv_den;
+                        dd    -= dct[d] * ct[d] * inv_den;
                     }
-                    dqt[i] += dfq * phi_g_(qt[i]) * inv_hd;
+                    dden[r] = dd;
                 }
-                const float *Sp = (t > 0) ? (Sh_base + (size_t)(t - 1) * HD2) : NULL;
-                const float *Zp = (t > 0) ? (Zh_base + (size_t)(t - 1) * HD) : NULL;
-                for (int i = 0; i < HD; i++) {
-                    float dfk = dZ[i];
-                    if (Zp) d_ah += dZ[i] * Zp[i];
-                    dZ[i] *= ah;
-                    float ki = fk[i];
-                    float *dSi = dS + i * HD;
-                    const float *Spi = Sp ? (Sp + i * HD) : NULL;
-                    for (int j = 0; j < HD; j++) {
-                        float g = dSi[j];
-                        dfk += g * vt[j];
-                        dvt[j] += g * ki;
-                        if (Spi) d_ah += g * Spi[j];
-                        dSi[j] = g * ah;
+
+                /* Recompute G = fq @ fk^T and A = G * causal_decay */
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                            Lc, Lc, HD, 1.0f, fq, HD, fk, HD, 0.0f, G_mat, Lc);
+                for (int r = 0; r < Lc; r++) {
+                    for (int s = 0; s <= r; s++) A_mat[r * Lc + s] = G_mat[r * Lc + s] * pow_a[r - s];
+                    for (int s = r + 1; s < Lc; s++) A_mat[r * Lc + s] = 0.0f;
+                }
+
+                /* dA = dnum @ v_buf^T + dden * 1^T (causal) */
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                            Lc, Lc, HD, 1.0f, dnum, HD, v_buf, HD, 0.0f, dA_mat, Lc);
+                for (int r = 0; r < Lc; r++) {
+                    float dd = dden[r];
+                    for (int s = 0; s <= r; s++) {
+                        float da = dA_mat[r * Lc + s] + dd;
+                        dG_mat[r * Lc + s] = da * pow_a[r - s];
+                        if (r > s) {
+                            d_ah += da * G_mat[r * Lc + s] * (float)(r - s) * pow_a[r - s - 1];
+                        }
                     }
-                    dkt[i] += dfk * phi_g_(kt[i]) * inv_hd;
+                    for (int s = r + 1; s < Lc; s++) dG_mat[r * Lc + s] = 0.0f;
+                }
+
+                /* dV_c = A^T @ dnum + kt_buf @ dS (2 AMX sgemms) */
+                cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans,
+                            Lc, HD, Lc, 1.0f, A_mat, Lc, dnum, HD, 0.0f, dV_c, HD);
+                if (ci < n_chunks - 1) {
+                    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                                Lc, HD, HD, 1.0f, kt_buf, HD, dS, HD, 1.0f, dV_c, HD);
+                }
+
+                /* Intra-chunk dQ_c = dG @ fk, dK_c = dG^T @ fq (2 AMX sgemms) */
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                            Lc, HD, Lc, 1.0f, dG_mat, Lc, fk, HD, 0.0f, dQ_c, HD);
+                cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans,
+                            Lc, HD, Lc, 1.0f, dG_mat, Lc, fq, HD, 0.0f, dK_c, HD);
+
+                /* Inter-chunk dQt = dnum @ Sc^T + dden @ Zc^T (skipped at ci==0 since Sc=Zc=0) */
+                if (ci > 0) {
+                    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                                Lc, HD, HD, 1.0f, dnum, HD, Sc, HD, 0.0f, dQt, HD);
+                    for (int r = 0; r < Lc; r++) {
+                        float dd = dden[r];
+                        float pr = pow_a[r + 1];
+                        float dpr = (float)(r + 1) * pow_a[r];
+                        float *dqtr = dQt + r * HD;
+                        float *dqcr = dQ_c + r * HD;
+                        const float *fqr = fq + r * HD;
+                        float dot_q = 0.0f;
+                        for (int i = 0; i < HD; i++) {
+                            float v = dqtr[i] + dd * Zc[i];
+                            dqcr[i] += pr * v;
+                            dot_q += v * fqr[i];
+                        }
+                        d_ah += dpr * dot_q;
+                    }
+                }
+
+                /* Chunk-transition dKt = v_buf @ dS^T + 1 @ dZ^T (skipped at last chunk since dS=dZ=0) */
+                if (ci < n_chunks - 1) {
+                    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                                Lc, HD, HD, 1.0f, v_buf, HD, dS, HD, 0.0f, dKt, HD);
+                    for (int r = 0; r < Lc; r++) {
+                        float wr = pow_a[Lc - 1 - r];
+                        float *dktr = dKt + r * HD;
+                        float *dkcr = dK_c + r * HD;
+                        const float *fkr = fk + r * HD;
+                        float dot_k = 0.0f;
+                        for (int i = 0; i < HD; i++) {
+                            float v = dktr[i] + dZ[i];
+                            dkcr[i] += wr * v;
+                            dot_k += v * fkr[i];
+                        }
+                        if (r < Lc - 1) {
+                            d_ah += (float)(Lc - 1 - r) * pow_a[Lc - 2 - r] * dot_k;
+                        }
+                    }
+                }
+
+                /* Write dQ, dK (through phi_g * inv_hd) and dV */
+                for (int r = 0; r < Lc; r++) {
+                    int t = t0 + r;
+                    const float *qrow = Q + (size_t)t * D + ho;
+                    const float *krow = K + (size_t)t * D + ho;
+                    float *dqt = dQ + (size_t)t * D + ho;
+                    float *dkt = dK + (size_t)t * D + ho;
+                    float *dvt = dV + (size_t)t * D + ho;
+                    const float *dqcr = dQ_c + r * HD;
+                    const float *dkcr = dK_c + r * HD;
+                    const float *dvcr = dV_c + r * HD;
+                    for (int i = 0; i < HD; i++) {
+                        dqt[i] += dqcr[i] * phi_g_(qrow[i]) * inv_hd;
+                        dkt[i] += dkcr[i] * phi_g_(krow[i]) * inv_hd;
+                        dvt[i] += dvcr[i];
+                    }
+                }
+
+                /* Propagate dS, dZ across chunk boundary into chunk ci-1 */
+                if (ci > 0) {
+                    float aL = pow_a[Lc];
+                    float daL = (float)Lc * pow_a[Lc - 1];
+                    float ds_sc = dot_f32_neon(dS, Sc, HD2) + dot_f32_neon(dZ, Zc, HD);
+                    d_ah += daL * ds_sc;
+
+                    cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans,
+                                HD, HD, Lc, 1.0f, qt_buf, HD, dnum, HD, aL, dS, HD);
+                    for (int i = 0; i < HD; i++) {
+                        float acc = aL * dZ[i];
+                        for (int r = 0; r < Lc; r++) acc += dden[r] * qt_buf[r * HD + i];
+                        dZ[i] = acc;
+                    }
                 }
             }
             ddec[h] += d_ah * ah * (1.0f - ah);
