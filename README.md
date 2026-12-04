@@ -155,6 +155,23 @@ Combining **Inkling 2's sparse Global Attention ratio** and **mixed 4-bit/8-bit 
 
 *(At `7.11×` Group-32 INT4 compression, a 16 MB Apple M5 Max L2 cache holds ~28M parameters of CPU micro-experts 100% resident with zero Unified RAM traffic.)*
 
+### 8. Kolmogorov-Arnold CPU L2 Micro-Experts (`GR-KAN` Padé vs `ChebyKAN` deg-3 vs `ReLU²`)
+
+We also tested hardware-friendly **Kolmogorov-Arnold Networks (KAN)** directly inside our CPU L2-resident micro-experts (`--kan` in `showdown-4m`), keeping **100% AMX `cblas_sgemm` utilization** and full `INT8/INT4` L2 compatibility at a strictly matched **4.42M parameter budget**:
+
+- **`HYDRA-GR-KAN` (Group-Rational KAN / KAT):** 4 learnable smooth Padé rational curves per expert (`+1,536` params total = 6 KB, fits in L1).
+- **`HYDRA-ChebyKAN` (deg-3 Edge-Wise KAN):** `[T₁(u), T₂(u), T₃(u)]` orthogonal Chebyshev basis (`u = softsign(xm)`) into AMX `ew1` (`EH=32`, bit-exact `4,416,800` params).
+
+All KAN variants passed `Causality = 0.0`, `Prefill == Decode <= 2.0e-8`, and `GradCheck (20 probes incl. Padé coefficients) <= 0.031`:
+
+| CPU L2 Expert Design (`4.42M` matched) | `enwik8` (1.54M tok) | **Rust + C Code** (0.92M tok) | AMX Train Speed | INT8 Decode (`T=256`) |
+|---|---:|---:|---:|---:|
+| **`HYDRA-UMA v2` (`ReLU²`)** | **`1.7286`** (`2.494 bpb`, `ppl 5.63`) 🏆 | `1.1902` (`1.717 bpb`, `ppl 3.29`) | **`53.4k tok/s`** | **`6,345 tok/s`** (`2.08 MB`) |
+| **`HYDRA-GR-KAN` (Padé MoE)** | `1.7444` (`2.517 bpb`, `ppl 5.72`) | **`1.1812`** (`1.704 bpb`, **`ppl 3.26`**, `-0.9%`) 🏆 | `52.5k tok/s` | **`6,336 tok/s`** (`2.08 MB`) |
+| `HYDRA-ChebyKAN` (deg-3 Edge-Wise) | `1.7727` (`2.558 bpb`, `ppl 5.89`) | `1.2075` (`1.742 bpb`, `ppl 3.35`) | `52.2k tok/s` | `6,137 tok/s` (`2.07 MB`) |
+
+*Takeaway:* `GR-KAN` (Padé) sets a **new best validation score on structured Rust+C systems code (`1.1812`)** at virtually zero runtime cost (`157.8 µs` vs `157.6 µs/tok` INT8 decode), while `ReLU²` remains slightly faster to converge on noisy `enwik8` text; true edge-wise `ChebyKAN` achieves full AMX/NEON speed (`52.2k tok/s`, still beating Llama-3 by `-18.6%` to `-28.6%`), though halving hidden width (`EH=64→32`) at equal params slightly trails `ReLU²` and `GR-KAN`.
+
 ---
 
 ## Quickstart

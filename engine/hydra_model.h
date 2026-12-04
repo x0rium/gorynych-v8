@@ -10,6 +10,13 @@
 #define HYDRA_GLA_CHUNK 32
 #define HYDRA_Q4_GROUP  32
 
+/* CPU L2 Micro-Expert nonlinearity / Kolmogorov-Arnold modes */
+#define HYDRA_KAN_NONE    0 /* Standard ReLU^2 micro-experts */
+#define HYDRA_KAN_GR_PADE 1 /* Group-Rational KAN (KAT): 4 Padé rational curves per expert */
+#define HYDRA_KAN_CHEBY3  2 /* True Edge-Wise Degree-3 Chebyshev-KAN + SiLU micro-experts */
+#define HYDRA_KAN_GROUPS  4 /* Rational groups per expert (EH / 4 neurons per group) */
+#define HYDRA_PADE_COEFFS 6 /* [a0, a1, a2, a3, b1, b2] */
+
 /* Quantization modes for CPU L2-resident micro-experts during decode */
 #define HYDRA_QUANT_FP32       0
 #define HYDRA_QUANT_INT8       1
@@ -32,6 +39,8 @@ typedef struct {
     int n_coda;       /* layers run once after core */
     /* Hybrid Attention ratio: 0 = pure O(1) HYDRA-UMA v2; e.g. 4 = 3:1 (every 4th step is Global RoPE Attention) */
     int attn_every;
+    /* Kolmogorov-Arnold CPU L2 Expert mode: 0 = ReLU^2, 1 = GR-KAN (Padé), 2 = ChebyKAN (deg-3) */
+    int kan_mode;
 } HydraConfig;
 
 /* Per-layer offsets inside flat float weight buffer */
@@ -45,8 +54,9 @@ typedef struct {
     size_t decay;    /* n_heads */
     size_t ln2;      /* D */
     size_t router;   /* E * D */
-    size_t ew1;      /* E * EH * D */
+    size_t ew1;      /* E * EH * (D or 3*D for ChebyKAN) */
     size_t ew2;      /* E * D * EH */
+    size_t kan;      /* E * KAN_GROUPS * 6 (GR-KAN Padé coeffs, 0 if not GR-KAN) */
     size_t gw1;      /* GPU_H * D */
     size_t gw2;      /* D * GPU_H */
     size_t total;
@@ -139,6 +149,7 @@ typedef struct {
 HydraConfig hydra_default_config(void);
 HydraConfig hydra_looped_config(int n_prelude, int n_core, int n_loops, int n_coda);
 HydraConfig hydra_hybrid_config(int n_layers, int attn_every);
+HydraConfig hydra_kan_config(int kan_mode);
 int hydra_effective_layers(HydraConfig cfg);
 int hydra_is_attn_step(HydraConfig cfg, int step);
 HydraModel *hydra_model_create(HydraConfig cfg, uint32_t seed);
