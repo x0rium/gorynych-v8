@@ -69,6 +69,42 @@ def build_reasoning_corpus() -> None:
     print(f"[data] generated {len(lines)} reasoning tasks ({dst.stat().st_size} bytes) -> {dst}")
 
 
+def build_overwrite_corpus() -> None:
+    """Generate 8,000 sequential state-tracking tasks with IN-PLACE VARIABLE OVERWRITES
+    (e.g. `a=3;b=7;a=9;c=a;b=2;d=b;?a=9` — tests Gated Delta-Rule memory erasure!)."""
+    rng = random.Random(1337)
+    vars_pool = list("abcdef")
+    lines = []
+    for _ in range(8000):
+        env = {}
+        stmts = []
+        # Initialize 3 vars
+        chosen = rng.sample(vars_pool, 3)
+        for v in chosen:
+            val = rng.randint(0, 9)
+            env[v] = val
+            stmts.append(f"{v}={val}")
+        # Perform 3-5 overwrites / copies / swaps
+        for _ in range(rng.randint(3, 5)):
+            tgt = rng.choice(chosen)
+            if rng.random() < 0.55:
+                # Overwrite with a new digit (must ERASE old value!)
+                new_val = rng.randint(0, 9)
+                env[tgt] = new_val
+                stmts.append(f"{tgt}={new_val}")
+            else:
+                src = rng.choice(chosen)
+                env[tgt] = env[src]
+                stmts.append(f"{tgt}={src}")
+        q = rng.choice(chosen)
+        lines.append(";".join(stmts) + f";?{q}={env[q]}")
+
+    dst = DATA_DIR / "overwrite_corpus.txt"
+    dst.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"[data] generated {len(lines)} overwrite-tracking tasks ({dst.stat().st_size} bytes) -> {dst}")
+
+
 if __name__ == "__main__":
     build_code_corpus()
     build_reasoning_corpus()
+    build_overwrite_corpus()

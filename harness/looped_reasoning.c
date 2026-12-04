@@ -56,7 +56,6 @@ static void rmsnorm_backward(
     }
 }
 
-/* Lightweight linear projection y[T,D] = x[T,D] * W^T */
 static void lin_fwd(const float *x, const float *W, float *y) {
     for (int t = 0; t < SEQ_LEN; t++) {
         const float *xt = x + t * D_MODEL;
@@ -88,13 +87,12 @@ static void lin_bwd(const float *x, const float *W, const float *dy, float *dx, 
 }
 
 /*
- * Huginn / Ouro Looped Sandwich Architecture:
+ * Huginn / Ouro Looped Sandwich WITH Deep Supervision across every loop k = 1..K:
  *   x_0 = Prelude(tok_emb + pos_emb)
- *   h_0 = x_0
  *   for k = 0..K-1:
- *       cin_k = 0.5 * (h_k + x_0) + loop_emb[k]     <-- Input Injection!
- *       h_{k+1} = h_k + (1/sqrt(K)) * Core(cin_k)   <-- Variance-normalized residual!
- *   y = Coda(h_K) -> RMSNorm -> LM Head
+ *       cin_k = 0.5 * (h_k + x_0) + loop_emb[k]
+ *       h_{k+1} = h_k + (1/sqrt(K)) * Core(cin_k)
+ *       // Deep Supervision (Ouro): Coda + RMSNorm + LM Head loss at EVERY loop depth!
  */
 typedef struct {
     int block_n;
@@ -136,13 +134,12 @@ static void model_init(OuroLM *lm, int block_n, int n_loops) {
     float s_d = 1.0f / sqrtf((float)D_MODEL);
     for (int i = 0; i < VOCAB * D_MODEL; i++) lm->w[lm->off_tok_emb + i] = rand_normal(&rng) * 0.05f;
     for (int i = 0; i < SEQ_LEN * D_MODEL; i++) lm->w[lm->off_pos_emb + i] = rand_normal(&rng) * 0.03f;
-    /* Initialize Prelude and Coda near identity + small noise for clean signal flow */
     for (int i = 0; i < D_MODEL * D_MODEL; i++) {
-        lm->w[lm->off_pre_w + i] = rand_normal(&rng) * s_d * 0.3f;
+        lm->w[lm->off_pre_w + i]  = rand_normal(&rng) * s_d * 0.3f;
         lm->w[lm->off_coda_w + i] = rand_normal(&rng) * s_d * 0.3f;
     }
     for (int d = 0; d < D_MODEL; d++) {
-        lm->w[lm->off_pre_w + d * D_MODEL + d] += 0.8f;
+        lm->w[lm->off_pre_w + d * D_MODEL + d]  += 0.8f;
         lm->w[lm->off_coda_w + d * D_MODEL + d] += 0.8f;
     }
     for (int i = 0; i < n_loops * D_MODEL; i++) lm->w[lm->off_loop_emb + i] = rand_normal(&rng) * 0.03f;
@@ -162,52 +159,20 @@ typedef struct {
     float core_in[MAX_LOOPS][SEQ_LEN * D_MODEL];
     float core_out[MAX_LOOPS][SEQ_LEN * D_MODEL];
     float core_scratch[MAX_LOOPS][BLOCK_SCRATCH_FLOATS];
-    float coda_out[SEQ_LEN * D_MODEL];
-    float lnf_out[SEQ_LEN * D_MODEL];
-    float lnf_inv[SEQ_LEN];
+    float coda_out[MAX_LOOPS][SEQ_LEN * D_MODEL];
+    float lnf_out[MAX_LOOPS][SEQ_LEN * D_MODEL];
+    float lnf_inv[MAX_LOOPS][SEQ_LEN];
     float logits[SEQ_LEN * VOCAB];
 } OuroActs;
 
-/* Returns cross-entropy loss; also counts exact accuracy on answer digits after `?x=` */
-static float forward_backward_seq(
-    OuroLM *lm, OuroActs *a,
+static float head_loss_and_bwd(
+    OuroLM *lm, const float *h_in,
+    float *coda_out, float *lnf_out, float *lnf_inv, float *logits,
     const uint8_t *tokens, int do_backward, float grad_scale,
-    int *ans_correct, int *ans_total
+    float *d_h_accum, int *ans_ok, int *ans_tot
 ) {
-    const int K = lm->n_loops;
-    const float rscale = 1.0f / sqrtf((float)K);
-
-    for (int t = 0; t < SEQ_LEN; t++) {
-        int tok = tokens[t] & 127;
-        const float *te = lm->w + lm->off_tok_emb + tok * D_MODEL;
-        const float *pe = lm->w + lm->off_pos_emb + t * D_MODEL;
-        float *dst = a->emb + t * D_MODEL;
-        for (int d = 0; d < D_MODEL; d++) dst[d] = te[d] + pe[d];
-    }
-
-    /* Prelude */
-    lin_fwd(a->emb, lm->w + lm->off_pre_w, a->x0);
-    memcpy(a->h_state[0], a->x0, sizeof(a->x0));
-
-    /* Recurrent Core with Input Injection */
-    const float *core_w = lm->w + lm->off_core;
-    for (int k = 0; k < K; k++) {
-        const float *le = lm->w + lm->off_loop_emb + k * D_MODEL;
-        for (int t = 0; t < SEQ_LEN; t++) {
-            const float *hk = a->h_state[k] + t * D_MODEL;
-            const float *x0t = a->x0 + t * D_MODEL;
-            float *cin = a->core_in[k] + t * D_MODEL;
-            for (int d = 0; d < D_MODEL; d++) cin[d] = 0.5f * (hk[d] + x0t[d]) + le[d];
-        }
-        block_forward(a->core_in[k], core_w, a->core_out[k], a->core_scratch[k]);
-        for (int i = 0; i < SEQ_LEN * D_MODEL; i++) {
-            a->h_state[k + 1][i] = a->h_state[k][i] + rscale * a->core_out[k][i];
-        }
-    }
-
-    /* Coda + RMSNorm */
-    lin_fwd(a->h_state[K], lm->w + lm->off_coda_w, a->coda_out);
-    rmsnorm_forward(a->coda_out, lm->w + lm->off_lnf, a->lnf_out, a->lnf_inv);
+    lin_fwd(h_in, lm->w + lm->off_coda_w, coda_out);
+    rmsnorm_forward(coda_out, lm->w + lm->off_lnf, lnf_out, lnf_inv);
 
     float loss = 0.0f;
     float d_lnf_out[SEQ_LEN * D_MODEL];
@@ -216,8 +181,8 @@ static float forward_backward_seq(
     float *d_head = lm->g + lm->off_head;
 
     for (int t = 0; t < SEQ_LEN; t++) {
-        const float *ht = a->lnf_out + t * D_MODEL;
-        float *lt = a->logits + t * VOCAB;
+        const float *ht = lnf_out + t * D_MODEL;
+        float *lt = logits + t * VOCAB;
         float max_l = -1e30f;
         int best_v = 0;
         for (int v = 0; v < VOCAB; v++) {
@@ -233,14 +198,13 @@ static float forward_backward_seq(
         int target = tokens[t + 1] & 127;
         float p_tgt = lt[target] * inv_se;
 
-        /* Detect answer digit position: pattern `? <var> =` ending at index t */
         int is_ans = (t >= 2 && tokens[t] == '=' && tokens[t - 2] == '?' && target >= '0' && target <= '9');
-        float weight = is_ans ? 6.0f : 1.0f; /* Upweight reasoning answer token in loss */
+        float weight = is_ans ? 6.0f : 1.0f;
         loss -= logf(p_tgt > 1e-10f ? p_tgt : 1e-10f);
 
-        if (is_ans && ans_total && ans_correct) {
-            (*ans_total)++;
-            if (best_v == target) (*ans_correct)++;
+        if (is_ans && ans_tot && ans_ok) {
+            (*ans_tot)++;
+            if (best_v == target) (*ans_ok)++;
         }
 
         if (do_backward) {
@@ -259,19 +223,88 @@ static float forward_backward_seq(
     }
 
     loss /= (float)SEQ_LEN;
-    if (!do_backward) return loss;
+    if (do_backward && d_h_accum) {
+        float d_coda[SEQ_LEN * D_MODEL];
+        memset(d_coda, 0, sizeof(d_coda));
+        rmsnorm_backward(coda_out, lm->w + lm->off_lnf, lnf_inv, d_lnf_out, d_coda, lm->g + lm->off_lnf);
+        lin_bwd(h_in, lm->w + lm->off_coda_w, d_coda, d_h_accum, lm->g + lm->off_coda_w);
+    }
+    return loss;
+}
 
-    float d_coda[SEQ_LEN * D_MODEL], d_h[SEQ_LEN * D_MODEL], d_x0[SEQ_LEN * D_MODEL];
-    float d_core_out[SEQ_LEN * D_MODEL], d_cin[SEQ_LEN * D_MODEL], d_emb[SEQ_LEN * D_MODEL];
-    memset(d_coda, 0, sizeof(d_coda));
-    rmsnorm_backward(a->coda_out, lm->w + lm->off_lnf, a->lnf_inv, d_lnf_out, d_coda, lm->g + lm->off_lnf);
+static float forward_backward_seq(
+    OuroLM *lm, OuroActs *a,
+    const uint8_t *tokens, int do_backward, float grad_scale,
+    int deep_sup, int *ans_ok_per_loop, int *ans_tot_per_loop
+) {
+    const int K = lm->n_loops;
+    const float rscale = 1.0f / sqrtf((float)K);
 
+    for (int t = 0; t < SEQ_LEN; t++) {
+        int tok = tokens[t] & 127;
+        const float *te = lm->w + lm->off_tok_emb + tok * D_MODEL;
+        const float *pe = lm->w + lm->off_pos_emb + t * D_MODEL;
+        float *dst = a->emb + t * D_MODEL;
+        for (int d = 0; d < D_MODEL; d++) dst[d] = te[d] + pe[d];
+    }
+
+    lin_fwd(a->emb, lm->w + lm->off_pre_w, a->x0);
+    memcpy(a->h_state[0], a->x0, sizeof(a->x0));
+
+    const float *core_w = lm->w + lm->off_core;
+    for (int k = 0; k < K; k++) {
+        const float *le = lm->w + lm->off_loop_emb + k * D_MODEL;
+        for (int t = 0; t < SEQ_LEN; t++) {
+            const float *hk = a->h_state[k] + t * D_MODEL;
+            const float *x0t = a->x0 + t * D_MODEL;
+            float *cin = a->core_in[k] + t * D_MODEL;
+            for (int d = 0; d < D_MODEL; d++) cin[d] = 0.5f * (hk[d] + x0t[d]) + le[d];
+        }
+        block_forward(a->core_in[k], core_w, a->core_out[k], a->core_scratch[k]);
+        for (int i = 0; i < SEQ_LEN * D_MODEL; i++) {
+            a->h_state[k + 1][i] = a->h_state[k][i] + rscale * a->core_out[k][i];
+        }
+    }
+
+    if (!do_backward) {
+        /* Measure accuracy at EVERY loop depth k = 1..K during validation! */
+        float final_loss = 0.0f;
+        for (int k = 0; k < K; k++) {
+            int *ok_p  = ans_ok_per_loop ? (ans_ok_per_loop + k) : NULL;
+            int *tot_p = ans_tot_per_loop ? (ans_tot_per_loop + k) : NULL;
+            float lk = head_loss_and_bwd(
+                lm, a->h_state[k + 1], a->coda_out[k], a->lnf_out[k], a->lnf_inv[k],
+                a->logits, tokens, 0, 0.0f, NULL, ok_p, tot_p
+            );
+            if (k == K - 1) final_loss = lk;
+        }
+        return final_loss;
+    }
+
+    /* Backward with optional Ouro Deep Supervision across loops 1..K! */
+    float d_h[SEQ_LEN * D_MODEL];
+    float d_x0[SEQ_LEN * D_MODEL];
+    float d_core_out[SEQ_LEN * D_MODEL];
+    float d_cin[SEQ_LEN * D_MODEL];
+    float d_emb[SEQ_LEN * D_MODEL];
     memset(d_h, 0, sizeof(d_h));
-    lin_bwd(a->h_state[K], lm->w + lm->off_coda_w, d_coda, d_h, lm->g + lm->off_coda_w);
-
     memset(d_x0, 0, sizeof(d_x0));
+
+    float final_loss = 0.0f;
     float *d_core = lm->g + lm->off_core;
+    /* Normalize deep supervision weights so total gradient magnitude stays constant */
+    float w_sum = 1.0f + (deep_sup && K > 1 ? 0.35f * (float)(K - 1) : 0.0f);
+
     for (int k = K - 1; k >= 0; k--) {
+        if (k == K - 1 || deep_sup) {
+            float lw = (k == K - 1 ? 1.0f : 0.35f) / w_sum;
+            float lk = head_loss_and_bwd(
+                lm, a->h_state[k + 1], a->coda_out[k], a->lnf_out[k], a->lnf_inv[k],
+                a->logits, tokens, 1, grad_scale * lw, d_h, NULL, NULL
+            );
+            if (k == K - 1) final_loss = lk;
+        }
+
         for (int i = 0; i < SEQ_LEN * D_MODEL; i++) d_core_out[i] = d_h[i] * rscale;
         memset(d_cin, 0, sizeof(d_cin));
         block_backward(a->core_in[k], core_w, a->core_scratch[k], d_core_out, d_cin, d_core);
@@ -302,7 +335,7 @@ static float forward_backward_seq(
             dpe[d] += det[d];
         }
     }
-    return loss;
+    return final_loss;
 }
 
 static void adamw_step(OuroLM *lm, int step, int max_steps) {
@@ -328,9 +361,10 @@ static void adamw_step(OuroLM *lm, int step, int max_steps) {
 }
 
 int main(int argc, char **argv) {
-    const char *corpus_path = argc > 1 ? argv[1] : "arena/reasoning_corpus.txt";
+    const char *corpus_path = argc > 1 ? argv[1] : "data/reasoning_corpus.txt";
     int n_loops = argc > 2 ? atoi(argv[2]) : 2;
-    int steps = argc > 3 ? atoi(argv[3]) : 500;
+    int steps   = argc > 3 ? atoi(argv[3]) : 500;
+    int deep_sup = argc > 4 ? atoi(argv[4]) : 1; /* Deep Supervision ON by default! */
 
     FILE *fp = fopen(corpus_path, "rb");
     if (!fp) return 1;
@@ -357,27 +391,36 @@ int main(int argc, char **argv) {
         memset(lm.g, 0, (size_t)lm.total_params * sizeof(float));
         for (int b = 0; b < batch_size; b++) {
             long pos = (long)(lcg_next(&rng) % (uint32_t)(train_len - SEQ_LEN - 1));
-            forward_backward_seq(&lm, act, data + pos, 1, 1.0f / (float)batch_size, NULL, NULL);
+            forward_backward_seq(&lm, act, data + pos, 1, 1.0f / (float)batch_size, deep_sup, NULL, NULL);
         }
         adamw_step(&lm, step, steps);
     }
     double train_sec = now_sec() - t0;
 
     double val_sum = 0.0;
-    int ans_ok = 0, ans_tot = 0;
+    int ans_ok[MAX_LOOPS] = {0};
+    int ans_tot[MAX_LOOPS] = {0};
     int val_windows = 80;
     long stride = (val_len - SEQ_LEN - 1) / val_windows;
     for (int w = 0; w < val_windows; w++) {
         long pos = val_start + ((long)w * stride) % (val_len - SEQ_LEN - 1);
-        val_sum += (double)forward_backward_seq(&lm, act, data + pos, 0, 0.0f, &ans_ok, &ans_tot);
+        val_sum += (double)forward_backward_seq(&lm, act, data + pos, 0, 0.0f, deep_sup, ans_ok, ans_tot);
     }
     double val_loss = val_sum / (double)val_windows;
-    double acc = ans_tot > 0 ? (100.0 * (double)ans_ok / (double)ans_tot) : 0.0;
+    double final_acc = ans_tot[n_loops - 1] > 0
+        ? (100.0 * (double)ans_ok[n_loops - 1] / (double)ans_tot[n_loops - 1])
+        : 0.0;
 
     printf(
-        "{\"name\":\"%s\",\"loops\":%d,\"core_params\":%d,\"val_loss\":%.4f,\"ans_acc_pct\":%.1f,\"ans_ok\":%d,\"ans_tot\":%d,\"train_sec\":%.2f}\n",
-        block_name(), n_loops, n_params, val_loss, acc, ans_ok, ans_tot, train_sec
+        "{\"name\":\"%s\",\"loops\":%d,\"deep_sup\":%d,\"core_params\":%d,\"val_loss\":%.4f,\"ans_acc_pct\":%.1f,\"ans_ok\":%d,\"ans_tot\":%d,\"acc_by_loop\":[",
+        block_name(), n_loops, deep_sup, n_params, val_loss, final_acc,
+        ans_ok[n_loops - 1], ans_tot[n_loops - 1]
     );
+    for (int k = 0; k < n_loops; k++) {
+        double ak = ans_tot[k] > 0 ? (100.0 * (double)ans_ok[k] / (double)ans_tot[k]) : 0.0;
+        printf("%s%.1f", k > 0 ? "," : "", ak);
+    }
+    printf("],\"train_sec\":%.2f}\n", train_sec);
 
     model_free(&lm);
     free(act);

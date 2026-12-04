@@ -55,21 +55,23 @@ Pre-RMSNorm
 
 ### 1. Code Modeling Showdown (600 steps, 242 KB unseen held-out Rust validation, `SEQ_LEN=128`, `D=64`, 2 layers)
 
-| Model | Val Loss | Perplexity | Δ Perplexity | Decode (`batch=1`, CPU) | Train Time | State / Layer | Params / Layer |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `baseline_transformer` (MHA + KV-cache + Dense MLP) | 2.1368 | 8.47 | — | 10.34 µs (48.4k tok/s) | 8.84 s | 64.0 KB ($O(T)$) | 41,088 (100% active) |
-| **`hydra_uma_v2`** | **1.5339** | **4.64** | **-45.3%** | **7.55 µs (66.2k tok/s)** | **7.05 s** | **12.5 KB ($O(1)$)** | 99,908 (Top-2 sparse) |
+| Model | Val Loss | Train Loss | Perplexity | Δ Perplexity | Decode (`batch=1`, CPU) | Train Time | State / Layer | Params / Layer |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `baseline_transformer` (MHA + KV-cache + Dense MLP) | 2.1368 | 1.8176 | 8.47 | — | 10.49 µs (47.7k tok/s) | 8.82 s | 64.0 KB ($O(T)$) | 41,088 |
+| **`hydra_uma_v2` 🏆 (Normalized GLA + DilConv + Split MoE)** | **1.5339** | 0.9482 | **4.64** | **-45.3%** | **7.40 µs (67.6k tok/s)** | **7.11 s** | 12.5 KB ($O(1)$) | 99,908 |
+| `hydra_uma_v3` (Gated Delta-Rule + Data-Dependent $\alpha_t,\beta_t$) | 1.5649 | **0.8688** | 4.78 | -43.6% | 7.63 µs (65.5k tok/s) | 7.33 s | **12.25 KB ($O(1)$)** | 100,440 |
 
-All 5 verification gates passed with **`causality_err = 0.0`**, **`Prefill == Decode = 0.0`**, `grad_x_err = 0.019`, `grad_p_err = 0.0018`.
+All 5 verification gates passed for both v2 and v3 (`causality_err = 0.0`, `Prefill == Decode = 0.0`, `grad_p_err <= 0.0018`).
+*(Note: `v3`'s Gated Delta-Rule achieves the lowest `train_loss` `0.8688` due to higher expressive capacity, while `v2`'s smooth Normalized GLA wins generalization on the 242 KB corpus.)*
 
-### 2. Multi-Hop Latent Reasoning (No Chain-of-Thought, 8,000 shuffled 3–4 hop pointer-chasing + mod-10 tasks, Huginn/Ouro Sandwich)
+### 2. Multi-Hop Latent Reasoning & State Overwrite (No Chain-of-Thought, Ouro Deep Supervision)
 
-| Model | Loops `K` | Val Loss | Answer Accuracy (`?x=<digit>`) | Correct / Total |
-|---|---:|---:|---:|---:|
-| `baseline_transformer` | 1 | 1.6171 | 10.4% *(random = 10%)* | 46 / 443 |
-| `baseline_transformer` | 2 | 1.6289 | 10.6% | 47 / 443 |
-| **`hydra_uma_v2`** | **1** | **1.5109** | **66.6%** | **295 / 443** |
-| **`hydra_uma_v2`** | **2** | **1.5103** | **64.6%** | **286 / 443** |
+| Model | Loops `K` | Multi-Hop Pointer Chasing (`ans_acc` / `acc_by_loop`) | Variable Overwrite 1500 steps (`ans_acc` / `val_loss`) |
+|---|---:|---|---|
+| `baseline_transformer` | 2 | 14.4% (`[15.1 → 14.4]`, 64/443) | 8.1% (`1.0995`) |
+| **`hydra_uma_v2` 🏆** | **2** | **67.5%** (`[66.4 → 67.5]`, **299/443**) | **19.5%** (**`1.0768`** — first to break random 10%!) |
+| `hydra_uma_v3` | 2 | 53.0% (`[55.1 → 53.0]`, 235/443) | 10.1% (`1.0951`) |
+| `hydra_uma_v3` | 4 | 38.6% (`[35.2 → 39.1 → 39.7 → 38.6]`) | — |
 
 ### 3. Real Apple M5 Max Zero-Copy `CPU L2 || GPU Metal` Overlap (`MTLResourceStorageModeShared`)
 
@@ -104,7 +106,8 @@ make metal
 ## Repository Structure
 
 - [include/hydra_block.h](include/hydra_block.h) — Public C ABI for UMA-native blocks (`forward`, `backward`, `decode_init`, `decode_step`).
-- [blocks/hydra_uma_v2.c](blocks/hydra_uma_v2.c) — **HYDRA-UMA v2** full forward, analytical BPTT backward, and bit-exact $O(1)$ decode step.
+- [blocks/hydra_uma_v2.c](blocks/hydra_uma_v2.c) — **HYDRA-UMA v2** (reigning champion: DilConv + Normalized GLA + Post-Mixer Split MoE || Shared FFN).
+- [blocks/hydra_uma_v3.c](blocks/hydra_uma_v3.c) — **HYDRA-UMA v3** (Gated Delta-Rule + data-dependent $\alpha_t,\beta_t$ + router bias + exact analytical BPTT).
 - [blocks/baseline_transformer.c](blocks/baseline_transformer.c) — Standard Pre-RMSNorm Transformer baseline with KV-cache.
 - [harness/verify_and_train.c](harness/verify_and_train.c) — 5-gate verifier + AdamW trainer + `batch=1` decode benchmark.
 - [harness/looped_reasoning.c](harness/looped_reasoning.c) — Huginn/Ouro looped sandwich (`Prelude -> Core x K -> Coda`) reasoning arena.
