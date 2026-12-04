@@ -82,7 +82,10 @@ $(BUILD)/research-abc: engine/research_abc.c engine/hydra_model.c engine/hydra_m
 $(BUILD)/hydra-omega: engine/hydra_omega_bench.c engine/hydra_model.c engine/hydra_model.h engine/llama_model.c engine/llama_model.h | $(BUILD)
 	$(CC) $(CFLAGS) -Iengine -DACCELERATE_NEW_LAPACK engine/hydra_omega_bench.c engine/hydra_model.c engine/llama_model.c -framework Accelerate $(LDFLAGS) -o $@
 
-engine: $(BUILD)/hydra-train $(BUILD)/hydra-gen $(BUILD)/showdown-4m $(BUILD)/research-345 $(BUILD)/research-abc $(BUILD)/hydra-omega
+$(BUILD)/test3-delta: engine/test3_delta.c engine/hydra_model.c engine/hydra_model.h | $(BUILD)
+	$(CC) $(CFLAGS) -Iengine -DACCELERATE_NEW_LAPACK engine/test3_delta.c engine/hydra_model.c -framework Accelerate $(LDFLAGS) -o $@
+
+engine: $(BUILD)/hydra-train $(BUILD)/hydra-gen $(BUILD)/showdown-4m $(BUILD)/research-345 $(BUILD)/research-abc $(BUILD)/hydra-omega $(BUILD)/test3-delta
 
 self-test: $(BUILD)/showdown-4m
 	./$(BUILD)/showdown-4m --self-test-only

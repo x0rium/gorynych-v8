@@ -51,6 +51,8 @@ typedef struct {
     int gla_multiscale;
     /* Experiment C: Pure translation-invariant streaming (skip learned pos_emb) */
     int no_pos_emb;
+    /* Test 3: Gated Delta-Rule associative erasure S_t = a*S_{t-1} + b_t*k_hat*(v_t - a*S_{t-1}^T*k_hat)^T */
+    int gla_delta;
 } HydraConfig;
 
 /* Per-layer offsets inside flat float weight buffer */
@@ -63,6 +65,8 @@ typedef struct {
     size_t wo;       /* D * D */
     size_t decay;    /* n_heads */
     size_t gla_kan;  /* n_heads * 6 (Positive Padé kernel coeffs per head, 0 if gla_kan==0) */
+    size_t w_beta;   /* n_heads * D (Data-dependent Delta-Rule write gate, 0 if gla_delta==0) */
+    size_t b_beta;   /* n_heads (Delta-Rule write gate bias, 0 if gla_delta==0) */
     size_t ln2;      /* D */
     size_t router;   /* E * D */
     size_t ew1;      /* E * EH * (D or 3*D for ChebyKAN) */

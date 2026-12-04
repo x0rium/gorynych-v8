@@ -290,6 +290,7 @@ HydraConfig hydra_default_config(void) {
     c.kan_diverse_init = 0;
     c.gla_multiscale   = 0;
     c.no_pos_emb       = 0;
+    c.gla_delta        = 0;
     return c;
 }
 
@@ -377,6 +378,8 @@ static HydraLayerLayout compute_layer_layout(HydraConfig c) {
     l.wo      = off; off += DD;
     l.decay   = off; off += (size_t)c.n_heads;
     l.gla_kan = off; off += c.gla_kan ? ((size_t)c.n_heads * HYDRA_PADE_COEFFS) : 0;
+    l.w_beta  = off; off += c.gla_delta ? ((size_t)c.n_heads * D) : 0;
+    l.b_beta  = off; off += c.gla_delta ? (size_t)c.n_heads : 0;
     l.ln2     = off; off += D;
     l.router = off; off += E * D;
     if (is_fwht_mode_(c.kan_mode)) {
@@ -457,6 +460,10 @@ HydraModel *hydra_model_create(HydraConfig cfg, uint32_t seed) {
             for (int h = 0; h < cfg.n_heads; h++) {
                 memcpy(lw + ly.gla_kan + (size_t)h * HYDRA_PADE_COEFFS, PADE_GLA_INIT, sizeof(PADE_GLA_INIT));
             }
+        }
+        if (cfg.gla_delta) {
+            for (size_t i = 0; i < (size_t)cfg.n_heads * D; i++) lw[ly.w_beta + i] = rand_unif(&st) * s_d * 0.25f;
+            for (int h = 0; h < cfg.n_heads; h++) lw[ly.b_beta + h] = -1.0f; /* sigm(-1) ~ 0.27 */
         }
         size_t IN_E = (cfg.kan_mode == HYDRA_KAN_CHEBY3) ? (3 * D) : D;
         float s_e1 = 1.0f / sqrtf((float)IN_E);
@@ -893,9 +900,75 @@ static double hydra_forward_backward_f64(
             matmul_nt(T, D, D, xc, lw + ly.wk, K, 0.0f);
             matmul_nt(T, D, D, xc, lw + ly.wv, Vbuf, 0.0f);
 
-            /* Chunkwise-AMX O(1) Normalized Multi-Scale GLA Recurrence (C=32) */
+            /* Chunkwise-AMX O(1) Normalized Multi-Scale GLA OR Gated Delta-Rule (C=32) */
             const float *dec = lw + ly.decay;
             const float *gkan_l = c.gla_kan ? (lw + ly.gla_kan) : NULL;
+            if (c.gla_delta) {
+                /* Multi-Scale Gated Delta-Rule with L2-normalized Padé/ELU keys & data-dependent beta_t */
+                const float *w_beta = lw + ly.w_beta;
+                const float *b_beta = lw + ly.b_beta;
+                for (int h = 0; h < H; h++) {
+                    int ho = h * HD;
+                    float ah = sigm_(dec[h]);
+                    const float *gk_h = gkan_l ? (gkan_l + (size_t)h * HYDRA_PADE_COEFFS) : NULL;
+                    const float *wb_h = w_beta + (size_t)h * D;
+                    float bb_h = b_beta[h];
+
+                    float S[64 * 64];
+                    memset(S, 0, (size_t)HD2 * sizeof(float));
+                    float *Sh_base = Sh_l + (size_t)h * n_chunks * HD2;
+                    float *Dh_base = Dh_l + (size_t)h * T; /* stores beta[h, t] */
+
+                    for (int ci = 0; ci < n_chunks; ci++) {
+                        int t0 = ci * HYDRA_GLA_CHUNK;
+                        int Lc = (t0 + HYDRA_GLA_CHUNK <= T) ? HYDRA_GLA_CHUNK : (T - t0);
+                        memcpy(Sh_base + (size_t)ci * HD2, S, (size_t)HD2 * sizeof(float));
+
+                        for (int r = 0; r < Lc; r++) {
+                            int t = t0 + r;
+                            const float *xct  = xc   + (size_t)t * D;
+                            const float *qrow = Q    + (size_t)t * D + ho;
+                            const float *krow = K    + (size_t)t * D + ho;
+                            const float *vrow = Vbuf + (size_t)t * D + ho;
+                            float bt = sigm_(dot_f32_neon(wb_h, xct, D) + bb_h);
+                            Dh_base[t] = bt;
+
+                            float fq[64], fk[64], vp[64], del[64];
+                            float nq2 = 1e-8f, nk2 = 1e-8f;
+                            for (int d = 0; d < HD; d++) {
+                                float qv = gk_h ? pade_gla_phi_fwd_(qrow[d], gk_h) : phi_(qrow[d]);
+                                float kv = gk_h ? pade_gla_phi_fwd_(krow[d], gk_h) : phi_(krow[d]);
+                                fq[d] = qv; nq2 += qv * qv;
+                                fk[d] = kv; nk2 += kv * kv;
+                            }
+                            float inv_rq = 1.0f / sqrtf(nq2);
+                            float inv_rk = 1.0f / sqrtf(nk2);
+                            for (int d = 0; d < HD; d++) { fq[d] *= inv_rq; fk[d] *= inv_rk; }
+
+                            memset(vp, 0, (size_t)HD * sizeof(float));
+                            for (int i = 0; i < HD; i++) {
+                                float ki = fk[i];
+                                const float *Si = S + i * HD;
+                                for (int j = 0; j < HD; j++) vp[j] += Si[j] * ki;
+                            }
+                            for (int j = 0; j < HD; j++) del[j] = vrow[j] - ah * vp[j];
+
+                            float *ct = Cbuf + (size_t)t * D + ho;
+                            memset(ct, 0, (size_t)HD * sizeof(float));
+                            for (int i = 0; i < HD; i++) {
+                                float bki = bt * fk[i];
+                                float qi  = fq[i];
+                                float *Si = S + i * HD;
+                                for (int j = 0; j < HD; j++) {
+                                    float snew = ah * Si[j] + bki * del[j];
+                                    Si[j] = snew;
+                                    ct[j] += qi * snew;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
             for (int h = 0; h < H; h++) {
                 int ho = h * HD;
                 float ah = sigm_(dec[h]);
@@ -990,6 +1063,7 @@ static double hydra_forward_backward_f64(
                         Z[i] = acc;
                     }
                 }
+            }
             }
 
             /* Wo projection -> x_next starts with x_in + (xc - xn1) + gla_out (= mid!) */
@@ -1501,6 +1575,155 @@ static double hydra_forward_backward_f64(
             float *ddec = dlw + ly.decay;
             const float *gkan_l = c.gla_kan ? (lw + ly.gla_kan) : NULL;
             float *dgkan_l      = c.gla_kan ? (dlw + ly.gla_kan) : NULL;
+            float *d_bpre       = c.gla_delta ? (float *)calloc((size_t)T * (size_t)H, sizeof(float)) : NULL;
+
+            if (c.gla_delta) {
+                /* Exact Chunkwise BPTT through Multi-Scale Gated Delta-Rule (C=32) */
+                float *S_chunk = (float *)malloc((size_t)(HYDRA_GLA_CHUNK + 1) * (size_t)HD2 * sizeof(float));
+                float *dS      = (float *)malloc((size_t)HD2 * sizeof(float));
+                float *dS_prev = (float *)malloc((size_t)HD2 * sizeof(float));
+                float qh_c[HYDRA_GLA_CHUNK * 64], kh_c[HYDRA_GLA_CHUNK * 64];
+                float vp_c[HYDRA_GLA_CHUNK * 64], del_c[HYDRA_GLA_CHUNK * 64];
+                float inv_rq_c[HYDRA_GLA_CHUNK], inv_rk_c[HYDRA_GLA_CHUNK];
+
+                for (int h = 0; h < H; h++) {
+                    int ho = h * HD;
+                    float ah = sigm_(dec[h]);
+                    const float *gk_h = gkan_l ? (gkan_l + (size_t)h * HYDRA_PADE_COEFFS) : NULL;
+                    float *dgk_h      = dgkan_l ? (dgkan_l + (size_t)h * HYDRA_PADE_COEFFS) : NULL;
+                    const float *Sh_base = Sh_l + (size_t)h * n_chunks * HD2;
+                    const float *Dh_base = Dh_l + (size_t)h * T;
+                    memset(dS, 0, (size_t)HD2 * sizeof(float));
+                    float d_ah = 0.0f;
+
+                    for (int ci = n_chunks - 1; ci >= 0; ci--) {
+                        int t0 = ci * HYDRA_GLA_CHUNK;
+                        int Lc = (t0 + HYDRA_GLA_CHUNK <= T) ? HYDRA_GLA_CHUNK : (T - t0);
+                        memcpy(S_chunk, Sh_base + (size_t)ci * HD2, (size_t)HD2 * sizeof(float));
+
+                        /* Local chunk replay forward */
+                        for (int r = 0; r < Lc; r++) {
+                            int t = t0 + r;
+                            const float *qrow = Q    + (size_t)t * D + ho;
+                            const float *krow = K    + (size_t)t * D + ho;
+                            const float *vrow = Vbuf + (size_t)t * D + ho;
+                            float bt = Dh_base[t];
+                            float *qh  = qh_c  + r * HD;
+                            float *kh  = kh_c  + r * HD;
+                            float *vp  = vp_c  + r * HD;
+                            float *del = del_c + r * HD;
+
+                            float nq2 = 1e-8f, nk2 = 1e-8f;
+                            for (int d = 0; d < HD; d++) {
+                                float qv = gk_h ? pade_gla_phi_fwd_(qrow[d], gk_h) : phi_(qrow[d]);
+                                float kv = gk_h ? pade_gla_phi_fwd_(krow[d], gk_h) : phi_(krow[d]);
+                                qh[d] = qv; nq2 += qv * qv;
+                                kh[d] = kv; nk2 += kv * kv;
+                            }
+                            float irq = 1.0f / sqrtf(nq2);
+                            float irk = 1.0f / sqrtf(nk2);
+                            inv_rq_c[r] = irq; inv_rk_c[r] = irk;
+                            for (int d = 0; d < HD; d++) { qh[d] *= irq; kh[d] *= irk; }
+
+                            const float *S_prev = S_chunk + (size_t)r * HD2;
+                            float *S_cur        = S_chunk + (size_t)(r + 1) * HD2;
+                            memset(vp, 0, (size_t)HD * sizeof(float));
+                            for (int i = 0; i < HD; i++) {
+                                float ki = kh[i];
+                                const float *Si = S_prev + i * HD;
+                                for (int j = 0; j < HD; j++) vp[j] += Si[j] * ki;
+                            }
+                            for (int j = 0; j < HD; j++) del[j] = vrow[j] - ah * vp[j];
+                            for (int i = 0; i < HD; i++) {
+                                float bki = bt * kh[i];
+                                const float *Sp = S_prev + i * HD;
+                                float *Sc       = S_cur  + i * HD;
+                                for (int j = 0; j < HD; j++) Sc[j] = ah * Sp[j] + bki * del[j];
+                            }
+                        }
+
+                        /* Exact chunk BPTT backward */
+                        for (int r = Lc - 1; r >= 0; r--) {
+                            int t = t0 + r;
+                            const float *qrow = Q  + (size_t)t * D + ho;
+                            const float *krow = K  + (size_t)t * D + ho;
+                            const float *dct  = dC + (size_t)t * D + ho;
+                            const float *qh   = qh_c  + r * HD;
+                            const float *kh   = kh_c  + r * HD;
+                            const float *vp   = vp_c  + r * HD;
+                            const float *del  = del_c + r * HD;
+                            const float *S_prev = S_chunk + (size_t)r * HD2;
+                            const float *S_cur  = S_chunk + (size_t)(r + 1) * HD2;
+                            float bt = Dh_base[t];
+
+                            float dqh[64], dkh[64], u[64], d_del[64], d_vp[64];
+                            /* 1. Readout backward: c = S_cur^T @ qh */
+                            for (int i = 0; i < HD; i++) {
+                                const float *Sc = S_cur + i * HD;
+                                dqh[i] = dot_f32_neon(Sc, dct, HD);
+                                float qi = qh[i];
+                                float *dSi = dS + i * HD;
+                                for (int j = 0; j < HD; j++) dSi[j] += qi * dct[j];
+                            }
+                            /* 2. State update backward: S_cur = ah * S_prev + bt * kh * del^T */
+                            memset(u, 0, (size_t)HD * sizeof(float));
+                            for (int i = 0; i < HD; i++) {
+                                float ki = kh[i];
+                                const float *dSi = dS + i * HD;
+                                const float *Spi = S_prev + i * HD;
+                                float *dSpi      = dS_prev + i * HD;
+                                dkh[i] = bt * dot_f32_neon(dSi, del, HD);
+                                d_ah  += dot_f32_neon(dSi, Spi, HD);
+                                for (int j = 0; j < HD; j++) {
+                                    u[j]   += dSi[j] * ki;
+                                    dSpi[j] = ah * dSi[j];
+                                }
+                            }
+                            float d_bt = dot_f32_neon(u, del, HD);
+                            d_bpre[(size_t)t * H + h] = d_bt * bt * (1.0f - bt);
+
+                            /* 3. Delta backward: del = v - ah * vp */
+                            float *dvt = dV + (size_t)t * D + ho;
+                            for (int j = 0; j < HD; j++) {
+                                float ddj = bt * u[j];
+                                d_del[j] = ddj;
+                                dvt[j]   = ddj;
+                                d_ah    -= ddj * vp[j];
+                                d_vp[j]  = -ah * ddj;
+                            }
+                            /* 4. Prediction backward: vp = S_prev^T @ kh */
+                            for (int i = 0; i < HD; i++) {
+                                const float *Spi = S_prev + i * HD;
+                                dkh[i] += dot_f32_neon(Spi, d_vp, HD);
+                                float ki = kh[i];
+                                float *dSpi = dS_prev + i * HD;
+                                for (int j = 0; j < HD; j++) dSpi[j] += ki * d_vp[j];
+                            }
+                            memcpy(dS, dS_prev, (size_t)HD2 * sizeof(float));
+
+                            /* 5 & 6. L2-norm + Padé/ELU feature map backward */
+                            float sq = dot_f32_neon(dqh, qh, HD);
+                            float sk = dot_f32_neon(dkh, kh, HD);
+                            float irq = inv_rq_c[r], irk = inv_rk_c[r];
+                            float *dqt = dQ + (size_t)t * D + ho;
+                            float *dkt = dK + (size_t)t * D + ho;
+                            for (int d = 0; d < HD; d++) {
+                                float dfq = (dqh[d] - sq * qh[d]) * irq;
+                                float dfk = (dkh[d] - sk * kh[d]) * irk;
+                                if (gk_h) {
+                                    dqt[d] = pade_gla_phi_bwd_(qrow[d], dfq, gk_h, dgk_h);
+                                    dkt[d] = pade_gla_phi_bwd_(krow[d], dfk, gk_h, dgk_h);
+                                } else {
+                                    dqt[d] = dfq * phi_g_(qrow[d]);
+                                    dkt[d] = dfk * phi_g_(krow[d]);
+                                }
+                            }
+                        }
+                    }
+                    ddec[h] += d_ah * ah * (1.0f - ah);
+                }
+                free(S_chunk); free(dS); free(dS_prev);
+            } else {
             for (int h = 0; h < H; h++) {
                 int ho = h * HD;
                 float ah = sigm_(dec[h]);
@@ -1687,6 +1910,7 @@ static double hydra_forward_backward_f64(
                 }
                 ddec[h] += d_ah * ah * (1.0f - ah);
             }
+            }
 
             /* Q, K, V projections backward via AMX BLAS -> d_xc */
             matmul_tn(D, D, T, dQ, xc, dlw + ly.wq, 1.0f);
@@ -1695,6 +1919,17 @@ static double hydra_forward_backward_f64(
             matmul_nn(T, D, D, dQ, lw + ly.wq, d_xc, 0.0f);
             matmul_nn(T, D, D, dK, lw + ly.wk, d_xc, 1.0f);
             matmul_nn(T, D, D, dV, lw + ly.wv, d_xc, 1.0f);
+
+            if (c.gla_delta) {
+                float *dbb = dlw + ly.b_beta;
+                for (int t = 0; t < T; t++) {
+                    const float *dbr = d_bpre + (size_t)t * H;
+                    for (int h = 0; h < H; h++) dbb[h] += dbr[h];
+                }
+                matmul_tn(H, D, T, d_bpre, xc, dlw + ly.w_beta, 1.0f);
+                matmul_nn(T, D, H, d_bpre, lw + ly.w_beta, d_xc, 1.0f);
+                free(d_bpre);
+            }
 
             /* DilConv backward (with direct skip from d_x!) -> d_xn1 -> RMSNorm1 -> d_x */
             memset(d_xn1, 0, (size_t)T * D * sizeof(float));
@@ -1961,6 +2196,47 @@ void hydra_decode_step(
 
             const float *dec = lw + ly.decay;
             const float *gkan_l = c.gla_kan ? (lw + ly.gla_kan) : NULL;
+            if (c.gla_delta) {
+                const float *w_beta = lw + ly.w_beta;
+                const float *b_beta = lw + ly.b_beta;
+                for (int h = 0; h < H; h++) {
+                    int ho = h * HD;
+                    float ah = sigm_(dec[h]);
+                    float bt = sigm_(dot_f32_neon(w_beta + (size_t)h * D, xc, D) + b_beta[h]);
+                    const float *gk_h = gkan_l ? (gkan_l + (size_t)h * HYDRA_PADE_COEFFS) : NULL;
+                    float *S = S_all + (size_t)h * HD2;
+                    float fq[64], fk[64], vp[64], del[64];
+                    float nq2 = 1e-8f, nk2 = 1e-8f;
+                    for (int d = 0; d < HD; d++) {
+                        float qval = gk_h ? pade_gla_phi_fwd_(q[ho + d], gk_h)  : phi_(q[ho + d]);
+                        float kval = gk_h ? pade_gla_phi_fwd_(kv[ho + d], gk_h) : phi_(kv[ho + d]);
+                        fq[d] = qval; nq2 += qval * qval;
+                        fk[d] = kval; nk2 += kval * kval;
+                    }
+                    float inv_rq = 1.0f / sqrtf(nq2);
+                    float inv_rk = 1.0f / sqrtf(nk2);
+                    for (int d = 0; d < HD; d++) { fq[d] *= inv_rq; fk[d] *= inv_rk; }
+                    memset(vp, 0, (size_t)HD * sizeof(float));
+                    for (int i = 0; i < HD; i++) {
+                        float ki = fk[i];
+                        const float *Si = S + i * HD;
+                        for (int j = 0; j < HD; j++) vp[j] += Si[j] * ki;
+                    }
+                    for (int j = 0; j < HD; j++) del[j] = vv[ho + j] - ah * vp[j];
+                    float *ch = ctx + ho;
+                    memset(ch, 0, (size_t)HD * sizeof(float));
+                    for (int i = 0; i < HD; i++) {
+                        float bki = bt * fk[i];
+                        float qi  = fq[i];
+                        float *Si = S + i * HD;
+                        for (int j = 0; j < HD; j++) {
+                            float snew = ah * Si[j] + bki * del[j];
+                            Si[j] = snew;
+                            ch[j] += qi * snew;
+                        }
+                    }
+                }
+            } else {
             for (int h = 0; h < H; h++) {
                 int ho = h * HD;
                 float ah = sigm_(dec[h]);
@@ -1984,6 +2260,7 @@ void hydra_decode_step(
                     for (int i = 0; i < HD; i++) acc += fq[i] * S[i * HD + j];
                     ctx[ho + j] = acc * inv_den;
                 }
+            }
             }
 
             for (int o = 0; o < D; o++) {
@@ -2212,8 +2489,8 @@ int hydra_run_self_tests(const HydraModel *m) {
         l0 + ly.wv + 1 * (size_t)c.d_model + 6,
         l0 + ly.wo + 5 * (size_t)c.d_model + 1,
         l0 + ly.decay + 0,
-        c.gla_kan ? (l0 + ly.gla_kan + 1) : (l0 + ly.ln2 + 8),
-        l0 + ly.ln2 + 8,
+        c.gla_kan ? (l0 + ly.gla_kan + 1) : (c.gla_delta ? (l0 + ly.b_beta + 0) : (l0 + ly.ln2 + 8)),
+        c.gla_delta ? (l0 + ly.w_beta + 1 * (size_t)c.d_model + 4) : (l0 + ly.ln2 + 8),
         l0 + ly.router + (size_t)active_e * c.d_model + 3,
         is_fwht_mode_(c.kan_mode)
             ? (l0 + ly.ew1 + (size_t)active_e * 3 * (size_t)c.d_model + 11)
