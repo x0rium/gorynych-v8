@@ -97,6 +97,28 @@ Full multi-layer HYDRA-UMA v2 language model (`L=4, D=256, H=8, HD=32, E=16/Top-
 | **O(1) Decode Latency (single P-core)** | FP32: `183.8 µs/tok` (`5,441 tok/s`) → **INT8: `154.7 µs/tok` (`6,463 tok/s`, `1.19×`)** |
 | **FP32 vs INT8 Autoregressive Parity** | `mean_logit_diff = 0.0040`, **`top-1 agreement = 256/256 (100.0%)`** |
 
+### 5. 4.4M Head-to-Head Scaling Showdown: `HYDRA-UMA v2` vs Modern `Llama-3 Style Transformer`
+
+Strict apples-to-apples comparison on Apple M5 Max AMX (`engine/showdown_4m.c`): **identical parameter count (`4.42M` vs `4.43M`)**, identical training batches in identical order, identical AdamW/LR/grad-clip, and both passing all mathematical verification gates (`Causality = 0.0`, `Prefill == Decode <= 3e-8`, `GradCheck <= 0.018`).
+
+- **Baseline (`llama_model.c`):** Modern Llama-3 architecture — Pre-RMSNorm + **RoPE** ($\theta=10000$) + 8-Head Causal MHA + **SwiGLU(1056)** (`4.43M` dense, **100% active** params/token).
+- **Challenger (`hydra_model.c`):** **HYDRA-UMA v2** — DilConv + 8-Head Normalized GLA + Post-Mixer Split CPU L2 Top-2/16 MoE || Shared SiLU FFN (`4.42M` total, **~2.67M active** params/token — 40% fewer active FLOPs/token!).
+
+| Benchmark (Byte-Level, `T=256`, `batch=6`) | Llama-3 Transformer (`4.43M` dense) | **HYDRA-UMA v2 (`4.42M` / `2.67M` active)** | Δ Quality (Matched Tokens) | Wall-Clock Parity |
+|---|---|---|---|---|
+| **`enwik8` (100 MB Wikipedia, 14.3 MB unseen val, 1.54M tok)** | `1.9797` (`2.856 bpb`, `ppl 7.24`) | **`1.7373` (`2.506 bpb`, `ppl 5.68`)** | **`-0.350 bpb` (`-21.5%` ppl)** | HYDRA beats Llama's `36.9s` loss in **`21.7s`** (`1.8421` @ `37.3s`) |
+| **Rust + C Systems Code (`0.92M` tok, unseen held-out files)** | `1.5455` (`2.230 bpb`, `ppl 4.69`) | **`1.1959` (`1.725 bpb`, `ppl 3.31`)** | **`-0.504 bpb` (`-29.5%` ppl)** | HYDRA beats Llama's `22.3s` loss in **`15.6s`** (`1.3742` @ `21.8s`) |
+
+**$O(1)$ vs $O(T)$ Single-Core CPU Autoregressive Decode Scaling (`4.4M` Params):**
+
+| Context Length | Llama-3 Transformer (KV-cache) | HYDRA-UMA v2 (FP32) | **HYDRA-UMA v2 (INT8 L2 Experts)** | Speedup & State Savings |
+|---|---:|---:|---:|---|
+| **`T = 256`** | 301.4 µs (`3,318 tok/s`) · `2.0 MB` KV | 195.7 µs (`5,109 tok/s`) · `264 KB` | **160.4 µs (`6,235 tok/s`) · `264 KB`** | **`1.88×` faster · `7.8×` less state** |
+| **`T = 1024`** | 474.3 µs (`2,108 tok/s`) · `8.0 MB` KV | 192.7 µs (`5,188 tok/s`) · `264 KB` | **157.9 µs (`6,333 tok/s`) · `264 KB`** | **`3.00×` faster · `31×` less state** |
+| **`T = 2048`** | 735.8 µs (`1,359 tok/s`) · `16.0 MB` KV | 190.9 µs (`5,238 tok/s`) · `264 KB` | **158.0 µs (`6,331 tok/s`) · `264 KB`** | **`4.66×` faster · `62×` less state** |
+
+*Honest note:* Llama-3 achieves higher raw training step throughput (`41.6k` vs `24.6k tok/s`) because its attention uses pure AMX `cblas_sgemm` while HYDRA-UMA v2's GLA recurrence currently runs as a scalar time-loop (not yet chunkwise-AMX); even so, HYDRA-UMA v2 wins both per-token AND wall-clock validation loss across both domains.
+
 ---
 
 ## Quickstart
@@ -117,10 +139,13 @@ make reasoning
 # Run the Apple Silicon Zero-Copy Metal CPU||GPU overlap benchmark (macOS Apple Silicon)
 make metal
 
-# Build & self-test the scaled 4.42M AMX engine (Causality + Prefill==Decode + 18-probe GradCheck)
+# Build & self-test both 4.4M AMX engines (HYDRA-UMA v2 + Llama-3 Transformer)
 make engine self-test
 
-# Train a 4.42M HYDRA-UMA v2 checkpoint on any text/code corpus & benchmark FP32 vs INT8 generation
+# Run the 4.4M head-to-head showdown (HYDRA-UMA v2 vs Llama-3 RoPE+SwiGLU) + T=256..2048 decode scaling
+./build/showdown-4m data/enwik8 --steps 1000 --batch 6 --lr 3e-3
+
+# Train a 4.42M HYDRA-UMA v2 checkpoint & benchmark FP32 vs INT8 generation
 ./build/hydra-train data/code_corpus.txt --steps 400 --batch 6 --out models/hydra_v2_4m.hydra
 ./build/hydra-gen models/hydra_v2_4m.hydra --bench
 ./build/hydra-gen models/hydra_v2_4m.hydra --int8 --prompt "pub fn verify_" --tokens 256 --temp 0.6
@@ -133,6 +158,8 @@ make engine self-test
 - [blocks/hydra_uma_v3.c](blocks/hydra_uma_v3.c) — **HYDRA-UMA v3** (Gated Delta-Rule + data-dependent $\alpha_t,\beta_t$ + router bias + exact analytical BPTT).
 - [blocks/baseline_transformer.c](blocks/baseline_transformer.c) — Standard Pre-RMSNorm Transformer baseline with KV-cache.
 - [engine/hydra_model.h](engine/hydra_model.h), [engine/hydra_model.c](engine/hydra_model.c) — Scaled multi-layer HYDRA-UMA v2 engine with Apple AMX (`cblas_sgemm`), exact BPTT, ARM64 NEON INT8 L2 micro-expert quantizer, `.hydra` checkpoint I/O, and built-in self-tests.
+- [engine/llama_model.h](engine/llama_model.h), [engine/llama_model.c](engine/llama_model.c) — Modern Llama-3 style Transformer baseline (Pre-RMSNorm + RoPE + Causal MHA + SwiGLU) on identical Apple AMX/NEON primitives.
+- [engine/showdown_4m.c](engine/showdown_4m.c) — Controlled 4.4M apples-to-apples trainer & `T=256..2048` decode scaling benchmark (`build/showdown-4m`).
 - [engine/hydra_train.c](engine/hydra_train.c) — Multi-threaded GCD + AMX AdamW trainer (`build/hydra-train`).
 - [engine/hydra_gen.c](engine/hydra_gen.c) — $O(1)$ autoregressive text/code generator & FP32 vs INT8 benchmark (`build/hydra-gen`).
 - [harness/verify_and_train.c](harness/verify_and_train.c) — 5-gate verifier + AdamW trainer + `batch=1` decode benchmark.

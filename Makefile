@@ -70,10 +70,13 @@ $(BUILD)/hydra-train: engine/hydra_train.c engine/hydra_model.c engine/hydra_mod
 $(BUILD)/hydra-gen: engine/hydra_gen.c engine/hydra_model.c engine/hydra_model.h | $(BUILD)
 	$(CC) $(CFLAGS) -Iengine -DACCELERATE_NEW_LAPACK engine/hydra_gen.c engine/hydra_model.c -framework Accelerate $(LDFLAGS) -o $@
 
-engine: $(BUILD)/hydra-train $(BUILD)/hydra-gen
+$(BUILD)/showdown-4m: engine/showdown_4m.c engine/hydra_model.c engine/hydra_model.h engine/llama_model.c engine/llama_model.h | $(BUILD)
+	$(CC) $(CFLAGS) -Iengine -DACCELERATE_NEW_LAPACK engine/showdown_4m.c engine/hydra_model.c engine/llama_model.c -framework Accelerate $(LDFLAGS) -o $@
 
-self-test: $(BUILD)/hydra-train
-	./$(BUILD)/hydra-train --self-test-only
+engine: $(BUILD)/hydra-train $(BUILD)/hydra-gen $(BUILD)/showdown-4m
+
+self-test: $(BUILD)/showdown-4m
+	./$(BUILD)/showdown-4m --self-test-only
 
 clean:
 	rm -rf $(BUILD)
