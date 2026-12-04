@@ -8,6 +8,7 @@ import mlx.nn as nn
 from .config import OmegaConfig
 from .fwht import Butterfly2PadeMoE
 from .memory import HouseholderPadeMemory, LayerCache, SWACache, SlidingWindowAttention
+from .mtp import MTPHead
 from .ple import PLECache, PatternLookupEmbedding
 from .sparse_moe import FineGrainedSparseMoE
 
@@ -74,6 +75,7 @@ class HydraOmegaBlock(nn.Module):
                 key_expand=cfg.key_expand,
                 chunk_size=cfg.chunk_size,
                 householder=cfg.householder,
+                n_householder=cfg.n_householder,
                 beta_bias=cfg.beta_bias,
                 gla_pade=cfg.gla_pade,
                 signed_keys=cfg.signed_keys,
@@ -194,6 +196,8 @@ class HydraOmega(nn.Module):
             )
         else:
             self.ple = None
+
+        self.mtp = [MTPHead(cfg.d_model, hidden_dim=cfg.d_model * 2, res_scale=0.5) for _ in range(cfg.n_mtp_heads)] if cfg.n_mtp_heads > 0 else []
 
         self.ln_f = nn.RMSNorm(cfg.d_model, eps=1e-5)
         self.tie_embeddings = cfg.tie_embeddings
@@ -333,6 +337,227 @@ class HydraOmega(nn.Module):
                 new_cache.append(ple_out)
 
         return self._project_logits(x), new_cache
+
+    def forward_hidden(
+        self,
+        tokens: mx.array,
+        cache: list[LayerCache] | None = None,
+        n_loops: int | None = None,
+    ) -> tuple[mx.array, list[LayerCache] | None]:
+        """Run full backbone and return pre-LM-head hidden states [B, T, D] + updated cache."""
+        K = self.cfg.n_loops if n_loops is None else n_loops
+        x = self.tok_emb(tokens)
+        if self.embed_scale != 1.0:
+            x = x * mx.array(self.embed_scale, dtype=x.dtype)
+        new_cache = [] if cache is not None else None
+        ple_in = cache[-1] if (cache is not None and self.ple is not None) else None
+        ple_out = None
+        step = 0
+
+        for layer in self._prelude_layers():
+            if self.ple is not None and step == self.ple_layer:
+                x, ple_out = self.ple(x, tokens, ple_in)
+            c_in = cache[step] if cache is not None else None
+            x, c_out = layer(x, c_in, loop_idx=0)
+            if new_cache is not None:
+                new_cache.append(c_out)
+            step += 1
+
+        h_anchor = x
+        core = self._core_layers()
+        max_gate_idx = (self.cfg.n_loops - 2) if self.cfg.n_loops > 1 else 0
+        for loop_idx in range(K):
+            if loop_idx > 0:
+                if hasattr(self, "loop_gates"):
+                    g = mx.sigmoid(self.loop_gates[min(loop_idx - 1, max_gate_idx)])
+                else:
+                    g = mx.array(0.73, dtype=x.dtype)
+                x = (1.0 - g) * h_anchor + g * x
+            for layer in core:
+                if self.ple is not None and loop_idx == 0 and step == self.ple_layer:
+                    x, ple_out = self.ple(x, tokens, ple_in)
+                c_in = cache[step] if cache is not None else None
+                x, c_out = layer(x, c_in, loop_idx=loop_idx)
+                if new_cache is not None:
+                    new_cache.append(c_out)
+                step += 1
+
+        x, coda_caches = self._run_coda(x, cache, step)
+        if new_cache is not None:
+            new_cache.extend(coda_caches)
+            if self.ple is not None:
+                new_cache.append(ple_out)
+        return x, new_cache
+
+    def loss_with_mtp(self, seq_full: mx.array, mtp_lambda: float = 0.3) -> mx.array:
+        """DeepSeek-V3 / Qwen4 Multi-Token Prediction loss on seq_full [B, T + 1 + n_mtp]."""
+        K = len(self.mtp)
+        T = seq_full.shape[1] - 1 - K
+        h0, _ = self.forward_hidden(seq_full[:, :T])
+        logits0 = self._project_logits(h0)
+        l_main = mx.mean(nn.losses.cross_entropy(logits0.astype(mx.float32), seq_full[:, 1 : T + 1]))
+        if K == 0:
+            return l_main
+        h_cur = h0
+        l_mtp = mx.array(0.0, dtype=mx.float32)
+        for k, head in enumerate(self.mtp):
+            e_nxt = self.tok_emb(seq_full[:, 1 + k : T + 1 + k])
+            if self.embed_scale != 1.0:
+                e_nxt = e_nxt * mx.array(self.embed_scale, dtype=e_nxt.dtype)
+            h_cur = head(h_cur, e_nxt)
+            lg_k = self._project_logits(h_cur)
+            l_mtp = l_mtp + mx.mean(nn.losses.cross_entropy(lg_k.astype(mx.float32), seq_full[:, 2 + k : T + 2 + k]))
+        return l_main + (mtp_lambda / K) * l_mtp
+
+    def speculative_generate(
+        self,
+        prompt_tokens: list[int],
+        max_new_tokens: int = 128,
+        draft_k: int | None = None,
+    ) -> tuple[list[int], dict]:
+        """100% EXACT lossless greedy speculative decoding using built-in MTP heads!"""
+        K = len(self.mtp) if draft_k is None else min(draft_k, len(self.mtp))
+        assert K >= 1, "MTP heads required for speculative_generate"
+        cache = self.init_cache(batch_size=1, dtype=self.tok_emb.weight.dtype)
+        h, cache = self.forward_hidden(mx.array([prompt_tokens], dtype=mx.int32), cache)
+        lg = self._project_logits(h[:, -1:, :])
+        tok = int(mx.argmax(lg[0, 0]).item())
+        h_last = h[:, -1:, :]
+        mx.eval(h_last)
+
+        emitted = [tok]
+        n_steps = 0
+        total_accepted = 0
+        import time as _time
+        t_dec0 = _time.perf_counter()
+
+        while len(emitted) < max_new_tokens:
+            # 1. Draft K tokens with stateless MTP heads (<0.2ms!)
+            h_d = h_last
+            t_d = tok
+            drafts: list[int] = []
+            for ki in range(K):
+                e_d = self.tok_emb(mx.array([[t_d]], dtype=mx.int32))
+                if self.embed_scale != 1.0:
+                    e_d = e_d * mx.array(self.embed_scale, dtype=e_d.dtype)
+                h_d = self.mtp[ki](h_d, e_d)
+                lg_d = self._project_logits(h_d)
+                t_d = int(mx.argmax(lg_d[0, 0]).item())
+                drafts.append(t_d)
+
+            # 2. Verify [tok, d1, ..., dK] in ONE T=(K+1) pass (O(1) shallow snapshot of cache!)
+            cache_snap = list(cache)
+            ver_in = [tok] + drafts
+            ver_h, cache_after_all = self.forward_hidden(mx.array([ver_in], dtype=mx.int32), cache_snap)
+            ver_lg = self._project_logits(ver_h)
+            ver_toks = mx.argmax(ver_lg[0], axis=-1).tolist()  # [v0, v1, ..., vK]
+            n_steps += 1
+
+            # 3. Count exact consecutive draft matches
+            n_match = 0
+            for ki in range(K):
+                if ver_toks[ki] == drafts[ki]:
+                    n_match += 1
+                else:
+                    break
+
+            # Emit matched drafts + exact verified next token!
+            new_toks = drafts[:n_match] + [ver_toks[n_match]]
+            emitted.extend(new_toks)
+            total_accepted += len(new_toks)
+            tok = ver_toks[n_match]
+            h_last = ver_h[:, n_match : n_match + 1, :]
+
+            if n_match == K:
+                # All K drafts accepted -> keep cache_after_all directly (ZERO rollback!)
+                cache = cache_after_all
+            else:
+                # Zero-recompute O(1) rollback using already-computed intermediate states!
+                keep_steps = n_match + 1
+                rolled = []
+                can_zero_rollback = True
+                for c_old, c_new in zip(cache_snap, cache_after_all):
+                    if isinstance(c_new, LayerCache):
+                        if c_new.step_history is not None:
+                            rolled.append(c_new.step_history[n_match])
+                        else:
+                            can_zero_rollback = False
+                            break
+                    elif isinstance(c_new, SWACache):
+                        n_trim = (K + 1) - keep_steps
+                        k_tr = c_new.k[:, :, :-n_trim, :] if n_trim > 0 else c_new.k
+                        v_tr = c_new.v[:, :, :-n_trim, :] if n_trim > 0 else c_new.v
+                        if c_new.k_sum is not None:
+                            # Trim BSA k_sum/k_sem_tail consistently to exact position (c_old.pos + keep_steps)
+                            B_blk = self.cfg.bsa_block_size
+                            new_pos = c_old.pos + keep_steps
+                            n_blk_keep = new_pos // B_blk
+                            k_sum_tr = c_new.k_sum[:, :, :n_blk_keep, :]
+                            # Reconstruct tail cleanly from old tail + newly accepted slice (<= 3 tokens!)
+                            if c_new.k_sem_tail is not None and c_new.k_sem_tail.shape[2] >= n_trim and n_blk_keep == c_new.k_sum.shape[2]:
+                                tail_tr = c_new.k_sem_tail[:, :, :-n_trim, :]
+                            else:
+                                can_zero_rollback = False
+                                break
+                            rolled.append(SWACache(k=k_tr, v=v_tr, pos=new_pos, k_sum=k_sum_tr, k_sem_tail=tail_tr))
+                        else:
+                            rolled.append(SWACache(k=k_tr, v=v_tr, pos=c_old.pos + keep_steps))
+                    elif isinstance(c_new, PLECache):
+                        # Reconstruct exact 2-token history after ver_in[:keep_steps] (u32 +1 shifted inside PLECache!)
+                        prev_u = c_old.prev_toks
+                        acc_u = mx.array([ver_in[:keep_steps]], dtype=mx.int32) + 1
+                        hist_p = mx.concatenate([prev_u, acc_u], axis=1)
+                        rolled.append(PLECache(prev_toks=hist_p[:, -2:]))
+                    else:
+                        can_zero_rollback = False
+                        break
+                if can_zero_rollback:
+                    cache = rolled
+                else:
+                    _, cache = self.forward_hidden(mx.array([ver_in[:keep_steps]], dtype=mx.int32), cache_snap)
+            mx.eval(h_last)
+
+        dec_s = _time.perf_counter() - t_dec0
+        emitted = emitted[:max_new_tokens]
+        return emitted, {"n_steps": n_steps, "mean_accept": total_accepted / max(n_steps, 1), "decode_s": dec_s}
+
+    def benchmark_speculative_decode(self, prompt_tokens: list[int], n_tokens: int = 128) -> dict:
+        """Wall-clock apples-to-apples Greedy vs MTP Speculative Decode + bit-exact verification."""
+        import time as _time
+
+        # Baseline 1-token-at-a-time greedy
+        cache = self.init_cache(batch_size=1, dtype=self.tok_emb.weight.dtype)
+        lg, cache = self(mx.array([prompt_tokens], dtype=mx.int32), cache)
+        nxt = mx.argmax(lg[:, -1:, :], axis=-1).astype(mx.int32)
+        mx.eval(nxt)
+        base_out = [int(nxt.item())]
+        t0 = _time.perf_counter()
+        for _ in range(n_tokens - 1):
+            lg, cache = self(nxt, cache)
+            nxt = mx.argmax(lg[:, -1:, :], axis=-1).astype(mx.int32)
+            mx.eval(nxt)
+            base_out.append(int(nxt.item()))
+        base_dt = _time.perf_counter() - t0
+        base_tps = n_tokens / max(base_dt, 1e-6)
+
+        # Warmup + measure best draft_k in [1 .. len(self.mtp)]
+        best = None
+        for dk in range(1, len(self.mtp) + 1):
+            self.speculative_generate(prompt_tokens[:64], max_new_tokens=16, draft_k=dk)
+            spec_out, stats = self.speculative_generate(prompt_tokens, max_new_tokens=n_tokens, draft_k=dk)
+            spec_tps = (n_tokens - 1) / max(stats["decode_s"], 1e-6)
+            exact = (spec_out == base_out)
+            res = {
+                "draft_k": dk,
+                "base_tps": (n_tokens - 1) / max(base_dt, 1e-6),
+                "spec_tps": spec_tps,
+                "speedup": spec_tps / max((n_tokens - 1) / max(base_dt, 1e-6), 1e-6),
+                "mean_accept": stats["mean_accept"],
+                "exact_match": exact,
+            }
+            if best is None or res["spec_tps"] > best["spec_tps"]:
+                best = res
+        return best
 
     def generate(
         self,

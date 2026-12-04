@@ -20,6 +20,7 @@ class OmegaConfig:
     ple_layer: int = -1           # Gorynych v2 PLE: layer index for Context-Gated N-Gram Memory (-1 = off; 2 = Layer 2)
     ple_table_size: int = 262144  # PLE hash table entries (power of 2; 262144 x 128 BF16 = 64 MB in UMA!)
     ple_dim: int = 128            # PLE embedding dimension before low-rank projection to D
+    n_mtp_heads: int = 0          # DeepSeek-V3 / Qwen4 Multi-Token Prediction heads (0 = off; 2 = t+1,t+2,t+3 + SpecDecode!)
     n_experts: int = 16           # Butterfly-2 Padé operators (E=16 saturates Top-2 diversity)
     top_k: int = 2                # Active operators per token
     moe_balance: bool = False     # v7: DeepSeek-V3 Aux-Loss-Free routing bias balancing (16/16 alive experts!)
@@ -33,6 +34,7 @@ class OmegaConfig:
     pade_groups: int = 4          # Distinct Padé rational curves per expert
     chunk_size: int = 32          # WY-chunkwise parallel block size (power of 2: 32 or 64)
     householder: bool = True      # True -> beta in (0, 2) full O(d); False -> beta in (0, 1)
+    n_householder: int = 1        # DeltaProduct rank per token: 1 = DeltaNet; 2 = rank-2 SO(d) reflections (0 extra S RAM!)
     beta_bias: float = -0.5       # Initial write/reflection gate bias (-0.5 v3-v6; -1.2 v7 sparser writes)
     gla_pade: bool = True         # Learnable Padé(3,2) key/query kernel
     signed_keys: bool = False     # v6+: Full signed S^{DK-1} orthogonal Padé keys

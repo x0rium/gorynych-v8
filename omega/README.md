@@ -270,3 +270,17 @@ Dual-path Apple Silicon MoE (**Bucketed Batched NAX GEMM** for training = **`1,3
 
 - **`Padé-SwiGLU MoE` swept `5/5` zero-shot IQ benchmarks over standard `SwiGLU MoE`** (`+1.0% HellaSwag`, `+1.0% ARC-Easy`, **`+3.0% ARC-Challenge` [`25.5%`, beating `GPT-2 124M 22.7%` and `Pythia-160M 24.1%` after only `16.4M` tokens!]**, `+1.5% PIQA`, `-159 LAMBADA ppl`) and converged **`-24.3 ppl` faster** at `4.1M` tokens — for only **`+0.003%` extra parameters** (`+3,200` Padé floats)!
 - **Honest Chinchilla Lesson:** On only `16.4M` tokens from scratch, `16` routed experts receive only `2.0M` tokens each (`101–120/128` alive), so `Горыныч v2` Dense+Butterfly keeps `-1.7 ppl` edge at tiny token budgets; **Sparse `Padé-SwiGLU MoE`** is built for `≥ 100M+` tokens or **Sparse Upcycling** from a pretrained backbone!
+
+### Showdowns 17 & 18: **`DeltaProduct-2` (Rank-2 Householder `SO(d)`) & `MTP-2` (`903 tok/s` Lossless Speculative Decoding)** ([`memory.py`](hydra_omega/memory.py), [`mtp.py`](hydra_omega/mtp.py), [`bench_deltaproduct_mtp.py`](benchmarks/bench_deltaproduct_mtp.py))
+
+Controlled A/B on the **exact same `16.4M` FineWeb-Edu tokens (`T=1024`, seed `2026`)** against our Showdown 12 `Горыныч v2` champion (`45.5M` active + `33.5M` `PLE`):
+
+| Variant (`D=512, 8L`, `16.4M tok`) | Active / `S` RAM | Train / Decode | `Val@1K` (`ppl`) | `ppl@4K` | `ppl@8K` | `NIAH 8K` | `HellaSwag` / `ARC-E` | Verdict |
+|---|---:|---|---:|---:|---:|---:|---|---|
+| `Горыныч v2` (`DK=128, nh=1`) | `45.5M` / `1.5 MB` | `49.4k` / `610` | `4.2821` (`72.39`) | `74.05` | `66.04` | `+0.305` | `33.0%` / — | Baseline |
+| **`DeltaProduct-2` Matched** (`DK=64, nh=2`) | `45.4M` / **`768 KB`** (`2×` less!) | **`51.7k`** / `540` | `4.2993` (`73.65`) | `73.77` | `65.40` | `+0.439` | `31.0%` / `34.5%` | ✅ `2×` less `S` RAM + better `4K/8K` |
+| **`DeltaProduct-2+` Boosted** (`DK=128, nh=2`) | `50.1M` / `1.5 MB` | `43.0k` / `542` | `4.2926` (`73.16`) | `74.51` | `65.71` | **`+0.900` (`3×`!)** | `32.5%` / `37.0%` | ✅ **`3×` stronger `8K` NIAH (`66.7%` acc!)** |
+| **`Горыныч v2 + MTP-2`** 🏆 | `45.3M` (+3.2M MTP) / `1.5 MB` | `33.4k` / **`902.9 tok/s`** (`1.48×`!) | **`4.2743` (`71.83`)** 🏆 | **`73.17`** 🏆 | **`65.08`** 🏆 | — | `32.5%` / **`38.5%`** | 🏆 **ALL-TIME RECORD + `1.48×` EXACT SpecDecode!** |
+
+- **`DeltaProduct-2` (`n_householder=2`):** Interleaves rank-2 Householder reflections (`SO(d)` rotations!) directly onto our existing fused Metal `WY-Scan` & `StepDelta` with **zero extra `S` RAM** — delivers **`3×` higher zero-shot `8K` NIAH (`+0.900`, `66.7%` 4-way acc)** and better `4K/8K` extrapolation (`65.40` with `2×` smaller `S`).
+- **`MTP-2` (DeepSeek-V3 / Qwen4 Multi-Token Prediction + Zero-Recompute Cache Rollback):** Set **new all-time records at `1K` (`71.83`), `4K` (`73.17`), `8K` (`65.08`), `ARC-Easy` (`38.5%`), and `LAMBADA` (`ppl 1571.8`)** with **zero extra backbone parameters**, AND boosted **100% bit-exact greedy decoding (`exact_match=True`) from `609.7 → 902.9 tok/s` (`1.48×` wall-clock speedup, `2.74` accepted tokens/step!)** with zero extra KV/DeltaNet cache RAM!

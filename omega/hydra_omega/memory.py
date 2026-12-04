@@ -26,6 +26,7 @@ class LayerCache:
     ring: mx.array   # [B, max_tap + 1, D] causal DilConv ring buffer
     S: mx.array      # [B, H, DK, DV] Householder Padé-Delta associative memory matrix
     pos: int = 0     # streaming step counter
+    step_history: list | None = None  # optional per-step caches for zero-recompute MTP rollback!
 
 
 @dataclass
@@ -380,6 +381,7 @@ class HouseholderPadeMemory(nn.Module):
         key_expand: int = 1,
         chunk_size: int = 32,
         householder: bool = True,
+        n_householder: int = 1,
         beta_bias: float = -0.5,
         gla_pade: bool = True,
         signed_keys: bool = False,
@@ -401,6 +403,7 @@ class HouseholderPadeMemory(nn.Module):
         self.qk_total_dim = self.n_heads * self.key_dim
         self.chunk_size = chunk_size
         self.householder = householder
+        self.n_householder = max(1, int(n_householder))
         self.beta_scale = 2.0 if householder else 1.0
         self.gla_pade = gla_pade
         self.signed_keys = signed_keys
@@ -430,15 +433,16 @@ class HouseholderPadeMemory(nn.Module):
                 conv_rows.append(mx.random.uniform(-sc, sc, shape=(d_model,)))
             self.conv_w = mx.stack(conv_rows, axis=0)
 
-        # Isometric Q, K (D -> H*DK), V, O (D -> D) projections (updated by Muon!)
+        # Isometric Q, K (D -> n_h*H*DK), V (D -> n_h*D), O (D -> D) projections (updated by Muon!)
         s_d = 0.6 / math.sqrt(d_model)
+        nh = self.n_householder
         self.wq = nn.Linear(d_model, self.qk_total_dim, bias=False)
-        self.wk = nn.Linear(d_model, self.qk_total_dim, bias=False)
-        self.wv = nn.Linear(d_model, d_model, bias=False)
+        self.wk = nn.Linear(d_model, nh * self.qk_total_dim, bias=False)
+        self.wv = nn.Linear(d_model, nh * d_model, bias=False)
         self.wo = nn.Linear(d_model, d_model, bias=False)
         self.wq.weight = mx.random.uniform(-s_d, s_d, shape=(self.qk_total_dim, d_model))
-        self.wk.weight = mx.random.uniform(-s_d, s_d, shape=(self.qk_total_dim, d_model))
-        self.wv.weight = mx.random.uniform(-s_d, s_d, shape=(d_model, d_model))
+        self.wk.weight = mx.random.uniform(-s_d, s_d, shape=(nh * self.qk_total_dim, d_model))
+        self.wv.weight = mx.random.uniform(-s_d, s_d, shape=(nh * d_model, d_model))
         self.wo.weight = mx.random.uniform(-s_d * res_scale, s_d * res_scale, shape=(d_model, d_model))
 
         # Log-spaced multi-scale decay half-lives: 2 .. 32768 tokens
@@ -460,10 +464,10 @@ class HouseholderPadeMemory(nn.Module):
         else:
             self.decay_logits = mx.array(decays, dtype=mx.float32)
 
-        # Data-dependent write / reflection gate beta_{t,h}
-        self.w_beta = nn.Linear(d_model, n_heads, bias=True)
-        self.w_beta.weight = mx.random.uniform(-0.25 / math.sqrt(d_model), 0.25 / math.sqrt(d_model), shape=(n_heads, d_model))
-        self.w_beta.bias = mx.full((n_heads,), beta_bias if householder else -1.0, dtype=mx.float32)
+        # Data-dependent write / reflection gate beta_{t,h} (nh reflections per token for DeltaProduct!)
+        self.w_beta = nn.Linear(d_model, nh * n_heads, bias=True)
+        self.w_beta.weight = mx.random.uniform(-0.25 / math.sqrt(d_model), 0.25 / math.sqrt(d_model), shape=(nh * n_heads, d_model))
+        self.w_beta.bias = mx.full((nh * n_heads,), beta_bias if householder else -1.0, dtype=mx.float32)
 
         # Optional v4 per-head RMSNorm & SiLU output gate
         if head_norm:
@@ -717,21 +721,22 @@ class HouseholderPadeMemory(nn.Module):
         B, T, D = xn1.shape
         H, DK, DV = self.n_heads, self.key_dim, self.head_dim
 
+        nh = self.n_householder
         if self.qkv_shortconv:
             xc = xn1
             conv_delta = mx.zeros_like(xn1)
             q_lin, k_lin, v_lin = self.wq(xc), self.wk(xc), self.wv(xc)
             q_c, k_c, v_c, new_ring = self._apply_qkv_shortconv(q_lin, k_lin, v_lin, cache)
             q = q_c.reshape(B, T, H, DK).transpose(0, 2, 1, 3)
-            k = k_c.reshape(B, T, H, DK).transpose(0, 2, 1, 3)
-            v = v_c.reshape(B, T, H, DV).transpose(0, 2, 1, 3)
+            k = k_c.reshape(B, T, nh, H, DK).transpose(0, 3, 1, 2, 4).reshape(B, H, T * nh, DK)
+            v = v_c.reshape(B, T, nh, H, DV).transpose(0, 3, 1, 2, 4).reshape(B, H, T * nh, DV)
         else:
             xc, conv_delta, new_ring = self._apply_dilconv(xn1, cache)
             q = self.wq(xc).reshape(B, T, H, DK).transpose(0, 2, 1, 3)
-            k = self.wk(xc).reshape(B, T, H, DK).transpose(0, 2, 1, 3)
-            v = self.wv(xc).reshape(B, T, H, DV).transpose(0, 2, 1, 3)
+            k = self.wk(xc).reshape(B, T, nh, H, DK).transpose(0, 3, 1, 2, 4).reshape(B, H, T * nh, DK)
+            v = self.wv(xc).reshape(B, T, nh, H, DV).transpose(0, 3, 1, 2, 4).reshape(B, H, T * nh, DV)
         o_gate = self.w_gate(xc) if self.output_gate else None
-        beta = (self.beta_scale * mx.sigmoid(self.w_beta(xc))).transpose(0, 2, 1)  # [B, H, T]
+        beta = (self.beta_scale * mx.sigmoid(self.w_beta(xc))).reshape(B, T, nh, H).transpose(0, 3, 1, 2).reshape(B, H, T * nh)
         log_alpha = (
             nn.log_sigmoid(self.w_alpha(xc).astype(mx.float32)).transpose(0, 2, 1)
             if self.gated_decay
@@ -740,11 +745,64 @@ class HouseholderPadeMemory(nn.Module):
 
         q_hat, k_hat = self._feature_map_and_norm(q, k, loop_idx=loop_idx)
 
-        if cache is not None and T == 1:
-            c_out, S_new = self._single_step_delta(q_hat, k_hat, v, beta, log_alpha, cache.S)
+        step_history = None
+        if nh == 1:
+            if cache is not None and T <= 4:
+                if T == 1:
+                    c_out, S_new = self._single_step_delta(q_hat, k_hat, v, beta, log_alpha, cache.S)
+                else:
+                    S_cur = cache.S
+                    outs = []
+                    step_history = []
+                    R = self.ring_size
+                    hist_ring = mx.concatenate([cache.ring.astype(xn1.dtype), xn1], axis=1) if not self.qkv_shortconv else None
+                    for ti in range(T):
+                        la_t = log_alpha[:, :, ti : ti + 1] if log_alpha is not None else None
+                        co_t, S_cur = self._single_step_delta(
+                            q_hat[:, :, ti : ti + 1, :],
+                            k_hat[:, :, ti : ti + 1, :],
+                            v[:, :, ti : ti + 1, :],
+                            beta[:, :, ti : ti + 1],
+                            la_t,
+                            S_cur,
+                        )
+                        outs.append(co_t)
+                        if hist_ring is not None:
+                            r_ti = hist_ring[:, ti + 1 : ti + 1 + R, :]
+                            step_history.append(LayerCache(ring=r_ti, S=S_cur, pos=cache.pos + ti + 1))
+                    c_out = mx.concatenate(outs, axis=2)
+                    S_new = S_cur
+            else:
+                S_in = cache.S if cache is not None else None
+                c_out, S_new = self._wy_chunkwise_delta(q_hat, k_hat, v, beta, log_alpha, S_in)
         else:
-            S_in = cache.S if cache is not None else None
-            c_out, S_new = self._wy_chunkwise_delta(q_hat, k_hat, v, beta, log_alpha, S_in)
+            # DeltaProduct (rank-nh Householder product per token, 0 extra O(1) state RAM!):
+            # Decay alpha_t applied ONCE on substep 0; substeps 1..nh-1 apply pure reflections (log_alpha=0).
+            if log_alpha is None:
+                la0 = mx.broadcast_to(nn.log_sigmoid(self.decay_logits.astype(mx.float32))[None, :, None], (B, H, T))
+            else:
+                la0 = log_alpha
+            if cache is not None and T == 1:
+                S_cur = cache.S
+                la_zero = mx.zeros((B, H, 1), dtype=mx.float32)
+                for r in range(nh):
+                    q_r = q_hat if r == nh - 1 else mx.zeros_like(q_hat)
+                    la_r = la0 if r == 0 else la_zero
+                    c_out, S_cur = self._single_step_delta(
+                        q_r, k_hat[:, :, r : r + 1, :], v[:, :, r : r + 1, :], beta[:, :, r : r + 1], la_r, S_cur
+                    )
+                S_new = S_cur
+            else:
+                # Interleave into length (T * nh) -> runs directly on our fused Apple Metal WY-Scan!
+                q_inter = mx.concatenate(
+                    [mx.zeros((B, H, T, nh - 1, DK), dtype=q_hat.dtype), q_hat[:, :, :, None, :]], axis=3
+                ).reshape(B, H, T * nh, DK)
+                la_inter = mx.concatenate(
+                    [la0[:, :, :, None], mx.zeros((B, H, T, nh - 1), dtype=mx.float32)], axis=3
+                ).reshape(B, H, T * nh)
+                S_in = cache.S if cache is not None else None
+                c_all, S_new = self._wy_chunkwise_delta(q_inter, k_hat, v, beta, la_inter, S_in)
+                c_out = c_all[:, :, nh - 1 :: nh, :]
 
         if self.head_norm:
             c_out = self.o_norm(c_out)
@@ -753,5 +811,5 @@ class HouseholderPadeMemory(nn.Module):
             ctx = ctx * nn.silu(o_gate)
         gla_out = self.wo(ctx)
 
-        new_cache = LayerCache(ring=new_ring, S=S_new, pos=cache.pos + T) if cache is not None else None
+        new_cache = LayerCache(ring=new_ring, S=S_new, pos=cache.pos + T, step_history=step_history) if cache is not None else None
         return gla_out, conv_delta, new_cache

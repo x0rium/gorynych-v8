@@ -15,6 +15,7 @@ from .gorynych_qwen import (
 from .llama_baseline import LlamaBaseline, LlamaConfig
 from .memory import HouseholderPadeMemory, LayerCache, SWACache, SlidingWindowAttention
 from .model import Gorynych, GorynychBlock, HydraOmega, HydraOmegaBlock
+from .mtp import MTPHead
 from .muon import MuonAdamW, newton_schulz_5
 from .pade import PADE_ARCHETYPES, pade_positive_kernel, pade_rational
 from .ple import PLECache, PatternLookupEmbedding
@@ -25,6 +26,7 @@ __all__ = [
     "GorynychConfig",
     "Gorynych",
     "GorynychBlock",
+    "MTPHead",
     "PagedINT8BSACache",
     "bsa_mean_score_fast",
     "bsa_int8_flash_decode_fast",
