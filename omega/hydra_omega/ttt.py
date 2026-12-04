@@ -79,7 +79,7 @@ def ttt_adapt(
     for layer in model.layers:
         if mode in ("pade_only", "pade_s3", "pade_butterfly"):
             layer.moe.unfreeze(keys=["pade"])
-            if layer.memory.gla_pade:
+            if not layer.use_swa and layer.memory.gla_pade:
                 layer.memory.unfreeze(keys=["gla_pade_c"])
         if mode == "pade_s3":
             layer.moe.unfreeze(keys=["s3"])

@@ -31,7 +31,10 @@ omega/
 ├── bench_scale.py         # M5 Max GPU BPE showdown (68M, 205M, and T=512..4096 vs Llama-3 Muon)
 ├── bench_decode.py        # M5 Max 1K -> 64K streaming decode showdown (HYDRA-v4 vs Llama-3)
 ├── bench_long_run.py      # Full 25M-token single-pass BPE showdown + 8K extrapolation + live gen + TTT
-└── bench_looped.py        # Ouro/Huginn Looped Sandwich + Loop-Specific Padé + Multi-Hop reasoning arena
+├── bench_looped.py        # Ouro/Huginn Looped Sandwich + Loop-Specific Padé + Multi-Hop reasoning arena
+├── bench_cache_upgrades.py # L2-budget cache showdown: #1 KeyExpand, #3 O(1) SWA 6:2, #1+#3 vs Llama-3
+├── train_stories.py       # 41M-token TinyStories prose trainer + adequacy & character-memory gallery
+└── generate.py            # Compiled O(1)-RAM streaming generator (top-p, rep_penalty, tok/s telemetry)
 ```
 
 ## Quickstart
@@ -125,3 +128,20 @@ Trained **strictly at `T = 512`** (`6,100` steps × `B = 8` × `T = 512` = `24.9
 - `Llama-3 4L` (`3.23M`): `19.0% / 19.7% / 21.3% / 29.4%` (`1..4`-hop)
 - **`HYDRA-v4 4L` (`2.18M`, `-33%` smaller)**: **`100.0% / 100.0% / 100.0% / 100.0%`**
 - **`HYDRA-v4-Loop+` (`2.18M`, `1+2×K+1`)**: **`K=1` (`92.7%` on 4-hop) → `K=2..4` (`100.0%` across all `1..4` hops!)**
+
+### Showdown 8: L2-Budget Cache Upgrades — `#1 KeyExpand`, `#3 O(1) SWA 6:2`, and `#1 + #3` (`bench_cache_upgrades.py`)
+
+**Axis 1 & 3 — BPE LM (`8.19M` unique `enwik8` tokens, `D=512`, `8L`, `T=512`, `Muon + BF16`) + `8K` Extrapolation + `64K` Streaming Decode:**
+
+| Architecture (`D=512, 8L`, Tied) | Params | RAM @ 64K | `Val@512` | `ppl@512` | `ppl@4K` | `ppl@8K` | Train `tok/s` | Decode @ 64K |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `Llama-3 8L` (Full RoPE Attn) | `53.00M` | `1,024.0 MB` | `3.7655` | `43.19` | `45.46` | `122.08` | `61.4k` | `70 tok/s` |
+| `HYDRA-v4 8L` (Base `DK=64`) | `43.01M` | `1.26 MB` | `3.7426` | `42.21` | `21.20` | `34.96` | `58.3k` | `847 tok/s` |
+| `#1: KeyExpand 2×` (`DK=128`) | `47.20M` | `2.26 MB` | `3.7404` | `42.12` | `21.06` | `34.82` | `48.7k` | `769 tok/s` |
+| **`#3: SWA Hybrid (6:2, W=512)`** 🏆 | **`42.98M`** | **`2.94 MB`** | **`3.5461`** | **`34.68` (`-19.7%`!)** | **`18.59`** | **`30.19` (`4.04×`!)** | **`61.4k` (`1.00×`!)** | **`876 tok/s` (`12.5×`!)** |
+| **`#1 + #3: KeyExp2× + SWA 6:2`** 🏆 | `46.13M` | `3.69 MB` | **`3.5455`** | **`34.66`** | `18.64` | **`30.03` (`4.07×`!)** | `52.9k` | **`819 tok/s` (`11.7×`!)** |
+
+**Axis 2 — High-Load 32-Pair Exact Associative Recall (`T=256` → Zero-Shot `T=1024`, `SWA W=128`):**
+- `Llama-3 4L` (`3.28M`): `15.6% @ 256` → `12.5% @ 512` → `8.4% @ 1024`
+- `HYDRA-v4 4L` / `#1` alone / `#3` alone: `14.6%–15.7% @ 256` → `15.5%–16.2% @ 1024`
+- **`#1 + #3` (`KeyExpand 2× + SWA 3:1`, `2.62M`):** **`33.9% @ 256` → `32.5% @ 512` → `31.9% @ 1024`** (**superlinear `2.1×` jump over either alone, `3.8×` over `Llama-3` at `4×` length!**)

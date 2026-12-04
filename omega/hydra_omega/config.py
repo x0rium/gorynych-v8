@@ -9,6 +9,9 @@ class OmegaConfig:
     d_model: int = 256            # Must be a power of 2 for FWHT (128, 256, 512, 1024, 2048)
     n_layers: int = 4             # Physical layers
     n_heads: int = 8              # head_dim = d_model // n_heads (64 at D=512; 64 or 128 at D>=1024)
+    key_expand: int = 1           # #1: Asymmetric Q/K head expansion (2 -> DK=128, DV=64 = 2x memory slots!)
+    swa_every: int = 0            # #3: Replace every Nth layer with O(1) Sliding Window Attention (e.g. 4 -> 6:2 hybrid)
+    swa_window: int = 512         # Fixed SWA rolling cache window W (strictly O(1) RAM at any sequence length!)
     n_experts: int = 16           # Butterfly-2 Padé operators (E=16 saturates Top-2 diversity)
     top_k: int = 2                # Active operators per token
     shared_ffn_dim: int = 512     # Compact dense shared FFN anchor
@@ -33,6 +36,10 @@ class OmegaConfig:
     def head_dim(self) -> int:
         assert self.d_model % self.n_heads == 0
         return self.d_model // self.n_heads
+
+    @property
+    def key_dim(self) -> int:
+        return self.head_dim * self.key_expand
 
     @property
     def n_core(self) -> int:

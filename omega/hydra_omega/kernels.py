@@ -715,30 +715,30 @@ def butterfly2_pade_fast(x, top_idx, s1, s4, s2, s5, s3, pade) -> mx.array:
 #    Keeps S in exact IEEE float32 registers across ALL NC chunks (0 VRAM S traffic,
 #    8,000x more accurate than TF32/NAX matmul loops, 1-launch fwd + 1-launch bwd!).
 # ==============================================================================
-_WY_SCAN_CACHE: dict[tuple[int, int, int], tuple] = {}
+_WY_SCAN_CACHE: dict[tuple[int, int, int, int], tuple] = {}
 
 
-def _get_wy_scan_kernels(C: int, HD: int):
-    COLS = 8 if HD >= 64 and HD % 8 == 0 else 4
-    key = (C, HD, COLS)
+def _get_wy_scan_kernels(C: int, DK: int, DV: int):
+    COLS = 8 if DV >= 64 and DV % 8 == 0 else 4
+    key = (C, DK, DV, COLS)
     cached = _WY_SCAN_CACHE.get(key)
     if cached is not None:
         return cached
-    n_col_blks = HD // COLS
+    n_col_blks = DV // COLS
     cs = list(range(COLS))
 
     def reg_decl(prefix, val="0.0f"):
         return ", ".join(f"{prefix}{j} = {val}" for j in cs)
 
-    if HD >= 2 * C:
-        splits = HD // C
-        k_chunk = HD // splits
+    if DK >= 2 * C:
+        splits = DK // C
+        k_chunk = DK // splits
         part_decl = f"threadgroup float part_sh[{C}][{splits}][{COLS}];"
         dot_fwd = f"""
             uint r = tid / {splits}u;
             uint sp = tid % {splits}u;
             uint k0 = sp * {k_chunk}u;
-            uint w_row = ck_base + r * {HD}u + k0;
+            uint w_row = ck_k_base + r * {DK}u + k0;
             float {reg_decl('p')};
             for (uint k = 0u; k < {k_chunk}u; ++k) {{
                 float wv = float(W[w_row + k]);
@@ -752,7 +752,7 @@ def _get_wy_scan_kernels(C: int, HD: int):
                 for (uint s = 0u; s < {splits}u; ++s) {{
                     {"".join(f"d{j} += part_sh[tid][s][{j}]; " for j in cs)}
                 }}
-                uint u_off = ck_base + tid * {HD}u + col0;
+                uint u_off = ck_v_base + tid * {DV}u + col0;
                 {"".join(f"float v{j} = float(U[u_off + {j}u]) - d{j}; vt_sh[tid][{j}] = v{j}; vt_all[u_off + {j}u] = T(v{j}); " for j in cs)}
             }}
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -761,7 +761,7 @@ def _get_wy_scan_kernels(C: int, HD: int):
             uint r = tid / {splits}u;
             uint sp = tid % {splits}u;
             uint k0 = sp * {k_chunk}u;
-            uint k_row = ck_base + r * {HD}u + k0;
+            uint k_row = ck_k_base + r * {DK}u + k0;
             float {reg_decl('p')};
             for (uint k = 0u; k < {k_chunk}u; ++k) {{
                 float kv = float(K_tail[k_row + k]);
@@ -775,7 +775,7 @@ def _get_wy_scan_kernels(C: int, HD: int):
                 for (uint s = 0u; s < {splits}u; ++s) {{
                     {"".join(f"d{j} += part_sh[tid][s][{j}]; " for j in cs)}
                 }}
-                uint u_off = ck_base + tid * {HD}u + col0;
+                uint u_off = ck_v_base + tid * {DV}u + col0;
                 {"".join(f"float g{j} = float(g_vt_all[u_off + {j}u]) + d{j}; gvt_sh[tid][{j}] = g{j}; g_U[u_off + {j}u] = T(g{j}); " for j in cs)}
             }}
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -783,27 +783,27 @@ def _get_wy_scan_kernels(C: int, HD: int):
     else:
         part_decl = ""
         dot_fwd = f"""
-            for (uint r = tid; r < {C}u; r += {HD}u) {{
-                uint w_row = ck_base + r * {HD}u;
+            for (uint r = tid; r < {C}u; r += {DK}u) {{
+                uint w_row = ck_k_base + r * {DK}u;
                 float {reg_decl('d')};
-                for (uint k = 0u; k < {HD}u; ++k) {{
+                for (uint k = 0u; k < {DK}u; ++k) {{
                     float wv = float(W[w_row + k]);
                     {"".join(f"d{j} += wv * s_sh[k][{j}]; " for j in cs)}
                 }}
-                uint u_off = w_row + col0;
+                uint u_off = ck_v_base + r * {DV}u + col0;
                 {"".join(f"float v{j} = float(U[u_off + {j}u]) - d{j}; vt_sh[r][{j}] = v{j}; vt_all[u_off + {j}u] = T(v{j}); " for j in cs)}
             }}
             threadgroup_barrier(mem_flags::mem_threadgroup);
         """
         dot_bwd = f"""
-            for (uint r = tid; r < {C}u; r += {HD}u) {{
-                uint k_row = ck_base + r * {HD}u;
+            for (uint r = tid; r < {C}u; r += {DK}u) {{
+                uint k_row = ck_k_base + r * {DK}u;
                 float {reg_decl('d')};
-                for (uint k = 0u; k < {HD}u; ++k) {{
+                for (uint k = 0u; k < {DK}u; ++k) {{
                     float kv = float(K_tail[k_row + k]);
                     {"".join(f"d{j} += kv * gs_sh[k][{j}]; " for j in cs)}
                 }}
-                uint u_off = k_row + col0;
+                uint u_off = ck_v_base + r * {DV}u + col0;
                 {"".join(f"float g{j} = float(g_vt_all[u_off + {j}u]) + d{j}; gvt_sh[r][{j}] = g{j}; g_U[u_off + {j}u] = T(g{j}); " for j in cs)}
             }}
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -811,32 +811,34 @@ def _get_wy_scan_kernels(C: int, HD: int):
 
     fwd_source = f"""
         uint tg = threadgroup_position_in_grid.x;
-        uint tid = thread_position_in_threadgroup.x;
+        uint tid = thread_position_in_threadgroup.x; // 0..DK-1
         uint bh = tg / {n_col_blks}u;
         uint col0 = (tg % {n_col_blks}u) * {COLS}u;
 
-        threadgroup float s_sh[{HD}][{COLS}];
+        threadgroup float s_sh[{DK}][{COLS}];
         threadgroup float vt_sh[{C}][{COLS}];
         {part_decl}
 
-        uint s_init_off = (bh * {HD}u + tid) * {HD}u + col0;
+        uint s_init_off = (bh * {DK}u + tid) * {DV}u + col0;
         {"".join(f"float s{j} = float(S_init[s_init_off + {j}u]); " for j in cs)}
 
-        uint bh_ck_stride = NC_DIM * {C * HD}u;
-        uint bh_s_stride = NC_DIM * {HD * HD}u;
+        uint bh_k_stride = NC_DIM * {C * DK}u;
+        uint bh_v_stride = NC_DIM * {C * DV}u;
+        uint bh_s_stride = NC_DIM * {DK * DV}u;
 
         for (uint ci = 0u; ci < NC_DIM; ++ci) {{
             float decay = float(aC[bh * NC_DIM + ci]);
-            uint s_off = bh * bh_s_stride + ci * {HD * HD}u + tid * {HD}u + col0;
+            uint s_off = bh * bh_s_stride + ci * {DK * DV}u + tid * {DV}u + col0;
             {"".join(f"S_all[s_off + {j}u] = T(s{j}); s_sh[tid][{j}] = s{j}; " for j in cs)}
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            uint ck_base = bh * bh_ck_stride + ci * {C * HD}u;
+            uint ck_k_base = bh * bh_k_stride + ci * {C * DK}u;
+            uint ck_v_base = bh * bh_v_stride + ci * {C * DV}u;
             {dot_fwd}
 
             {"".join(f"s{j} *= decay; " for j in cs)}
             for (uint r = 0u; r < {C}u; ++r) {{
-                float kt = float(K_tail[ck_base + r * {HD}u + tid]);
+                float kt = float(K_tail[ck_k_base + r * {DK}u + tid]);
                 {"".join(f"s{j} += kt * vt_sh[r][{j}]; " for j in cs)}
             }}
         }}
@@ -846,33 +848,35 @@ def _get_wy_scan_kernels(C: int, HD: int):
 
     bwd_source = f"""
         uint tg = threadgroup_position_in_grid.x;
-        uint tid = thread_position_in_threadgroup.x;
+        uint tid = thread_position_in_threadgroup.x; // 0..DK-1
         uint bh = tg / {n_col_blks}u;
         uint col0 = (tg % {n_col_blks}u) * {COLS}u;
 
-        threadgroup float gs_sh[{HD}][{COLS}];
+        threadgroup float gs_sh[{DK}][{COLS}];
         threadgroup float gvt_sh[{C}][{COLS}];
         {part_decl}
 
-        uint s_init_off = (bh * {HD}u + tid) * {HD}u + col0;
+        uint s_init_off = (bh * {DK}u + tid) * {DV}u + col0;
         {"".join(f"float gs{j} = float(g_S_final[s_init_off + {j}u]); " for j in cs)}
 
-        uint bh_ck_stride = NC_DIM * {C * HD}u;
-        uint bh_s_stride = NC_DIM * {HD * HD}u;
+        uint bh_k_stride = NC_DIM * {C * DK}u;
+        uint bh_v_stride = NC_DIM * {C * DV}u;
+        uint bh_s_stride = NC_DIM * {DK * DV}u;
 
         for (int ci = int(NC_DIM) - 1; ci >= 0; --ci) {{
             uint uci = uint(ci);
             float decay = float(aC[bh * NC_DIM + uci]);
-            uint s_off = bh * bh_s_stride + uci * {HD * HD}u + tid * {HD}u + col0;
+            uint s_off = bh * bh_s_stride + uci * {DK * DV}u + tid * {DV}u + col0;
             {"".join(f"gS_next_all[s_off + {j}u] = T(gs{j}); gs_sh[tid][{j}] = gs{j}; " for j in cs)}
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            uint ck_base = bh * bh_ck_stride + uci * {C * HD}u;
+            uint ck_k_base = bh * bh_k_stride + uci * {C * DK}u;
+            uint ck_v_base = bh * bh_v_stride + uci * {C * DV}u;
             {dot_bwd}
 
             {"".join(f"gs{j} = float(g_S_all[s_off + {j}u]) + decay * gs{j}; " for j in cs)}
             for (uint r = 0u; r < {C}u; ++r) {{
-                float wv = float(W[ck_base + r * {HD}u + tid]);
+                float wv = float(W[ck_k_base + r * {DK}u + tid]);
                 {"".join(f"gs{j} -= wv * gvt_sh[r][{j}]; " for j in cs)}
             }}
         }}
@@ -881,13 +885,13 @@ def _get_wy_scan_kernels(C: int, HD: int):
     """
 
     k_fwd = mx.fast.metal_kernel(
-        name=f"hydra_wy_scan_fwd_{C}_{HD}_{COLS}",
+        name=f"hydra_wy_scan_fwd_{C}_{DK}_{DV}_{COLS}",
         input_names=["U", "W", "K_tail", "aC", "S_init"],
         output_names=["S_all", "vt_all", "S_final"],
         source=fwd_source,
     )
     k_bwd = mx.fast.metal_kernel(
-        name=f"hydra_wy_scan_bwd_{C}_{HD}_{COLS}",
+        name=f"hydra_wy_scan_bwd_{C}_{DK}_{DV}_{COLS}",
         input_names=["W", "K_tail", "aC", "g_S_all", "g_vt_all", "g_S_final"],
         output_names=["g_U", "gS_next_all", "g_S_init"],
         source=bwd_source,
@@ -898,8 +902,9 @@ def _get_wy_scan_kernels(C: int, HD: int):
 
 @mx.custom_function
 def _wy_scan_metal_fn(U, W, K_tail, aC, S_init):
-    B, H, NC, C, HD = U.shape
-    k_fwd, _, n_col_blks = _get_wy_scan_kernels(C, HD)
+    B, H, NC, C, DV = U.shape
+    DK = W.shape[-1]
+    k_fwd, _, n_col_blks = _get_wy_scan_kernels(C, DK, DV)
     n_tg = B * H * n_col_blks
     S_all, vt_all, S_final = k_fwd(
         inputs=[
@@ -910,9 +915,9 @@ def _wy_scan_metal_fn(U, W, K_tail, aC, S_init):
             mx.contiguous(S_init.astype(mx.float32)),
         ],
         template=[("T", U.dtype), ("NC_DIM", NC)],
-        grid=(n_tg * HD, 1, 1),
-        threadgroup=(HD, 1, 1),
-        output_shapes=[(B, H, NC, HD, HD), (B, H, NC, C, HD), (B, H, HD, HD)],
+        grid=(n_tg * DK, 1, 1),
+        threadgroup=(DK, 1, 1),
+        output_shapes=[(B, H, NC, DK, DV), (B, H, NC, C, DV), (B, H, DK, DV)],
         output_dtypes=[U.dtype, U.dtype, mx.float32],
     )
     return S_all, vt_all, S_final
@@ -923,8 +928,9 @@ def _wy_scan_metal_vjp(primals, cotangents, outputs):
     U, W, K_tail, aC, S_init = primals
     g_S_all, g_vt_all, g_S_final = cotangents
     S_all, vt_all, _ = outputs
-    B, H, NC, C, HD = U.shape
-    _, k_bwd, n_col_blks = _get_wy_scan_kernels(C, HD)
+    B, H, NC, C, DV = U.shape
+    DK = W.shape[-1]
+    _, k_bwd, n_col_blks = _get_wy_scan_kernels(C, DK, DV)
     n_tg = B * H * n_col_blks
 
     g_U, gS_next_all, g_S_init = k_bwd(
@@ -937,20 +943,21 @@ def _wy_scan_metal_vjp(primals, cotangents, outputs):
             mx.contiguous(g_S_final.astype(mx.float32)),
         ],
         template=[("T", U.dtype), ("NC_DIM", NC)],
-        grid=(n_tg * HD, 1, 1),
-        threadgroup=(HD, 1, 1),
-        output_shapes=[(B, H, NC, C, HD), (B, H, NC, HD, HD), (B, H, HD, HD)],
+        grid=(n_tg * DK, 1, 1),
+        threadgroup=(DK, 1, 1),
+        output_shapes=[(B, H, NC, C, DV), (B, H, NC, DK, DV), (B, H, DK, DV)],
         output_dtypes=[U.dtype, U.dtype, mx.float32],
     )
+    # Rectangular shapes: g_U [..., C, DV] @ S_all^T [..., DV, DK] -> g_W [..., C, DK]
     g_W = -(g_U @ mx.swapaxes(S_all, -1, -2))
     g_K_tail = vt_all @ mx.swapaxes(gS_next_all, -1, -2)
-    # aC has shape [B, H, NC] (supports both data-dependent & broadcast static decay!)
     g_aC = mx.sum(gS_next_all.astype(mx.float32) * S_all.astype(mx.float32), axis=(3, 4)).astype(aC.dtype)
     return (g_U, g_W, g_K_tail, g_aC, g_S_init.astype(S_init.dtype))
 
 
-def can_use_wy_scan(C: int, HD: int) -> bool:
-    return _use_metal() and C in (16, 32, 64) and HD in (32, 64, 128)
+def can_use_wy_scan(C: int, DK: int, DV: int | None = None) -> bool:
+    dv = DK if DV is None else DV
+    return _use_metal() and C in (16, 32, 64) and DK in (32, 64, 128) and dv in (32, 64, 128)
 
 
 def wy_chunk_scan_fast(U, W, K_tail, aC, S_init):
@@ -1287,76 +1294,82 @@ def dilconv_softsign_fast(x: mx.array, w: mx.array) -> mx.array:
 # 7. Single-Launch O(1) Streaming Decode Step Metal Kernel (T == 1)
 #    Reads & writes S [B, H, HD, HD] ONCE in exact IEEE fp32!
 # ==============================================================================
-_STEP_DELTA_CACHE: dict[int, object] = {}
+_STEP_DELTA_CACHE: dict[tuple[int, int], object] = {}
 
 
-def _get_step_delta_kernel(HD: int):
-    cached = _STEP_DELTA_CACHE.get(HD)
+def _get_step_delta_kernel(DK: int, DV: int):
+    key = (DK, DV)
+    cached = _STEP_DELTA_CACHE.get(key)
     if cached is not None:
         return cached
     src = f"""
         uint bh = threadgroup_position_in_grid.x;
-        uint j = thread_position_in_threadgroup.x;
-        uint vec_base = bh * {HD}u;
-        uint s_base = bh * {HD * HD}u;
+        uint j = thread_position_in_threadgroup.x; // 0..DV-1
+        uint k_base = bh * {DK}u;
+        uint v_base = bh * {DV}u;
+        uint s_base = bh * {DK * DV}u;
 
-        threadgroup float q_sh[{HD}];
-        threadgroup float k_sh[{HD}];
-        q_sh[j] = float(q_hat[vec_base + j]);
-        k_sh[j] = float(k_hat[vec_base + j]);
+        threadgroup float q_sh[{DK}];
+        threadgroup float k_sh[{DK}];
+        for (uint i = j; i < {DK}u; i += {DV}u) {{
+            q_sh[i] = float(q_hat[k_base + i]);
+            k_sh[i] = float(k_hat[k_base + i]);
+        }}
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         float ah = float(alpha[bh]);
         float bt = float(beta[bh]);
-        float vj = float(v[vec_base + j]);
+        float vj = float(v[v_base + j]);
 
         float vp = 0.0f;
-        for (uint i = 0u; i < {HD}u; ++i) {{
-            vp += k_sh[i] * float(S[s_base + i * {HD}u + j]);
+        for (uint i = 0u; i < {DK}u; ++i) {{
+            vp += k_sh[i] * float(S[s_base + i * {DV}u + j]);
         }}
         float b_delta = bt * (vj - ah * vp);
 
         float co = 0.0f;
-        for (uint i = 0u; i < {HD}u; ++i) {{
-            uint idx = s_base + i * {HD}u + j;
+        for (uint i = 0u; i < {DK}u; ++i) {{
+            uint idx = s_base + i * {DV}u + j;
             float s_new = ah * float(S[idx]) + k_sh[i] * b_delta;
             S_new[idx] = s_new;
             co += q_sh[i] * s_new;
         }}
-        c_out[vec_base + j] = T(co);
+        c_out[v_base + j] = T(co);
     """
     k = mx.fast.metal_kernel(
-        name=f"hydra_step_delta_{HD}",
+        name=f"hydra_step_delta_{DK}_{DV}",
         input_names=["q_hat", "k_hat", "v", "beta", "alpha", "S"],
         output_names=["c_out", "S_new"],
         source=src,
     )
-    _STEP_DELTA_CACHE[HD] = k
+    _STEP_DELTA_CACHE[key] = k
     return k
 
 
-def can_use_step_delta(HD: int) -> bool:
-    return _use_metal() and HD in (32, 64, 128)
+def can_use_step_delta(DK: int, DV: int | None = None) -> bool:
+    dv = DK if DV is None else DV
+    return _use_metal() and DK in (32, 64, 128) and dv in (32, 64, 128)
 
 
 def single_step_delta_fast(q_hat, k_hat, v, beta, alpha, S):
-    """Single-launch O(1) Householder Delta-Rule decode step for T == 1."""
-    B, H, _, HD = q_hat.shape
+    """Single-launch O(1) Householder Delta-Rule decode step for T == 1 (supports DK != DV!)."""
+    B, H, _, DK = q_hat.shape
+    DV = v.shape[-1]
     BH = B * H
-    k = _get_step_delta_kernel(HD)
+    k = _get_step_delta_kernel(DK, DV)
     c_out, S_new = k(
         inputs=[
-            mx.contiguous(q_hat.reshape(BH, HD)),
-            mx.contiguous(k_hat.reshape(BH, HD)),
-            mx.contiguous(v.reshape(BH, HD)),
+            mx.contiguous(q_hat.reshape(BH, DK)),
+            mx.contiguous(k_hat.reshape(BH, DK)),
+            mx.contiguous(v.reshape(BH, DV)),
             mx.contiguous(beta.reshape(BH).astype(mx.float32)),
             mx.contiguous(alpha.reshape(BH).astype(mx.float32)),
-            mx.contiguous(S.reshape(BH, HD, HD).astype(mx.float32)),
+            mx.contiguous(S.reshape(BH, DK, DV).astype(mx.float32)),
         ],
         template=[("T", q_hat.dtype)],
-        grid=(BH * HD, 1, 1),
-        threadgroup=(HD, 1, 1),
-        output_shapes=[(BH, HD), (BH, HD, HD)],
+        grid=(BH * DV, 1, 1),
+        threadgroup=(DV, 1, 1),
+        output_shapes=[(BH, DV), (BH, DK, DV)],
         output_dtypes=[q_hat.dtype, mx.float32],
     )
-    return c_out.reshape(B, H, 1, HD), S_new.reshape(B, H, HD, HD)
+    return c_out.reshape(B, H, 1, DV), S_new.reshape(B, H, DK, DV)

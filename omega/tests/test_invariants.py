@@ -182,6 +182,27 @@ def main():
     assert float(mx.max(mx.abs(exits[-1] - lg5)).item()) < 1e-5
     print(f"[TEST] Dynamic K-Extrapolation (K=3->5) & Multi-Exit: OK (5 exits, exact match)")
 
+    # #1: Asymmetric Key-Dimension Expansion (DK=128, DV=64 -> 2x associative capacity!)
+    cfg_ke = OmegaConfig(
+        vocab_size=256, d_model=256, n_layers=2, n_heads=4, key_expand=2, n_experts=8, shared_ffn_dim=256,
+        gated_decay=True, tie_embeddings=True,
+    )
+    test_causality_and_prefill_decode_equivalence(cfg_ke, "HYDRA-v4 #1 KeyExpand 2x", seq_len=64)
+
+    # #3: O(1) SWA Hybrid (window=32 < seq_len=75 to test exact rolling window eviction!)
+    cfg_swa = OmegaConfig(
+        vocab_size=256, d_model=256, n_layers=4, n_heads=4, swa_every=2, swa_window=32, n_experts=8, shared_ffn_dim=256,
+        gated_decay=True, tie_embeddings=True,
+    )
+    test_causality_and_prefill_decode_equivalence(cfg_swa, "HYDRA-v4 #3 SWA (W=32<75)", seq_len=75)
+
+    # #1 + #3 Combined: KeyExpand 2x + SWA Hybrid (W=32 < seq_len=64!)
+    cfg_13 = OmegaConfig(
+        vocab_size=256, d_model=256, n_layers=4, n_heads=4, key_expand=2, swa_every=2, swa_window=32, n_experts=8, shared_ffn_dim=256,
+        gated_decay=True, tie_embeddings=True,
+    )
+    test_causality_and_prefill_decode_equivalence(cfg_13, "HYDRA-v4 #1+#3 Combo", seq_len=64)
+
     # Mixed-precision BF16 + full-step @mx.compile + all fused Metal kernels
     test_bf16_compiled_training()
 

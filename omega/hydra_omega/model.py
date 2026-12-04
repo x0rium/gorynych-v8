@@ -6,7 +6,7 @@ import mlx.nn as nn
 
 from .config import OmegaConfig
 from .fwht import Butterfly2PadeMoE
-from .memory import HouseholderPadeMemory, LayerCache
+from .memory import HouseholderPadeMemory, LayerCache, SWACache, SlidingWindowAttention
 
 
 class SharedDenseFFN(nn.Module):
@@ -32,24 +32,34 @@ class HydraOmegaBlock(nn.Module):
         3. Optional Implicit Padé (1,1) rational depth contraction
     """
 
-    def __init__(self, cfg: OmegaConfig, n_effective_layers: int, n_pade_banks: int = 1):
+    def __init__(self, cfg: OmegaConfig, n_effective_layers: int, n_pade_banks: int = 1, use_swa: bool = False):
         super().__init__()
         res_scale = 1.0 / math.sqrt(2.0 * n_effective_layers)
+        self.use_swa = use_swa
         self.ln1 = nn.RMSNorm(cfg.d_model, eps=1e-5)
-        self.memory = HouseholderPadeMemory(
-            d_model=cfg.d_model,
-            n_heads=cfg.n_heads,
-            chunk_size=cfg.chunk_size,
-            householder=cfg.householder,
-            gla_pade=cfg.gla_pade,
-            multiscale_decay=cfg.multiscale_decay,
-            gated_decay=cfg.gated_decay,
-            head_norm=cfg.head_norm,
-            output_gate=cfg.output_gate,
-            conv_taps=cfg.conv_taps,
-            res_scale=res_scale,
-            n_pade_banks=n_pade_banks,
-        )
+        if use_swa:
+            self.memory = SlidingWindowAttention(
+                d_model=cfg.d_model,
+                n_heads=cfg.n_heads,
+                window=cfg.swa_window,
+                res_scale=res_scale,
+            )
+        else:
+            self.memory = HouseholderPadeMemory(
+                d_model=cfg.d_model,
+                n_heads=cfg.n_heads,
+                key_expand=cfg.key_expand,
+                chunk_size=cfg.chunk_size,
+                householder=cfg.householder,
+                gla_pade=cfg.gla_pade,
+                multiscale_decay=cfg.multiscale_decay,
+                gated_decay=cfg.gated_decay,
+                head_norm=cfg.head_norm,
+                output_gate=cfg.output_gate,
+                conv_taps=cfg.conv_taps,
+                res_scale=res_scale,
+                n_pade_banks=n_pade_banks,
+            )
         self.ln2 = nn.RMSNorm(cfg.d_model, eps=1e-5)
         self.moe = Butterfly2PadeMoE(
             d_model=cfg.d_model,
@@ -98,13 +108,13 @@ class HydraOmega(nn.Module):
         self.tok_emb.weight = mx.random.uniform(-0.04, 0.04, shape=(cfg.vocab_size, cfg.d_model))
 
         # Partition physical layers into [Prelude | Looped Core | Coda]
-        # (When n_prelude=0, n_coda=0, all n_layers form the core — 100% backward compatible!)
         core_banks = cfg.n_loops if (cfg.loop_specific_pade and cfg.n_loops > 1) else 1
         self.layers = []
         for idx in range(cfg.n_layers):
             in_core = cfg.n_prelude <= idx < (cfg.n_layers - cfg.n_coda)
             banks = core_banks if in_core else 1
-            self.layers.append(HydraOmegaBlock(cfg, n_eff, n_pade_banks=banks))
+            use_swa = (cfg.swa_every > 0) and (((idx + 1) % cfg.swa_every) == 0)
+            self.layers.append(HydraOmegaBlock(cfg, n_eff, n_pade_banks=banks, use_swa=use_swa))
 
         if cfg.n_loops > 1:
             # Anchor injection gate: h_in = (1 - g) * h_anchor + g * h_prev (sigmoid(1.0) ~ 0.73)
@@ -141,12 +151,25 @@ class HydraOmega(nn.Module):
             caches.append(layer.memory.init_cache(batch_size, dtype=dtype))
         return caches
 
-    def cache_bytes(self, batch_size: int = 1, dtype_bytes: int = 4, n_loops: int | None = None) -> int:
+    def cache_bytes(self, batch_size: int = 1, dtype_bytes: int = 2, n_loops: int | None = None) -> int:
+        """Exact maximum O(1) cache bytes at ANY sequence length (including SWA rolling window!)."""
         K = self.cfg.n_loops if n_loops is None else n_loops
-        n_eff = self.cfg.n_prelude + self.cfg.n_core * K + self.cfg.n_coda
-        ring_f = (max(self.cfg.conv_taps) + 1) * self.cfg.d_model
-        s_f = self.cfg.n_heads * self.cfg.head_dim * self.cfg.head_dim
-        return batch_size * n_eff * (ring_f + s_f) * dtype_bytes
+        total = 0
+        ring_b = (max(self.cfg.conv_taps) + 1) * self.cfg.d_model * dtype_bytes
+        s_b = self.cfg.n_heads * self.cfg.key_dim * self.cfg.head_dim * 4  # S kept in fp32
+        swa_b = 2 * self.cfg.swa_window * self.cfg.d_model * dtype_bytes
+
+        def layer_bytes(layer: HydraOmegaBlock) -> int:
+            return swa_b if layer.use_swa else (ring_b + s_b)
+
+        for layer in self._prelude_layers():
+            total += layer_bytes(layer)
+        for _ in range(K):
+            for layer in self._core_layers():
+                total += layer_bytes(layer)
+        for layer in self._coda_layers():
+            total += layer_bytes(layer)
+        return batch_size * total
 
     def _project_logits(self, x: mx.array) -> mx.array:
         xf = self.ln_f(x)
