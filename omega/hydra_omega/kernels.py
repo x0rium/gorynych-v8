@@ -966,18 +966,22 @@ def wy_chunk_scan_fast(U, W, K_tail, aC, S_init):
 
 
 # ==============================================================================
-# 5. Fused Positive Padé(3, 2) + L2 Norm Metal Kernel (3.4x faster Fwd+Bwd!)
+# 5. Fused Padé(3, 2) + L2 Norm Metal Kernel (Positive v3-v5 & Signed Orthogonal v6!)
 #    Eliminates 12 giant 3-axis BF16 reductions in Padé feature-map backward.
 # ==============================================================================
-_PADE_L2_CACHE: dict[int, tuple] = {}
+_PADE_L2_CACHE: dict[tuple[int, bool], tuple] = {}
 
 
-def _get_pade_l2_kernels(HD: int):
-    cached = _PADE_L2_CACHE.get(HD)
+def _get_pade_l2_kernels(HD: int, signed: bool = False):
+    key = (HD, signed)
+    cached = _PADE_L2_CACHE.get(key)
     if cached is not None:
         return cached
     n_sg = HD // 32
     S_STR = 32
+    tag = "signed" if signed else "pos"
+    phi_expr = "float phi = f;" if signed else "float phi = f * f + 1e-3f;"
+    gf_expr = "float g_f = g_phi;" if signed else "float g_f = 2.0f * f * g_phi;"
 
     reduce_norm = (
         "float nsq = simd_sum(phi * phi);"
@@ -1018,7 +1022,7 @@ def _get_pade_l2_kernels(HD: int):
         float num = a0 + z * (a1 + z * (a2 + z * a3));
         float q = z * (b1 + z * b2);
         float f = num / (1.0f + sqrt(q * q + 1e-4f));
-        float phi = f * f + 1e-3f;
+        {phi_expr}
 
         {reduce_norm}
         float inv_n = rsqrt(nsq + 1e-8f);
@@ -1042,7 +1046,7 @@ def _get_pade_l2_kernels(HD: int):
         float r = sqrt(q * q + 1e-4f);
         float den = 1.0f + r;
         float f = num / den;
-        float phi = f * f + 1e-3f;
+        {phi_expr}
 
         {reduce_norm}
         float inv_n = rsqrt(nsq + 1e-8f);
@@ -1051,7 +1055,7 @@ def _get_pade_l2_kernels(HD: int):
 
         {reduce_dot}
         float g_phi = inv_n * (gy - y * dot);
-        float g_f = 2.0f * f * g_phi;
+        {gf_expr}
 
         float inv_d = g_f / den;
         float z2 = z * z;
@@ -1079,16 +1083,16 @@ def _get_pade_l2_kernels(HD: int):
         }}
     """
 
-    kf = mx.fast.metal_kernel(name=f"hydra_pade_l2_fwd_{HD}", input_names=["x", "c"], output_names=["out"], source=fwd_src)
-    kb = mx.fast.metal_kernel(name=f"hydra_pade_l2_bwd_{HD}", input_names=["x", "c", "g_out"], output_names=["gx_out", "dc_str"], source=bwd_src, atomic_outputs=True)
-    _PADE_L2_CACHE[HD] = (kf, kb, S_STR)
+    kf = mx.fast.metal_kernel(name=f"hydra_pade_{tag}_l2_fwd_{HD}", input_names=["x", "c"], output_names=["out"], source=fwd_src)
+    kb = mx.fast.metal_kernel(name=f"hydra_pade_{tag}_l2_bwd_{HD}", input_names=["x", "c", "g_out"], output_names=["gx_out", "dc_str"], source=bwd_src, atomic_outputs=True)
+    _PADE_L2_CACHE[key] = (kf, kb, S_STR)
     return kf, kb, S_STR
 
 
 @mx.custom_function
 def _pade_l2_metal_fn(x: mx.array, c: mx.array) -> mx.array:
     B, H, T_len, HD = x.shape
-    kf, _, _ = _get_pade_l2_kernels(HD)
+    kf, _, _ = _get_pade_l2_kernels(HD, signed=False)
     N = B * H * T_len
     (out,) = kf(
         inputs=[mx.contiguous(x.reshape(N, HD)), mx.contiguous(c)],
@@ -1105,7 +1109,41 @@ def _pade_l2_metal_fn(x: mx.array, c: mx.array) -> mx.array:
 def _pade_l2_metal_vjp(primals, cotangent, output):
     x, c = primals
     B, H, T_len, HD = x.shape
-    _, kb, S_STR = _get_pade_l2_kernels(HD)
+    _, kb, S_STR = _get_pade_l2_kernels(HD, signed=False)
+    N = B * H * T_len
+    gx_f, dc_s = kb(
+        inputs=[mx.contiguous(x.reshape(N, HD)), mx.contiguous(c), mx.contiguous(cotangent.reshape(N, HD))],
+        template=[("H_DIM", H), ("T_DIM", T_len)],
+        grid=(N * HD, 1, 1),
+        threadgroup=(HD, 1, 1),
+        output_shapes=[(N, HD), (S_STR, H, 6)],
+        output_dtypes=[mx.float32, mx.float32],
+        init_value=0.0,
+    )
+    return (gx_f.reshape(B, H, T_len, HD).astype(x.dtype), mx.sum(dc_s, axis=0).astype(c.dtype))
+
+
+@mx.custom_function
+def _pade_signed_l2_metal_fn(x: mx.array, c: mx.array) -> mx.array:
+    B, H, T_len, HD = x.shape
+    kf, _, _ = _get_pade_l2_kernels(HD, signed=True)
+    N = B * H * T_len
+    (out,) = kf(
+        inputs=[mx.contiguous(x.reshape(N, HD)), mx.contiguous(c)],
+        template=[("T", x.dtype), ("H_DIM", H), ("T_DIM", T_len)],
+        grid=(N * HD, 1, 1),
+        threadgroup=(HD, 1, 1),
+        output_shapes=[(N, HD)],
+        output_dtypes=[x.dtype],
+    )
+    return out.reshape(B, H, T_len, HD)
+
+
+@_pade_signed_l2_metal_fn.vjp
+def _pade_signed_l2_metal_vjp(primals, cotangent, output):
+    x, c = primals
+    B, H, T_len, HD = x.shape
+    _, kb, S_STR = _get_pade_l2_kernels(HD, signed=True)
     N = B * H * T_len
     gx_f, dc_s = kb(
         inputs=[mx.contiguous(x.reshape(N, HD)), mx.contiguous(c), mx.contiguous(cotangent.reshape(N, HD))],
@@ -1126,6 +1164,11 @@ def can_use_pade_l2(HD: int) -> bool:
 def pade_pos_l2_norm_fast(x: mx.array, c: mx.array) -> mx.array:
     """Single-launch fused Positive Padé(3, 2) + L2 normalization for [B, H, T, HD]."""
     return _pade_l2_metal_fn(x, c)
+
+
+def pade_signed_l2_norm_fast(x: mx.array, c: mx.array) -> mx.array:
+    """Single-launch fused Signed Orthogonal Padé(3, 2) + L2 normalization for [B, H, T, HD] (v6!)."""
+    return _pade_signed_l2_metal_fn(x, c)
 
 
 # ==============================================================================

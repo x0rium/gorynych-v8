@@ -12,7 +12,8 @@ PADE_ARCHETYPES = [
 ]
 
 PADE_UNIFORM_INIT = [0.00, 0.50, 0.35, 0.08, 0.00, 0.12]
-PADE_GLA_INIT = [1.00, 0.50, 0.10, 0.02, 0.00, 0.10]  # F(0)=1 -> phi(0)=1.001, matching ELU+1
+PADE_GLA_INIT = [1.00, 0.50, 0.10, 0.02, 0.00, 0.10]     # F(0)=1 -> phi(0)=1.001, matching ELU+1 (v3-v5)
+PADE_SIGNED_INIT = [0.00, 1.00, 0.00, 0.05, 0.00, 0.15]  # Odd zero-centered Padé(3,2) for full S^{DK-1} orthogonality (v6!)
 
 
 def pade_rational(x: mx.array, coeffs: mx.array) -> mx.array:
@@ -50,6 +51,7 @@ def init_expert_pade(n_experts: int, n_groups: int, diverse: bool = True) -> mx.
     return mx.array(rows, dtype=mx.float32)
 
 
-def init_gla_pade(n_heads: int) -> mx.array:
-    """Return [n_heads, 6] positive Padé kernel coefficient tensor."""
-    return mx.array([PADE_GLA_INIT for _ in range(n_heads)], dtype=mx.float32)
+def init_gla_pade(n_heads: int, signed: bool = False) -> mx.array:
+    """Return [n_heads, 6] Padé kernel coefficient tensor (positive or v6 signed orthogonal)."""
+    row = PADE_SIGNED_INIT if signed else PADE_GLA_INIT
+    return mx.array([row for _ in range(n_heads)], dtype=mx.float32)

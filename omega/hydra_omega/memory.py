@@ -13,10 +13,11 @@ from .kernels import (
     dilconv_softsign_fast,
     invert_unit_lower_tri_fast,
     pade_pos_l2_norm_fast,
+    pade_signed_l2_norm_fast,
     single_step_delta_fast,
     wy_chunk_scan_fast,
 )
-from .pade import init_gla_pade, pade_positive_kernel
+from .pade import init_gla_pade, pade_positive_kernel, pade_rational
 
 
 @dataclass
@@ -160,6 +161,7 @@ class HouseholderPadeMemory(nn.Module):
         chunk_size: int = 32,
         householder: bool = True,
         gla_pade: bool = True,
+        signed_keys: bool = False,
         multiscale_decay: bool = True,
         gated_decay: bool = False,
         head_norm: bool = False,
@@ -179,6 +181,7 @@ class HouseholderPadeMemory(nn.Module):
         self.householder = householder
         self.beta_scale = 2.0 if householder else 1.0
         self.gla_pade = gla_pade
+        self.signed_keys = signed_keys
         self.gated_decay = gated_decay
         self.head_norm = head_norm
         self.output_gate = output_gate
@@ -235,9 +238,9 @@ class HouseholderPadeMemory(nn.Module):
             self.w_gate = nn.Linear(d_model, d_model, bias=False)
             self.w_gate.weight = mx.random.uniform(-s_d, s_d, shape=(d_model, d_model))
 
-        # Per-head positive Padé kernel coefficients: [H, 6] (or [n_pade_banks, H, 6]!)
+        # Per-head Padé kernel coefficients: [H, 6] (or [n_pade_banks, H, 6]!)
         if gla_pade:
-            base_c = init_gla_pade(n_heads)
+            base_c = init_gla_pade(n_heads, signed=signed_keys)
             if n_pade_banks > 1:
                 self.gla_pade_c = mx.stack([base_c for _ in range(n_pade_banks)], axis=0)
             else:
@@ -287,13 +290,18 @@ class HouseholderPadeMemory(nn.Module):
         if self.gla_pade:
             c_bank = self.gla_pade_c[min(loop_idx, self.n_pade_banks - 1)] if self.n_pade_banks > 1 else self.gla_pade_c
             if can_use_pade_l2(self.key_dim):
-                return pade_pos_l2_norm_fast(q, c_bank), pade_pos_l2_norm_fast(k, c_bank)
+                fn = pade_signed_l2_norm_fast if self.signed_keys else pade_pos_l2_norm_fast
+                return fn(q, c_bank), fn(k, c_bank)
             c = c_bank[None, :, None, None, :]  # [1, H, 1, 1, 6]
-            fq = pade_positive_kernel(q, c)
-            fk = pade_positive_kernel(k, c)
+            if self.signed_keys:
+                fq = pade_rational(q, c)
+                fk = pade_rational(k, c)
+            else:
+                fq = pade_positive_kernel(q, c)
+                fk = pade_positive_kernel(k, c)
         else:
-            fq = _elu_plus_1(q)
-            fk = _elu_plus_1(k)
+            fq = q if self.signed_keys else _elu_plus_1(q)
+            fk = k if self.signed_keys else _elu_plus_1(k)
         q_hat = fq * mx.rsqrt(mx.sum(fq * fq, axis=-1, keepdims=True) + 1e-8)
         k_hat = fk * mx.rsqrt(mx.sum(fk * fk, axis=-1, keepdims=True) + 1e-8)
         return q_hat, k_hat

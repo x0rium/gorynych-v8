@@ -203,6 +203,40 @@ def main():
     )
     test_causality_and_prefill_decode_equivalence(cfg_13, "HYDRA-v4 #1+#3 Combo", seq_len=64)
 
+    # HYDRA-v6: Signed Orthogonal Padé Keys (exact Metal Fwd+VJP vs MLX autograd + full Causality/WY==Decode!)
+    from hydra_omega.kernels import pade_signed_l2_norm_fast
+    from hydra_omega.pade import init_gla_pade, pade_rational
+    for hd in (64, 128):
+        mx.random.seed(123 + hd)
+        xk = mx.random.normal((2, 4, 32, hd))
+        ck = init_gla_pade(4, signed=True)
+        w_out = mx.random.normal((2, 4, 32, hd))
+        def ref_fn(a, b):
+            f = pade_rational(a, b[None, :, None, None, :])
+            y = f * mx.rsqrt(mx.sum(f * f, axis=-1, keepdims=True) + 1e-8)
+            return mx.sum(y * w_out)
+        def fast_fn(a, b):
+            return mx.sum(pade_signed_l2_norm_fast(a, b) * w_out)
+        y_ref = pade_rational(xk, ck[None, :, None, None, :])
+        y_ref = y_ref * mx.rsqrt(mx.sum(y_ref * y_ref, axis=-1, keepdims=True) + 1e-8)
+        y_fast = pade_signed_l2_norm_fast(xk, ck)
+        (gxr, gcr) = mx.grad(ref_fn, argnums=(0, 1))(xk, ck)
+        (gxf, gcf) = mx.grad(fast_fn, argnums=(0, 1))(xk, ck)
+        mx.eval(y_ref, y_fast, gxr, gcr, gxf, gcf)
+        ef = float(mx.max(mx.abs(y_ref - y_fast)).item())
+        egx = float(mx.max(mx.abs(gxr - gxf)).item())
+        egc = float(mx.max(mx.abs(gcr - gcf)).item())
+        # Verify orthogonality: avg pairwise cosine across distinct tokens ~ 0 (NOT 0.90!)
+        cos_mean = float(mx.mean(mx.einsum("bthd,bshd->bhts", y_fast[:, :, :16], y_fast[:, :, 16:])).item())
+        assert ef < 1e-5 and egx < 1e-4 and egc < 1e-3 and abs(cos_mean) < 0.10, (ef, egx, egc, cos_mean)
+        print(f"[TEST] Signed Padé+L2 Metal VJP (HD={hd}): fwd={ef:.2e}, gx={egx:.2e}, gc={egc:.2e}, avg_cos={cos_mean:+.4f} OK")
+
+    cfg_v6 = OmegaConfig(
+        vocab_size=256, d_model=256, n_layers=4, n_heads=4, key_expand=2, swa_every=2, swa_window=32,
+        n_experts=8, shared_ffn_dim=256, gated_decay=True, signed_keys=True, tie_embeddings=True,
+    )
+    test_causality_and_prefill_decode_equivalence(cfg_v6, "HYDRA-v6 Signed Keys+#1+#3", seq_len=64)
+
     # Mixed-precision BF16 + full-step @mx.compile + all fused Metal kernels
     test_bf16_compiled_training()
 

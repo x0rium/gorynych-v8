@@ -18,7 +18,8 @@ class OmegaConfig:
     pade_groups: int = 4          # Distinct Padé rational curves per expert
     chunk_size: int = 32          # WY-chunkwise parallel block size (power of 2: 32 or 64)
     householder: bool = True      # True -> beta in (0, 2) full O(d); False -> beta in (0, 1)
-    gla_pade: bool = True         # Learnable positive Padé kernel phi_h(x) = F_h(x)^2 + 1e-3
+    gla_pade: bool = True         # Learnable Padé(3,2) key/query kernel
+    signed_keys: bool = False     # v6: Full signed S^{DK-1} orthogonal Padé keys (eliminates 0.90 positive-orthant collapse!)
     multiscale_decay: bool = True # Log-spaced half-lives 2 .. 32768 tokens
     gated_decay: bool = True      # v4: Data-dependent decay alpha_{t,h} in (0,1) (selective flush!)
     head_norm: bool = False       # Optional per-head RMSNorm on memory ctx (useful at HD=128)

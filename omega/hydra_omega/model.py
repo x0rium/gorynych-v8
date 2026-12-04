@@ -52,6 +52,7 @@ class HydraOmegaBlock(nn.Module):
                 chunk_size=cfg.chunk_size,
                 householder=cfg.householder,
                 gla_pade=cfg.gla_pade,
+                signed_keys=cfg.signed_keys,
                 multiscale_decay=cfg.multiscale_decay,
                 gated_decay=cfg.gated_decay,
                 head_norm=cfg.head_norm,

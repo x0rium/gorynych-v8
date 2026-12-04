@@ -267,6 +267,7 @@ def main():
     ap.add_argument("--lr", type=float, default=2.5e-3)
     ap.add_argument("--iq-limit", type=int, default=400)
     ap.add_argument("--tag-suffix", type=str, default="", help="Optional suffix for checkpoint filename")
+    ap.add_argument("--signed-keys", action="store_true", help="v6: Full signed S^{DK-1} orthogonal Padé keys (fixes 0.90 key collapse!)")
     ap.add_argument("--retrieval-prob", type=float, default=0.0, help="Prob per seq of splicing 2 disjoint long-range recall pairs (> W_swa)")
     ap.add_argument("--niah", action="store_true", help="Run zero-shot Needle-in-a-Haystack 512..8K after IQ suite")
     ap.add_argument("--models", type=str, default="v5,v5loop", help="Comma-separated: v5, v5loop")
@@ -277,16 +278,17 @@ def main():
     V = enc.n_vocab
     selected = set(args.models.split(","))
     suf = f"_{args.tag_suffix}" if args.tag_suffix else ""
+    ver = "v6" if args.signed_keys else "v5"
 
     if "v5" in selected:
         cfg_v5 = OmegaConfig(
             vocab_size=V, d_model=512, n_layers=8, n_heads=8,
             key_expand=2, swa_every=4, swa_window=args.swa_window,
-            shared_ffn_dim=1024, gated_decay=True, tie_embeddings=True,
+            shared_ffn_dim=1024, gated_decay=True, signed_keys=args.signed_keys, tie_embeddings=True,
         )
         rtag = f", ret={int(args.retrieval_prob*100)}%" if args.retrieval_prob > 0 else ""
-        lbl = f"HYDRA-v5 8L (46M, T={args.seq_len}, W={args.swa_window}{rtag})"
-        train_model(f"hydra_v5_46m{suf}", lbl, cfg_v5, tr, va, enc, args.steps, args.batch, args.seq_len, args.lr, False, ckpt_dir, args.iq_limit, args.niah, args.retrieval_prob)
+        lbl = f"HYDRA-{ver} 8L (46M, T={args.seq_len}, W={args.swa_window}{rtag})"
+        train_model(f"hydra_{ver}_46m{suf}", lbl, cfg_v5, tr, va, enc, args.steps, args.batch, args.seq_len, args.lr, False, ckpt_dir, args.iq_limit, args.niah, args.retrieval_prob)
 
     if "v5loop" in selected:
         # Prelude 2L -> Core 4L (3x KeyExp2 + 1x SWA) x K=2 -> Coda 2L = 12 effective layers, EXACT SAME 46M params!
@@ -294,11 +296,11 @@ def main():
             vocab_size=V, d_model=512, n_layers=8, n_heads=8,
             key_expand=2, swa_every=4, swa_window=args.swa_window,
             n_prelude=2, n_coda=2, n_loops=2, loop_specific_pade=True,
-            shared_ffn_dim=1024, gated_decay=True, tie_embeddings=True,
+            shared_ffn_dim=1024, gated_decay=True, signed_keys=args.signed_keys, tie_embeddings=True,
         )
         rtag = f", ret={int(args.retrieval_prob*100)}%" if args.retrieval_prob > 0 else ""
-        lbl = f"HYDRA-v5-Loop+ (46M, K=2, W={args.swa_window}{rtag})"
-        train_model(f"hydra_v5_loop_46m{suf}", lbl, cfg_v5l, tr, va, enc, args.steps, args.batch, args.seq_len, args.lr, True, ckpt_dir, args.iq_limit, args.niah, args.retrieval_prob)
+        lbl = f"HYDRA-{ver}-Loop+ (46M, K=2, W={args.swa_window}{rtag})"
+        train_model(f"hydra_{ver}_loop_46m{suf}", lbl, cfg_v5l, tr, va, enc, args.steps, args.batch, args.seq_len, args.lr, True, ckpt_dir, args.iq_limit, args.niah, args.retrieval_prob)
 
 
 if __name__ == "__main__":
