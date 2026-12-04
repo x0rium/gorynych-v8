@@ -132,7 +132,54 @@ HydraConfig hydra_default_config(void) {
     c.n_experts  = 16;
     c.exp_h      = 64; /* Top-2 active = 128 hidden */
     c.gpu_h      = 512;
+    c.n_prelude  = 0;
+    c.n_core     = 4;
+    c.n_loops    = 1;
+    c.n_coda     = 0;
     return c;
+}
+
+HydraConfig hydra_looped_config(int n_prelude, int n_core, int n_loops, int n_coda) {
+    HydraConfig c = hydra_default_config();
+    c.n_prelude = n_prelude;
+    c.n_core    = n_core;
+    c.n_loops   = n_loops > 0 ? n_loops : 1;
+    c.n_coda    = n_coda;
+    c.n_layers  = n_prelude + n_core + n_coda;
+    return c;
+}
+
+static HydraConfig normalize_loop_cfg(HydraConfig c) {
+    if (c.n_loops <= 0 || (c.n_prelude + c.n_core + c.n_coda) != c.n_layers) {
+        c.n_prelude = 0;
+        c.n_core    = c.n_layers;
+        c.n_loops   = 1;
+        c.n_coda    = 0;
+    }
+    return c;
+}
+
+int hydra_effective_layers(HydraConfig cfg) {
+    cfg = normalize_loop_cfg(cfg);
+    return cfg.n_prelude + cfg.n_core * cfg.n_loops + cfg.n_coda;
+}
+
+static inline int exec_layer_idx(HydraConfig c, int step) {
+    if (step < c.n_prelude) return step;
+    int core_steps = c.n_core * c.n_loops;
+    if (step < c.n_prelude + core_steps) {
+        return c.n_prelude + ((step - c.n_prelude) % c.n_core);
+    }
+    return c.n_prelude + c.n_core + (step - c.n_prelude - core_steps);
+}
+
+/* Returns loop pass k >= 1 if `step` is the start of core pass k (needs Inkling Cross-Pass Gate), else 0 */
+static inline int loop_entry_pass(HydraConfig c, int step) {
+    if (c.n_loops <= 1 || c.n_core <= 0) return 0;
+    int rel = step - c.n_prelude;
+    if (rel <= 0 || rel >= c.n_core * c.n_loops) return 0;
+    if ((rel % c.n_core) != 0) return 0;
+    return rel / c.n_core;
 }
 
 static HydraLayerLayout compute_layer_layout(HydraConfig c) {
@@ -161,6 +208,7 @@ static HydraLayerLayout compute_layer_layout(HydraConfig c) {
 }
 
 HydraModel *hydra_model_create(HydraConfig cfg, uint32_t seed) {
+    cfg = normalize_loop_cfg(cfg);
     HydraModel *m = (HydraModel *)calloc(1, sizeof(HydraModel));
     m->cfg = cfg;
     m->layer_lay = compute_layer_layout(cfg);
@@ -169,14 +217,16 @@ HydraModel *hydra_model_create(HydraConfig cfg, uint32_t seed) {
     size_t T = (size_t)cfg.seq_len;
     size_t D = (size_t)cfg.d_model;
     size_t L = (size_t)cfg.n_layers;
+    size_t n_gates = (size_t)(cfg.n_loops > 1 ? (cfg.n_loops - 1) : 0);
 
     size_t off = 0;
-    m->off_tok_emb = off; off += V * D;
-    m->off_pos_emb = off; off += T * D;
-    m->off_layers  = off; off += L * m->layer_lay.total;
-    m->off_lnf     = off; off += D;
-    m->off_head    = off; off += V * D;
-    m->total_params = off;
+    m->off_tok_emb    = off; off += V * D;
+    m->off_pos_emb    = off; off += T * D;
+    m->off_layers     = off; off += L * m->layer_lay.total;
+    m->off_loop_gates = off; off += n_gates * D;
+    m->off_lnf        = off; off += D;
+    m->off_head       = off; off += V * D;
+    m->total_params   = off;
 
     m->w = (float *)calloc(off, sizeof(float));
 
@@ -184,8 +234,9 @@ HydraModel *hydra_model_create(HydraConfig cfg, uint32_t seed) {
     for (size_t i = 0; i < V * D; i++) m->w[m->off_tok_emb + i] = rand_unif(&st) * 0.04f;
     for (size_t i = 0; i < T * D; i++) m->w[m->off_pos_emb + i] = rand_unif(&st) * 0.02f;
 
+    int n_exec = hydra_effective_layers(cfg);
     float s_d = 1.0f / sqrtf((float)D);
-    float s_res = 1.0f / sqrtf((float)(2 * cfg.n_layers));
+    float s_res = 1.0f / sqrtf((float)(2 * n_exec));
     HydraLayerLayout ly = m->layer_lay;
     for (int l = 0; l < cfg.n_layers; l++) {
         float *lw = m->w + m->off_layers + (size_t)l * ly.total;
@@ -217,6 +268,9 @@ HydraModel *hydra_model_create(HydraConfig cfg, uint32_t seed) {
         for (size_t i = 0; i < D * (size_t)cfg.gpu_h; i++) lw[ly.gw2 + i] = rand_unif(&st) * s_g2;
     }
 
+    /* Inkling-style cross-pass prelude gate logits initialized to +1.0 (sigm ~ 0.73) */
+    for (size_t i = 0; i < n_gates * D; i++) m->w[m->off_loop_gates + i] = 1.0f;
+
     for (size_t d = 0; d < D; d++) m->w[m->off_lnf + d] = 1.0f;
     for (size_t i = 0; i < V * D; i++) m->w[m->off_head + i] = rand_unif(&st) * 0.04f;
     return m;
@@ -240,7 +294,7 @@ int hydra_model_save(const HydraModel *m, const char *path) {
     FILE *fp = fopen(path, "wb");
     if (!fp) return 0;
     uint32_t magic = HYDRA_MAGIC;
-    uint32_t ver = 2;
+    uint32_t ver = 3;
     fwrite(&magic, sizeof(uint32_t), 1, fp);
     fwrite(&ver, sizeof(uint32_t), 1, fp);
     fwrite(&m->cfg, sizeof(HydraConfig), 1, fp);
@@ -257,7 +311,7 @@ HydraModel *hydra_model_load(const char *path) {
     if (fread(&magic, sizeof(uint32_t), 1, fp) != 1 ||
         fread(&ver, sizeof(uint32_t), 1, fp) != 1 ||
         fread(&cfg, sizeof(HydraConfig), 1, fp) != 1 ||
-        magic != HYDRA_MAGIC || ver != 2) {
+        magic != HYDRA_MAGIC || ver != 3) {
         fclose(fp);
         return NULL;
     }
@@ -320,9 +374,11 @@ void hydra_model_quantize_experts_int8(HydraModel *m) {
 
 /* ---- Activations Allocation ---- */
 HydraActs *hydra_acts_create(HydraConfig cfg) {
+    cfg = normalize_loop_cfg(cfg);
     HydraActs *a = (HydraActs *)calloc(1, sizeof(HydraActs));
     a->cfg = cfg;
-    size_t L  = (size_t)cfg.n_layers;
+    size_t NE = (size_t)hydra_effective_layers(cfg);
+    size_t NG = (size_t)(cfg.n_loops > 1 ? (cfg.n_loops - 1) : 1);
     size_t T  = (size_t)cfg.seq_len;
     size_t D  = (size_t)cfg.d_model;
     size_t H  = (size_t)cfg.n_heads;
@@ -331,33 +387,34 @@ HydraActs *hydra_acts_create(HydraConfig cfg) {
     size_t GH = (size_t)cfg.gpu_h;
     size_t V  = (size_t)cfg.vocab_size;
 
-    a->x_in    = (float *)calloc((L + 1) * T * D, sizeof(float));
-    a->xn1     = (float *)calloc(L * T * D, sizeof(float));
-    a->inv1    = (float *)calloc(L * T, sizeof(float));
-    a->cpre    = (float *)calloc(L * T * D, sizeof(float));
-    a->xc      = (float *)calloc(L * T * D, sizeof(float));
-    a->Q       = (float *)calloc(L * T * D, sizeof(float));
-    a->K       = (float *)calloc(L * T * D, sizeof(float));
-    a->V       = (float *)calloc(L * T * D, sizeof(float));
+    a->x_in      = (float *)calloc((NE + 1) * T * D, sizeof(float));
+    a->xn1       = (float *)calloc(NE * T * D, sizeof(float));
+    a->inv1      = (float *)calloc(NE * T, sizeof(float));
+    a->cpre      = (float *)calloc(NE * T * D, sizeof(float));
+    a->xc        = (float *)calloc(NE * T * D, sizeof(float));
+    a->Q         = (float *)calloc(NE * T * D, sizeof(float));
+    a->K         = (float *)calloc(NE * T * D, sizeof(float));
+    a->V         = (float *)calloc(NE * T * D, sizeof(float));
     size_t n_chunks = (T + HYDRA_GLA_CHUNK - 1) / HYDRA_GLA_CHUNK;
-    a->S_hist  = (float *)calloc(L * H * n_chunks * HD * HD, sizeof(float));
-    a->Z_hist  = (float *)calloc(L * H * n_chunks * HD, sizeof(float));
-    a->D_hist  = (float *)calloc(L * H * T, sizeof(float));
-    a->C       = (float *)calloc(L * T * D, sizeof(float));
-    a->mid     = (float *)calloc(L * T * D, sizeof(float));
-    a->xm      = (float *)calloc(L * T * D, sizeof(float));
-    a->inv2    = (float *)calloc(L * T, sizeof(float));
-    a->top_idx = (int   *)calloc(L * T * 2, sizeof(int));
-    a->top_w   = (float *)calloc(L * T * 2, sizeof(float));
-    a->moe_pre = (float *)calloc(L * T * 2 * EH, sizeof(float));
-    a->gpu_pre = (float *)calloc(L * T * GH, sizeof(float));
-    a->gpu_act = (float *)calloc(L * T * GH, sizeof(float));
-    a->lnf_out = (float *)calloc(T * D, sizeof(float));
-    a->lnf_inv = (float *)calloc(T, sizeof(float));
-    a->logits  = (float *)calloc(T * V, sizeof(float));
+    a->S_hist    = (float *)calloc(NE * H * n_chunks * HD * HD, sizeof(float));
+    a->Z_hist    = (float *)calloc(NE * H * n_chunks * HD, sizeof(float));
+    a->D_hist    = (float *)calloc(NE * H * T, sizeof(float));
+    a->C         = (float *)calloc(NE * T * D, sizeof(float));
+    a->mid       = (float *)calloc(NE * T * D, sizeof(float));
+    a->xm        = (float *)calloc(NE * T * D, sizeof(float));
+    a->inv2      = (float *)calloc(NE * T, sizeof(float));
+    a->top_idx   = (int   *)calloc(NE * T * 2, sizeof(int));
+    a->top_w     = (float *)calloc(NE * T * 2, sizeof(float));
+    a->moe_pre   = (float *)calloc(NE * T * 2 * EH, sizeof(float));
+    a->gpu_pre   = (float *)calloc(NE * T * GH, sizeof(float));
+    a->gpu_act   = (float *)calloc(NE * T * GH, sizeof(float));
+    a->pass_prev = (float *)calloc(NG * T * D, sizeof(float));
+    a->lnf_out   = (float *)calloc(T * D, sizeof(float));
+    a->lnf_inv   = (float *)calloc(T, sizeof(float));
+    a->logits    = (float *)calloc(T * V, sizeof(float));
 
-    /* Scratch buffers for backward pass + grouped-AMX MoE temporary workspaces */
-    size_t max_buf = 9 * T * D + T * GH + T * V + T * (size_t)cfg.n_experts + 6 * T * D + 4 * T * EH;
+    /* Scratch buffers for backward pass + d_h_base + grouped-AMX MoE temporary workspaces */
+    size_t max_buf = 10 * T * D + T * GH + T * V + T * (size_t)cfg.n_experts + 6 * T * D + 4 * T * EH;
     a->bwd_tmp = (float *)calloc(max_buf, sizeof(float));
     a->bwd_tmp_floats = max_buf;
     return a;
@@ -369,7 +426,7 @@ void hydra_acts_free(HydraActs *a) {
     free(a->Q); free(a->K); free(a->V); free(a->S_hist); free(a->Z_hist); free(a->D_hist);
     free(a->C); free(a->mid); free(a->xm); free(a->inv2);
     free(a->top_idx); free(a->top_w); free(a->moe_pre);
-    free(a->gpu_pre); free(a->gpu_act);
+    free(a->gpu_pre); free(a->gpu_act); free(a->pass_prev);
     free(a->lnf_out); free(a->lnf_inv); free(a->logits);
     free(a->bwd_tmp);
     free(a);
@@ -383,10 +440,11 @@ static double hydra_forward_backward_f64(
     float *grad_out,
     float grad_scale
 ) {
-    const HydraConfig c = m->cfg;
+    const HydraConfig c = normalize_loop_cfg(m->cfg);
     const HydraLayerLayout ly = m->layer_lay;
     const int T = c.seq_len, D = c.d_model, H = c.n_heads, HD = D / H, HD2 = HD * HD;
-    const int E = c.n_experts, EH = c.exp_h, GH = c.gpu_h, V = c.vocab_size, L = c.n_layers;
+    const int E = c.n_experts, EH = c.exp_h, GH = c.gpu_h, V = c.vocab_size;
+    const int NE = hydra_effective_layers(c);
     const float inv_hd = 1.0f / sqrtf((float)HD);
 
     /* 1. Token + Position Embeddings */
@@ -402,31 +460,53 @@ static double hydra_forward_backward_f64(
 
     float *router_scores = a->bwd_tmp; /* [T, E] temporary during forward */
 
-    /* 2. Forward through all L HYDRA-UMA v2 layers */
-    for (int l = 0; l < L; l++) {
+    /* 2. Forward through all NE effective HYDRA-UMA v2 layers (supporting Inkling-style looping!) */
+    for (int s = 0; s < NE; s++) {
+        int l = exec_layer_idx(c, s);
+        float *x_in_mut = a->x_in + (size_t)s * T * D;
+
+        /* Inkling 2 Mini-style Cross-Pass Gated Prelude Injection at start of loop pass k >= 1 */
+        int kpass = loop_entry_pass(c, s);
+        if (kpass > 0) {
+            float *prev_save = a->pass_prev + (size_t)(kpass - 1) * T * D;
+            memcpy(prev_save, x_in_mut, (size_t)T * D * sizeof(float));
+            const float *h_base = a->x_in + (size_t)c.n_prelude * T * D;
+            const float *g_raw  = m->w + m->off_loop_gates + (size_t)(kpass - 1) * D;
+            float gv[512];
+            for (int d = 0; d < D; d++) gv[d] = sigm_(g_raw[d]);
+            for (int t = 0; t < T; t++) {
+                float *xt = x_in_mut + (size_t)t * D;
+                const float *hb = h_base + (size_t)t * D;
+                for (int d = 0; d < D; d++) {
+                    float g = gv[d];
+                    xt[d] = (1.0f - g) * hb[d] + g * xt[d];
+                }
+            }
+        }
+
         const float *lw = m->w + m->off_layers + (size_t)l * ly.total;
-        const float *x_in = a->x_in + (size_t)l * T * D;
-        float *x_next = a->x_in + (size_t)(l + 1) * T * D;
-        float *xn1    = a->xn1  + (size_t)l * T * D;
-        float *inv1   = a->inv1 + (size_t)l * T;
-        float *cpre   = a->cpre + (size_t)l * T * D;
-        float *xc     = a->xc   + (size_t)l * T * D;
-        float *Q      = a->Q    + (size_t)l * T * D;
-        float *K      = a->K    + (size_t)l * T * D;
-        float *Vbuf   = a->V    + (size_t)l * T * D;
+        const float *x_in = x_in_mut;
+        float *x_next = a->x_in + (size_t)(s + 1) * T * D;
+        float *xn1    = a->xn1  + (size_t)s * T * D;
+        float *inv1   = a->inv1 + (size_t)s * T;
+        float *cpre   = a->cpre + (size_t)s * T * D;
+        float *xc     = a->xc   + (size_t)s * T * D;
+        float *Q      = a->Q    + (size_t)s * T * D;
+        float *K      = a->K    + (size_t)s * T * D;
+        float *Vbuf   = a->V    + (size_t)s * T * D;
         const int n_chunks = (T + HYDRA_GLA_CHUNK - 1) / HYDRA_GLA_CHUNK;
-        float *Sh_l   = a->S_hist + (size_t)l * H * n_chunks * HD2;
-        float *Zh_l   = a->Z_hist + (size_t)l * H * n_chunks * HD;
-        float *Dh_l   = a->D_hist + (size_t)l * H * T;
-        float *Cbuf   = a->C    + (size_t)l * T * D;
-        float *mid    = a->mid  + (size_t)l * T * D;
-        float *xm     = a->xm   + (size_t)l * T * D;
-        float *inv2   = a->inv2 + (size_t)l * T;
-        int   *tidx   = a->top_idx + (size_t)l * T * 2;
-        float *tw     = a->top_w   + (size_t)l * T * 2;
-        float *mpre   = a->moe_pre + (size_t)l * T * 2 * EH;
-        float *gpre   = a->gpu_pre + (size_t)l * T * GH;
-        float *gact   = a->gpu_act + (size_t)l * T * GH;
+        float *Sh_l   = a->S_hist + (size_t)s * H * n_chunks * HD2;
+        float *Zh_l   = a->Z_hist + (size_t)s * H * n_chunks * HD;
+        float *Dh_l   = a->D_hist + (size_t)s * H * T;
+        float *Cbuf   = a->C    + (size_t)s * T * D;
+        float *mid    = a->mid  + (size_t)s * T * D;
+        float *xm     = a->xm   + (size_t)s * T * D;
+        float *inv2   = a->inv2 + (size_t)s * T;
+        int   *tidx   = a->top_idx + (size_t)s * T * 2;
+        float *tw     = a->top_w   + (size_t)s * T * 2;
+        float *mpre   = a->moe_pre + (size_t)s * T * 2 * EH;
+        float *gpre   = a->gpu_pre + (size_t)s * T * GH;
+        float *gact   = a->gpu_act + (size_t)s * T * GH;
 
         /* Pre-RMSNorm + DilConv */
         rmsnorm_fwd_seq(x_in, lw + ly.ln1, xn1, inv1, T, D);
@@ -638,7 +718,7 @@ static double hydra_forward_backward_f64(
     }
 
     /* 3. Final RMSNorm + AMX BLAS LM Head + Cross-Entropy Loss */
-    const float *x_final = a->x_in + (size_t)L * T * D;
+    const float *x_final = a->x_in + (size_t)NE * T * D;
     rmsnorm_fwd_seq(x_final, m->w + m->off_lnf, a->lnf_out, a->lnf_inv, T, D);
     matmul_nt(T, V, D, a->lnf_out, m->w + m->off_head, a->logits, 0.0f);
 
@@ -675,7 +755,10 @@ static double hydra_forward_backward_f64(
     float *dV        = dK        + (size_t)T * D;
     float *d_xc      = dV        + (size_t)T * D;
     float *d_xn1     = d_xc      + (size_t)T * D;
-    float *d_gh      = d_xn1     + (size_t)T * D;
+    float *d_h_base  = d_xn1     + (size_t)T * D;
+    float *d_gh      = d_h_base  + (size_t)T * D;
+
+    if (c.n_loops > 1) memset(d_h_base, 0, (size_t)T * D * sizeof(float));
 
     matmul_tn(V, D, T, d_logits, a->lnf_out, grad_out + m->off_head, 1.0f);
     matmul_nn(T, D, V, d_logits, m->w + m->off_head, d_lnf_out, 0.0f);
@@ -683,32 +766,33 @@ static double hydra_forward_backward_f64(
     memset(d_x, 0, (size_t)T * D * sizeof(float));
     rmsnorm_bwd_seq(x_final, m->w + m->off_lnf, a->lnf_inv, d_lnf_out, d_x, grad_out + m->off_lnf, T, D);
 
-    /* 5. Backward through all L layers */
-    for (int l = L - 1; l >= 0; l--) {
+    /* 5. Backward through all NE effective layers (accumulating into shared physical layer weights) */
+    for (int s = NE - 1; s >= 0; s--) {
+        int l = exec_layer_idx(c, s);
         const float *lw  = m->w + m->off_layers + (size_t)l * ly.total;
         float       *dlw = grad_out + m->off_layers + (size_t)l * ly.total;
 
-        const float *x_in = a->x_in + (size_t)l * T * D;
-        const float *xn1  = a->xn1  + (size_t)l * T * D;
-        const float *inv1 = a->inv1 + (size_t)l * T;
-        const float *cpre = a->cpre + (size_t)l * T * D;
-        const float *xc   = a->xc   + (size_t)l * T * D;
-        const float *Q    = a->Q    + (size_t)l * T * D;
-        const float *K    = a->K    + (size_t)l * T * D;
-        const float *Vbuf = a->V    + (size_t)l * T * D;
+        const float *x_in = a->x_in + (size_t)s * T * D;
+        const float *xn1  = a->xn1  + (size_t)s * T * D;
+        const float *inv1 = a->inv1 + (size_t)s * T;
+        const float *cpre = a->cpre + (size_t)s * T * D;
+        const float *xc   = a->xc   + (size_t)s * T * D;
+        const float *Q    = a->Q    + (size_t)s * T * D;
+        const float *K    = a->K    + (size_t)s * T * D;
+        const float *Vbuf = a->V    + (size_t)s * T * D;
         const int n_chunks = (T + HYDRA_GLA_CHUNK - 1) / HYDRA_GLA_CHUNK;
-        const float *Sh_l = a->S_hist + (size_t)l * H * n_chunks * HD2;
-        const float *Zh_l = a->Z_hist + (size_t)l * H * n_chunks * HD;
-        const float *Dh_l = a->D_hist + (size_t)l * H * T;
-        const float *Cbuf = a->C    + (size_t)l * T * D;
-        const float *mid  = a->mid  + (size_t)l * T * D;
-        const float *xm   = a->xm   + (size_t)l * T * D;
-        const float *inv2 = a->inv2 + (size_t)l * T;
-        const int   *tidx = a->top_idx + (size_t)l * T * 2;
-        const float *tw   = a->top_w   + (size_t)l * T * 2;
-        const float *mpre = a->moe_pre + (size_t)l * T * 2 * EH;
-        const float *gpre = a->gpu_pre + (size_t)l * T * GH;
-        const float *gact = a->gpu_act + (size_t)l * T * GH;
+        const float *Sh_l = a->S_hist + (size_t)s * H * n_chunks * HD2;
+        const float *Zh_l = a->Z_hist + (size_t)s * H * n_chunks * HD;
+        const float *Dh_l = a->D_hist + (size_t)s * H * T;
+        const float *Cbuf = a->C    + (size_t)s * T * D;
+        const float *mid  = a->mid  + (size_t)s * T * D;
+        const float *xm   = a->xm   + (size_t)s * T * D;
+        const float *inv2 = a->inv2 + (size_t)s * T;
+        const int   *tidx = a->top_idx + (size_t)s * T * 2;
+        const float *tw   = a->top_w   + (size_t)s * T * 2;
+        const float *mpre = a->moe_pre + (size_t)s * T * 2 * EH;
+        const float *gpre = a->gpu_pre + (size_t)s * T * GH;
+        const float *gact = a->gpu_act + (size_t)s * T * GH;
 
         /* GPU Shared Dense FFN backward via AMX BLAS -> d_xm */
         matmul_tn(D, GH, T, d_x, gact, dlw + ly.gw2, 1.0f);
@@ -1042,6 +1126,37 @@ static double hydra_forward_backward_f64(
             }
         }
         rmsnorm_bwd_seq(x_in, lw + ly.ln1, inv1, d_xn1, d_x, dlw + ly.ln1, T, D);
+
+        /* Backward through Inkling Cross-Pass Gate if step s was a loop entry */
+        int kpass = loop_entry_pass(c, s);
+        if (kpass > 0) {
+            const float *prev_save = a->pass_prev + (size_t)(kpass - 1) * T * D;
+            const float *h_base    = a->x_in + (size_t)c.n_prelude * T * D;
+            const float *g_raw     = m->w + m->off_loop_gates + (size_t)(kpass - 1) * D;
+            float       *dg_raw    = grad_out + m->off_loop_gates + (size_t)(kpass - 1) * D;
+            float gv[512], gd[512];
+            for (int d = 0; d < D; d++) {
+                float g = sigm_(g_raw[d]);
+                gv[d] = g;
+                gd[d] = g * (1.0f - g);
+            }
+            for (int t = 0; t < T; t++) {
+                float *dxt = d_x + (size_t)t * D;
+                float *dhb = d_h_base + (size_t)t * D;
+                const float *xp = prev_save + (size_t)t * D;
+                const float *hb = h_base + (size_t)t * D;
+                for (int d = 0; d < D; d++) {
+                    float dy = dxt[d];
+                    float g = gv[d];
+                    dg_raw[d] += dy * (xp[d] - hb[d]) * gd[d];
+                    dhb[d]    += (1.0f - g) * dy;
+                    dxt[d]     = g * dy;
+                }
+            }
+        }
+        if (c.n_loops > 1 && s == c.n_prelude) {
+            for (size_t i = 0; i < (size_t)T * D; i++) d_x[i] += d_h_base[i];
+        }
     }
 
     /* 6. Embeddings backward */
@@ -1070,7 +1185,7 @@ float hydra_forward_backward(
 /* ---- O(1) Autoregressive Single-Token Decode (FP32 or INT8 L2-Resident NEON Experts!) ---- */
 HydraDecodeState *hydra_decode_state_create(const HydraModel *m) {
     HydraDecodeState *st = (HydraDecodeState *)calloc(1, sizeof(HydraDecodeState));
-    st->n_layers = m->cfg.n_layers;
+    st->n_layers = hydra_effective_layers(m->cfg);
     st->d_model  = m->cfg.d_model;
     st->n_heads  = m->cfg.n_heads;
     st->head_dim = m->cfg.d_model / m->cfg.n_heads;
@@ -1099,13 +1214,14 @@ void hydra_decode_step(
     int use_int8_experts,
     float *logits_out
 ) {
-    const HydraConfig c = m->cfg;
+    const HydraConfig c = normalize_loop_cfg(m->cfg);
     const HydraLayerLayout ly = m->layer_lay;
     const int D = c.d_model, H = c.n_heads, HD = D / H, HD2 = HD * HD;
-    const int E = c.n_experts, EH = c.exp_h, GH = c.gpu_h, V = c.vocab_size, L = c.n_layers;
+    const int E = c.n_experts, EH = c.exp_h, GH = c.gpu_h, V = c.vocab_size;
+    const int NE = hydra_effective_layers(c);
     const float inv_hd = 1.0f / sqrtf((float)HD);
 
-    float x[512], xn1[512], xc[512], q[512], kv[512], vv[512], ctx[512], mid[512], xm[512], ga[1024];
+    float x[512], h_base[512], xn1[512], xc[512], q[512], kv[512], vv[512], ctx[512], mid[512], xm[512], ga[1024];
     int tok = token % V;
     int p_clamped = pos < c.seq_len ? pos : (c.seq_len - 1);
     const float *te = m->w + m->off_tok_emb + (size_t)tok * D;
@@ -1114,9 +1230,19 @@ void hydra_decode_step(
 
     int use_q8 = use_int8_experts && (m->q8 != NULL);
 
-    for (int l = 0; l < L; l++) {
+    for (int s = 0; s < NE; s++) {
+        if (s == c.n_prelude) memcpy(h_base, x, (size_t)D * sizeof(float));
+        int kpass = loop_entry_pass(c, s);
+        if (kpass > 0) {
+            const float *g_raw = m->w + m->off_loop_gates + (size_t)(kpass - 1) * D;
+            for (int d = 0; d < D; d++) {
+                float g = sigm_(g_raw[d]);
+                x[d] = (1.0f - g) * h_base[d] + g * x[d];
+            }
+        }
+        int l = exec_layer_idx(c, s);
         const float *lw = m->w + m->off_layers + (size_t)l * ly.total;
-        float *lstate = st->buf + (size_t)l * st->layer_state_floats;
+        float *lstate = st->buf + (size_t)s * st->layer_state_floats;
         float *ring  = lstate;
         float *S_all = ring + (size_t)HYDRA_RING_SZ * D;
         float *Z_all = S_all + (size_t)H * HD2;
@@ -1322,12 +1448,13 @@ int hydra_run_self_tests(const HydraModel *m) {
         l0 + ly.gw1 + 7 * (size_t)c.d_model + 4,
         l0 + ly.gw2 + 2 * (size_t)c.gpu_h + 9,
         l_last + ly.decay + (size_t)(c.n_heads - 1),
+        (c.n_loops > 1) ? (m->off_loop_gates + 5) : (m->off_lnf + 3),
         m->off_lnf + 6,
         m->off_head + 10 * (size_t)c.d_model + 2
     };
     const char *probe_names[] = {
         "tok_emb", "pos_emb", "ln1", "conv", "wq", "wk", "wv", "wo",
-        "decay0", "ln2", "router", "ew1", "ew2", "gw1", "gw2", "decay_last", "lnf", "head"
+        "decay0", "ln2", "router", "ew1", "ew2", "gw1", "gw2", "decay_last", "loop_gate", "lnf", "head"
     };
     int n_probes = (int)(sizeof(probe_idx) / sizeof(probe_idx[0]));
     float eps = 2e-4f;
@@ -1353,8 +1480,8 @@ int hydra_run_self_tests(const HydraModel *m) {
         if (rel > max_rel) max_rel = rel;
     }
 
-    printf("[SELF-TEST] L=%d D=%d T=%d params=%.2fM | Causality=%.2e | Prefill==Decode=%.2e | GradCheck(%d probes)=%.4f\n",
-           c.n_layers, c.d_model, c.seq_len, (double)m->total_params / 1e6,
+    printf("[SELF-TEST] L=%d(eff=%d,loops=%d) D=%d T=%d params=%.2fM | Causality=%.2e | Prefill==Decode=%.2e | GradCheck(%d probes)=%.4f\n",
+           c.n_layers, hydra_effective_layers(c), c.n_loops, c.d_model, c.seq_len, (double)m->total_params / 1e6,
            max_causal_leak, max_prob_diff, n_probes, max_rel);
 
     int ok = (max_causal_leak < 1e-6f) && (max_prob_diff < 1e-4f) && (max_rel < 0.06f);

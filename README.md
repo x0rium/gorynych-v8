@@ -119,6 +119,23 @@ Strict apples-to-apples comparison on Apple M5 Max AMX (`engine/showdown_4m.c`):
 
 *Clean sweep:* With Chunkwise-AMX GLA (`C=32`, reducing `S_hist` by `32×`) + Grouped-AMX Top-2 MoE, HYDRA-UMA v2 wins **every single axis** on byte-level modeling: validation perplexity (`-22.2%` to `-29.5%`), training throughput (`1.29×` faster), wall-clock time-to-quality (`3.3×` faster), autoregressive decode speed (`1.90×`–`4.58×` faster), and state memory (`7.8×`–`62×` smaller). Testing BPE-level scaling at 30M–150M+ remains an open future milestone.
 
+### 6. Inkling 2 Mini–Style Looped HYDRA-UMA v2 (`Prelude → Core × K → Coda` + Cross-Pass Gating)
+
+Inspired by Thinking Machines Lab's **Inkling 2 Mini** (weight-shared looped middle block with learned Cross-Pass Prelude Injection), we added native looping support (`hydra_looped_config`) directly into `engine/` — eliminating Inkling 2 Mini's per-pass KV-cache explosion because every loop pass keeps only a constant **`66 KB` $O(1)$ state**.
+
+4-way controlled showdown on **100 MB `enwik8`** (`1,000` steps = `1.54M` tokens, identical batches, all 4 models verified `Causality=0.0`, `Prefill==Decode <= 3e-8`, `GradCheck <= 0.021`):
+
+| Architecture | Physical Params | Effective Layers | Unseen Val (`enwik8`) | BPB / PPL | Train Speed | Decode `T=2048` (INT8) | State @ `T=2048` |
+|---|---:|---:|---:|---|---:|---:|---:|
+| `Llama-3 Transformer` (RoPE+SwiGLU) | 4.43M | 4 | 1.9797 | `2.856` / `7.24` | 41.7k tok/s | 1,184 tok/s | 16.0 MB KV |
+| **`HYDRA-UMA v2` (4L std)** 🏆 | 4.42M | 4 | **1.7286** | **`2.494` / `5.63`** | 53.0k tok/s | **6,271 tok/s** | **264 KB ($O(1)$)** |
+| **`HYDRA-Looped-2.3M` (`2L×2`)** | **2.31M (-48%)** | 4 | **1.7740** | **`2.559` / `5.89`** | **56.8k tok/s** | **6,171 tok/s** | **264 KB ($O(1)$)** |
+| `HYDRA-Inkling-4.4M` (`1+2×3+1`) | 4.42M | 8 | 1.7903 | `2.583` / `5.99` | 29.4k tok/s | 3,171 tok/s | 528 KB ($O(1)$) |
+
+*Key empirical findings:*
+1. **Weight-compression thesis confirmed:** `HYDRA-Looped-2.3M` uses **48% fewer physical parameters** (`2.31M` vs `4.43M`, only `1.04 MB` INT8 L2 expert bank), yet still beats `4.43M` dense Llama-3 by **`-18.6%` perplexity**, trains **`1.36×` faster (`56.8k tok/s`)**, and decodes **`5.2×` faster** at `T=2048` with `62×` less state RAM.
+2. **Honest trade-off on deep `3×` looping (`1+2×3+1 → 8 eff`):** Without Ouro Deep Supervision or multi-hop reasoning tasks, 3× shared looping converges slower on pure next-byte LM (`1.7903` vs `1.7286` for 4 unique layers at 1k steps) — matching the known literature trade-off where deep looping shines on multi-step reasoning and weight-constrained deployment rather than short-budget pure LM.
+
 ---
 
 ## Quickstart

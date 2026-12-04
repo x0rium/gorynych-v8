@@ -12,12 +12,17 @@
 typedef struct {
     int vocab_size;   /* 256 (byte-level UTF-8) */
     int seq_len;      /* e.g. 256 */
-    int n_layers;     /* e.g. 4 */
+    int n_layers;     /* physical layers = n_prelude + n_core + n_coda */
     int d_model;      /* e.g. 256 */
     int n_heads;      /* e.g. 8 (head_dim = d_model / n_heads = 32) */
     int n_experts;    /* e.g. 16 */
     int exp_h;        /* e.g. 64 (Top-2 active -> 128 active hidden) */
     int gpu_h;        /* e.g. 512 (Shared Dense SiLU FFN) */
+    /* Inkling 2 Mini-style Looped Transformer topology (default: 0, n_layers, 1, 0 = standard) */
+    int n_prelude;    /* layers run once before core */
+    int n_core;       /* middle layers looped n_loops times with shared weights */
+    int n_loops;      /* number of core iterations (>= 1) */
+    int n_coda;       /* layers run once after core */
 } HydraConfig;
 
 /* Per-layer offsets inside flat float weight buffer */
@@ -53,6 +58,7 @@ typedef struct {
     size_t off_tok_emb;
     size_t off_pos_emb;
     size_t off_layers;
+    size_t off_loop_gates; /* [(n_loops - 1) * D] Inkling-style cross-pass prelude gates */
     size_t off_lnf;
     size_t off_head;
     size_t total_params;
@@ -92,9 +98,10 @@ typedef struct {
     int   *top_idx;  /* [L, T, 2] */
     float *top_w;    /* [L, T, 2] */
     float *moe_pre;  /* [L, T, 2, EH] */
-    float *gpu_pre;  /* [L, T, GPU_H] */
-    float *gpu_act;  /* [L, T, GPU_H] */
-    float *lnf_out;  /* [T, D] */
+    float *gpu_pre;    /* [n_exec, T, GPU_H] */
+    float *gpu_act;    /* [n_exec, T, GPU_H] */
+    float *pass_prev;  /* [(n_loops - 1), T, D] raw previous-pass output before cross-pass gate */
+    float *lnf_out;    /* [T, D] */
     float *lnf_inv;  /* [T] */
     float *logits;   /* [T, V] */
     /* Reusable backward scratch */
@@ -103,6 +110,8 @@ typedef struct {
 } HydraActs;
 
 HydraConfig hydra_default_config(void);
+HydraConfig hydra_looped_config(int n_prelude, int n_core, int n_loops, int n_coda);
+int hydra_effective_layers(HydraConfig cfg);
 HydraModel *hydra_model_create(HydraConfig cfg, uint32_t seed);
 void hydra_model_free(HydraModel *m);
 

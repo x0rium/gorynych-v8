@@ -214,7 +214,7 @@ static TrainResult train_llama(
 }
 
 static TrainResult train_hydra(
-    HydraModel *m, const uint8_t *train, size_t train_len,
+    HydraModel *m, const char *label, const uint8_t *train, size_t train_len,
     const uint8_t *val, size_t val_len,
     int steps, int batch, float peak_lr, float wd, uint32_t seed
 ) {
@@ -233,7 +233,8 @@ static TrainResult train_hydra(
     float *m1 = (float *)calloc(P, sizeof(float));
     float *m2 = (float *)calloc(P, sizeof(float));
 
-    printf("\n--- Training HYDRA-UMA v2 (%.2fM total / ~2.67M active: DilConv + GLA + Split MoE) ---\n", (double)P / 1e6);
+    printf("\n--- Training %s (%.2fM physical, L=%d -> %d eff layers) ---\n",
+           label, (double)P / 1e6, m->cfg.n_layers, hydra_effective_layers(m->cfg));
     float init_val = eval_hydra(m, acts, batch, val, val_len, 32);
     float best_val = init_val, last_val = init_val, ema = init_val;
     printf("step   0/%d | val=%.4f (bpb=%.3f, ppl=%6.2f)\n", steps, init_val, init_val / logf(2.0f), expf(init_val));
@@ -285,7 +286,7 @@ static TrainResult train_hydra(
     }
 
     double tot = now_sec() - t0;
-    TrainResult res = { "HYDRA-UMA v2 (DilConv+GLA+SplitMoE)", P, best_val, last_val, ema, tot, (double)(steps * batch * T) / tot };
+    TrainResult res = { label, P, best_val, last_val, ema, tot, (double)(steps * batch * T) / tot };
     free(m2); free(m1); free(gsum);
     for (int b = 0; b < batch; b++) { hydra_acts_free(acts[b]); free(grads[b]); }
     free(acts); free(grads);
@@ -358,10 +359,12 @@ int main(int argc, char **argv) {
     uint32_t seed = 42u;
     int self_test_only = 0;
     int decode_only = 0;
+    int run_looped = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--self-test-only") == 0) self_test_only = 1;
         else if (strcmp(argv[i], "--decode-only") == 0) decode_only = 1;
+        else if (strcmp(argv[i], "--looped") == 0) run_looped = 1;
         else if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc) steps = atoi(argv[++i]);
         else if (strcmp(argv[i], "--batch") == 0 && i + 1 < argc) batch = atoi(argv[++i]);
         else if (strcmp(argv[i], "--lr") == 0 && i + 1 < argc) lr = (float)atof(argv[++i]);
@@ -372,41 +375,53 @@ int main(int argc, char **argv) {
 
     LlamaConfig lcfg = llama_default_config();
     HydraConfig hcfg = hydra_default_config();
+    HydraConfig hloop_half = hydra_looped_config(0, 2, 2, 0); /* 2 physical -> 4 eff (2.31M = HALF weights!) */
+    HydraConfig hloop_ink  = hydra_looped_config(1, 2, 3, 1); /* 1+2x3+1 = 4 physical -> 8 eff (Inkling 2 Mini ratio!) */
     LlamaModel *lm = llama_model_create(lcfg, seed);
     HydraModel *hm = hydra_model_create(hcfg, seed);
+    HydraModel *hl_half = hydra_model_create(hloop_half, seed);
+    HydraModel *hl_ink  = hydra_model_create(hloop_ink,  seed);
 
     printf("===========================================================================================\n");
-    printf("  4.4M SCALING SHOWDOWN: Llama-3 Style Transformer vs HYDRA-UMA v2 (Apple M5 Max AMX)\n");
+    printf("  4.4M SCALING SHOWDOWN: Llama-3 vs HYDRA-UMA v2 vs Inkling-Style Looped HYDRA (M5 Max AMX)\n");
     printf("===========================================================================================\n");
-    printf("  Llama-3 Transformer : %zu params (%.2fM dense, 100%% active) | RoPE + 8H MHA + SwiGLU(1056)\n",
+    printf("  Llama-3 Transformer : %zu params (%.2fM dense, 4L)     | RoPE + 8H MHA + SwiGLU(1056)\n",
            lm->total_params, (double)lm->total_params / 1e6);
-    printf("  HYDRA-UMA v2        : %zu params (%.2fM total, ~2.67M active) | DilConv + 8H GLA + Split MoE\n",
+    printf("  HYDRA-UMA v2 (std)  : %zu params (%.2fM total, 4L)     | DilConv + 8H GLA + Split MoE\n",
            hm->total_params, (double)hm->total_params / 1e6);
+    if (run_looped || self_test_only) {
+        printf("  HYDRA-Looped-2.3M   : %zu params (%.2fM, 2Lx2 -> 4eff) | HALF weights + Cross-Pass Gate\n",
+               hl_half->total_params, (double)hl_half->total_params / 1e6);
+        printf("  HYDRA-Inkling-4.4M  : %zu params (%.2fM, 1+2x3+1->8eff)| Inkling 2 Mini 1:2x3:1 ratio!\n",
+               hl_ink->total_params, (double)hl_ink->total_params / 1e6);
+    }
     printf("===========================================================================================\n");
 
     int ok_l = llama_run_self_tests(lm);
     int ok_h = hydra_run_self_tests(hm);
-    if (!ok_l || !ok_h) {
-        fprintf(stderr, "[FATAL] Self-test failed (llama=%d hydra=%d)!\n", ok_l, ok_h);
-        llama_model_free(lm); hydra_model_free(hm);
+    int ok_lh = (run_looped || self_test_only) ? hydra_run_self_tests(hl_half) : 1;
+    int ok_li = (run_looped || self_test_only) ? hydra_run_self_tests(hl_ink)  : 1;
+    if (!ok_l || !ok_h || !ok_lh || !ok_li) {
+        fprintf(stderr, "[FATAL] Self-test failed (llama=%d hydra=%d half=%d inkling=%d)!\n", ok_l, ok_h, ok_lh, ok_li);
+        llama_model_free(lm); hydra_model_free(hm); hydra_model_free(hl_half); hydra_model_free(hl_ink);
         return 1;
     }
-    printf("[SELF-TEST] BOTH 4.4M MODELS PASSED ALL MATHEMATICAL GATES.\n");
+    printf("[SELF-TEST] ALL MODELS PASSED EVERY MATHEMATICAL GATE.\n");
 
     if (self_test_only) {
-        llama_model_free(lm); hydra_model_free(hm);
+        llama_model_free(lm); hydra_model_free(hm); hydra_model_free(hl_half); hydra_model_free(hl_ink);
         return 0;
     }
 
     if (decode_only) {
         bench_decode_scaling(lm, hm);
-        llama_model_free(lm); hydra_model_free(hm);
+        llama_model_free(lm); hydra_model_free(hm); hydra_model_free(hl_half); hydra_model_free(hl_ink);
         return 0;
     }
 
     if (!corpus_path) {
-        fprintf(stderr, "Usage: %s <corpus_path> [--steps N --batch B --lr F --wd F]\n", argv[0]);
-        llama_model_free(lm); hydra_model_free(hm);
+        fprintf(stderr, "Usage: %s <corpus_path> [--steps N --batch B --lr F --wd F --looped]\n", argv[0]);
+        llama_model_free(lm); hydra_model_free(hm); hydra_model_free(hl_half); hydra_model_free(hl_ink);
         return 1;
     }
 
@@ -414,7 +429,7 @@ int main(int argc, char **argv) {
     uint8_t *data = load_file(corpus_path, &data_len);
     if (!data || data_len < 4096) {
         fprintf(stderr, "Failed to load corpus: %s\n", corpus_path);
-        free(data); llama_model_free(lm); hydra_model_free(hm);
+        free(data); llama_model_free(lm); hydra_model_free(hm); hydra_model_free(hl_half); hydra_model_free(hl_ink);
         return 1;
     }
 
@@ -425,30 +440,65 @@ int main(int argc, char **argv) {
            (double)train_len / (1024.0 * 1024.0), (double)val_len / (1024.0 * 1024.0),
            steps, batch, batch * hcfg.seq_len, lr);
 
-    TrainResult rl = train_llama(lm, data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
-    TrainResult rh = train_hydra(hm, data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
+    TrainResult results[4];
+    int n_res = 0;
+    results[n_res++] = train_llama(lm, data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
+    results[n_res++] = train_hydra(hm, "HYDRA-UMA v2 (4.42M, 4L std)", data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
+    if (run_looped) {
+        results[n_res++] = train_hydra(hl_half, "HYDRA-Looped-2.3M (2Lx2 -> 4eff)", data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
+        results[n_res++] = train_hydra(hl_ink,  "HYDRA-Inkling-4.4M (1+2x3+1->8eff)", data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
+    }
 
     printf("\n===========================================================================================\n");
-    printf("  FINAL 4.4M SHOWDOWN VERDICT (%s, %d steps = %.2fM tokens)\n",
+    printf("  FINAL SHOWDOWN VERDICT (%s, %d steps = %.2fM tokens)\n",
            corpus_path, steps, (double)(steps * batch * hcfg.seq_len) / 1e6);
     printf("===========================================================================================\n");
-    printf("  %-36s | Best Val |   BPB |   PPL | Train Tok/s | Time\n", "Architecture");
-    printf("  -------------------------------------+----------+-------+-------+-------------+-------\n");
-    printf("  %-36s |   %.4f | %.3f | %5.2f | %9.0f   | %5.1fs\n",
-           rl.name, rl.best_val_loss, rl.best_val_loss / logf(2.0f), expf(rl.best_val_loss), rl.avg_tok_s, rl.train_sec);
-    printf("  %-36s |   %.4f | %.3f | %5.2f | %9.0f   | %5.1fs\n",
-           rh.name, rh.best_val_loss, rh.best_val_loss / logf(2.0f), expf(rh.best_val_loss), rh.avg_tok_s, rh.train_sec);
-    double ppl_delta = 100.0 * (exp((double)rh.best_val_loss) - exp((double)rl.best_val_loss)) / exp((double)rl.best_val_loss);
-    printf("  -------------------------------------+----------+-------+-------+-------------+-------\n");
-    printf("  Delta (HYDRA-UMA v2 vs Llama-3): %+.4f nats (%+.3f bpb, %+.1f%% perplexity)\n",
-           rh.best_val_loss - rl.best_val_loss,
-           (rh.best_val_loss - rl.best_val_loss) / logf(2.0f),
-           ppl_delta);
+    printf("  %-36s | Params | Best Val |   BPB |   PPL | Train Tok/s | Time\n", "Architecture");
+    printf("  -------------------------------------+--------+----------+-------+-------+-------------+-------\n");
+    for (int i = 0; i < n_res; i++) {
+        printf("  %-36s | %5.2fM |   %.4f | %.3f | %5.2f | %9.0f   | %5.1fs\n",
+               results[i].name, (double)results[i].total_params / 1e6,
+               results[i].best_val_loss, results[i].best_val_loss / logf(2.0f),
+               expf(results[i].best_val_loss), results[i].avg_tok_s, results[i].train_sec);
+    }
+    double ppl_base = exp((double)results[0].best_val_loss);
+    printf("  -------------------------------------+--------+----------+-------+-------+-------------+-------\n");
+    for (int i = 1; i < n_res; i++) {
+        double d_ppl = 100.0 * (exp((double)results[i].best_val_loss) - ppl_base) / ppl_base;
+        printf("  vs Llama-3 | %-32s: %+.4f nats (%+.3f bpb, %+.1f%% ppl)\n",
+               results[i].name,
+               results[i].best_val_loss - results[0].best_val_loss,
+               (results[i].best_val_loss - results[0].best_val_loss) / logf(2.0f),
+               d_ppl);
+    }
 
     bench_decode_scaling(lm, hm);
+
+    if (run_looped) {
+        /* Report O(1) decode speed & state for the looped models too! */
+        hydra_model_quantize_experts_int8(hl_half);
+        hydra_model_quantize_experts_int8(hl_ink);
+        HydraModel *lmodels[2] = { hl_half, hl_ink };
+        const char *lnames[2]  = { "HYDRA-Looped-2.3M (INT8, 4eff)", "HYDRA-Inkling-4.4M (INT8, 8eff)" };
+        float logits[256];
+        printf("\n=== Looped HYDRA-UMA v2 O(1) Decode (T=2048, constant state even across loops!) ===\n");
+        for (int k = 0; k < 2; k++) {
+            HydraDecodeState *st = hydra_decode_state_create(lmodels[k]);
+            double st_kb = (double)((size_t)st->n_layers * st->layer_state_floats * sizeof(float)) / 1024.0;
+            for (int t = 0; t < 1920; t++) hydra_decode_step(lmodels[k], st, (uint8_t)(32 + (t % 90)), t, 1, logits);
+            double t0 = now_sec();
+            for (int t = 1920; t < 2048; t++) hydra_decode_step(lmodels[k], st, (uint8_t)(32 + (t % 90)), t, 1, logits);
+            double us = ((now_sec() - t0) * 1e6) / 128.0;
+            printf("  %-34s | %5.1f us/tok (%5.0f tok/s) | O(1) State: %.0f KB (vs 16-32 MB KV-cache!)\n",
+                   lnames[k], us, 1e6 / us, st_kb);
+            hydra_decode_state_free(st);
+        }
+    }
 
     free(data);
     llama_model_free(lm);
     hydra_model_free(hm);
+    hydra_model_free(hl_half);
+    hydra_model_free(hl_ink);
     return 0;
 }
