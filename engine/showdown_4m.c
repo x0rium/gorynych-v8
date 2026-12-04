@@ -231,6 +231,10 @@ static void hydra_muon_adamw_step(
         adamw_range(m->w, grad_sum, m1, m2, base + ly.ln1,    (size_t)D,               lr, wd, clip, inv_bc1, inv_bc2);
         adamw_range(m->w, grad_sum, m1, m2, base + ly.conv,   (size_t)HYDRA_N_TAPS * D,lr, wd, clip, inv_bc1, inv_bc2);
         adamw_range(m->w, grad_sum, m1, m2, base + ly.decay,  (size_t)c.n_heads,       lr, wd, clip, inv_bc1, inv_bc2);
+        if (c.gla_kan) {
+            adamw_range(m->w, grad_sum, m1, m2, base + ly.gla_kan,
+                        (size_t)c.n_heads * HYDRA_PADE_COEFFS, lr, wd, clip, inv_bc1, inv_bc2);
+        }
         adamw_range(m->w, grad_sum, m1, m2, base + ly.ln2,    (size_t)D,               lr, wd, clip, inv_bc1, inv_bc2);
         adamw_range(m->w, grad_sum, m1, m2, base + ly.router, (size_t)E * D,           lr, wd, clip, inv_bc1, inv_bc2);
         if (c.kan_mode == HYDRA_KAN_GR_PADE) {

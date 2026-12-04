@@ -49,6 +49,16 @@ static inline float pade_bwd_(float x, float dy, const float *c, float *dc) {
     return dP * (c[1] + 2.0f * c[2] * x + 3.0f * c[3] * x2) + dq * (c[4] + 2.0f * c[5] * x);
 }
 
+static inline float pade_gla_phi_fwd_(float x, const float *c) {
+    float f = pade_fwd_(x, c);
+    return f * f + 1e-3f;
+}
+
+static inline float pade_gla_phi_bwd_(float x, float d_phi, const float *c, float *dc) {
+    float f = pade_fwd_(x, c);
+    return pade_bwd_(x, 2.0f * f * d_phi, c, dc);
+}
+
 static inline void cheby3_encode_vec(const float *xm, float *dst, int D) {
     for (int d = 0; d < D; d++) {
         float u = softsign_(xm[d]);
@@ -249,8 +259,10 @@ HydraConfig hydra_default_config(void) {
     c.n_core     = 4;
     c.n_loops    = 1;
     c.n_coda     = 0;
-    c.attn_every = 0;
-    c.kan_mode   = HYDRA_KAN_NONE;
+    c.attn_every       = 0;
+    c.kan_mode         = HYDRA_KAN_NONE;
+    c.gla_kan          = 0;
+    c.kan_diverse_init = 0;
     return c;
 }
 
@@ -335,9 +347,10 @@ static HydraLayerLayout compute_layer_layout(HydraConfig c) {
     l.wq     = off; off += DD;
     l.wk     = off; off += DD;
     l.wv     = off; off += DD;
-    l.wo     = off; off += DD;
-    l.decay  = off; off += (size_t)c.n_heads;
-    l.ln2    = off; off += D;
+    l.wo      = off; off += DD;
+    l.decay   = off; off += (size_t)c.n_heads;
+    l.gla_kan = off; off += c.gla_kan ? ((size_t)c.n_heads * HYDRA_PADE_COEFFS) : 0;
+    l.ln2     = off; off += D;
     l.router = off; off += E * D;
     l.ew1    = off; off += E * EH * IN_E;
     l.ew2    = off; off += E * D * EH;
@@ -399,6 +412,13 @@ HydraModel *hydra_model_create(HydraConfig cfg, uint32_t seed) {
             float frac = cfg.n_heads > 1 ? ((float)h / (float)(cfg.n_heads - 1)) : 0.5f;
             lw[ly.decay + h] = frac * 3.5f;
         }
+        if (cfg.gla_kan) {
+            /* Smooth positive Padé kernel init: F(0)=1 -> phi(0)=1.001, matching ELU+1 */
+            static const float PADE_GLA_INIT[6] = { 1.0f, 0.50f, 0.10f, 0.02f, 0.0f, 0.10f };
+            for (int h = 0; h < cfg.n_heads; h++) {
+                memcpy(lw + ly.gla_kan + (size_t)h * HYDRA_PADE_COEFFS, PADE_GLA_INIT, sizeof(PADE_GLA_INIT));
+            }
+        }
         size_t IN_E = (cfg.kan_mode == HYDRA_KAN_CHEBY3) ? (3 * D) : D;
         float s_e1 = 1.0f / sqrtf((float)IN_E);
         for (size_t i = 0; i < (size_t)cfg.n_experts * D; i++) lw[ly.router + i] = rand_unif(&st) * s_d * 0.4f;
@@ -406,10 +426,19 @@ HydraModel *hydra_model_create(HydraConfig cfg, uint32_t seed) {
         float s_e2 = (1.0f / sqrtf((float)(cfg.exp_h * 4))) * s_res;
         for (size_t i = 0; i < (size_t)cfg.n_experts * D * cfg.exp_h; i++) lw[ly.ew2 + i] = rand_unif(&st) * s_e2;
         if (cfg.kan_mode == HYDRA_KAN_GR_PADE) {
-            /* Smooth SiLU-like Padé initialization: [a0, a1, a2, a3, b1, b2] */
             static const float PADE_INIT[6] = { 0.0f, 0.50f, 0.35f, 0.08f, 0.0f, 0.12f };
-            for (size_t g = 0; g < (size_t)cfg.n_experts * HYDRA_KAN_GROUPS; g++) {
-                memcpy(lw + ly.kan + g * HYDRA_PADE_COEFFS, PADE_INIT, sizeof(PADE_INIT));
+            static const float PADE_ARCH[4][6] = {
+                { 0.00f, 0.50f, 0.45f, 0.14f, -0.05f, 0.05f }, /* Arch 0: Super-quadratic amplifier */
+                { 0.00f, 0.50f, 0.35f, 0.08f,  0.00f, 0.12f }, /* Arch 1: Sharp one-sided SiLU/ReLU detector */
+                { 0.00f, 0.25f, 0.45f, 0.02f,  0.00f, 0.16f }, /* Arch 2: Even U-shaped |x|-like detector */
+                { 0.00f, 0.85f, 0.05f, 0.02f,  0.00f, 0.25f }  /* Arch 3: Soft saturating odd compressor */
+            };
+            for (int e = 0; e < cfg.n_experts; e++) {
+                const float *src_c = cfg.kan_diverse_init ? PADE_ARCH[e & 3] : PADE_INIT;
+                for (int g = 0; g < HYDRA_KAN_GROUPS; g++) {
+                    memcpy(lw + ly.kan + ((size_t)e * HYDRA_KAN_GROUPS + (size_t)g) * HYDRA_PADE_COEFFS,
+                           src_c, HYDRA_PADE_COEFFS * sizeof(float));
+                }
             }
         }
 
@@ -802,9 +831,11 @@ static double hydra_forward_backward_f64(
 
             /* Chunkwise-AMX O(1) Normalized Multi-Scale GLA Recurrence (C=32) */
             const float *dec = lw + ly.decay;
+            const float *gkan_l = c.gla_kan ? (lw + ly.gla_kan) : NULL;
             for (int h = 0; h < H; h++) {
                 int ho = h * HD;
                 float ah = sigm_(dec[h]);
+                const float *gk_h = gkan_l ? (gkan_l + (size_t)h * HYDRA_PADE_COEFFS) : NULL;
                 float pow_a[HYDRA_GLA_CHUNK + 1];
                 pow_a[0] = 1.0f;
                 for (int r = 1; r <= HYDRA_GLA_CHUNK; r++) pow_a[r] = pow_a[r - 1] * ah;
@@ -846,8 +877,8 @@ static double hydra_forward_backward_f64(
                         float *ktr = kt_buf + r * HD;
                         float *vr  = v_buf + r * HD;
                         for (int d = 0; d < HD; d++) {
-                            float qv = phi_(qrow[d]) * inv_hd;
-                            float kv = phi_(krow[d]) * inv_hd;
+                            float qv = (gk_h ? pade_gla_phi_fwd_(qrow[d], gk_h) : phi_(qrow[d])) * inv_hd;
+                            float kv = (gk_h ? pade_gla_phi_fwd_(krow[d], gk_h) : phi_(krow[d])) * inv_hd;
                             fqr[d] = qv;
                             fkr[d] = kv;
                             qtr[d] = qv * pr;
@@ -1276,9 +1307,13 @@ static double hydra_forward_backward_f64(
             memset(dV, 0, (size_t)T * D * sizeof(float));
             const float *dec = lw + ly.decay;
             float *ddec = dlw + ly.decay;
+            const float *gkan_l = c.gla_kan ? (lw + ly.gla_kan) : NULL;
+            float *dgkan_l      = c.gla_kan ? (dlw + ly.gla_kan) : NULL;
             for (int h = 0; h < H; h++) {
                 int ho = h * HD;
                 float ah = sigm_(dec[h]);
+                const float *gk_h = gkan_l ? (gkan_l + (size_t)h * HYDRA_PADE_COEFFS) : NULL;
+                float *dgk_h      = dgkan_l ? (dgkan_l + (size_t)h * HYDRA_PADE_COEFFS) : NULL;
                 float pow_a[HYDRA_GLA_CHUNK + 1];
                 pow_a[0] = 1.0f;
                 for (int r = 1; r <= HYDRA_GLA_CHUNK; r++) pow_a[r] = pow_a[r - 1] * ah;
@@ -1332,8 +1367,8 @@ static double hydra_forward_backward_f64(
                         float *dnr = dnum + r * HD;
                         float dd = 0.0f;
                         for (int d = 0; d < HD; d++) {
-                            float qv = phi_(qrow[d]) * inv_hd;
-                            float kv = phi_(krow[d]) * inv_hd;
+                            float qv = (gk_h ? pade_gla_phi_fwd_(qrow[d], gk_h) : phi_(qrow[d])) * inv_hd;
+                            float kv = (gk_h ? pade_gla_phi_fwd_(krow[d], gk_h) : phi_(krow[d])) * inv_hd;
                             fqr[d] = qv;
                             fkr[d] = kv;
                             qtr[d] = qv * pr;
@@ -1428,10 +1463,18 @@ static double hydra_forward_backward_f64(
                         const float *dqcr = dQ_c + r * HD;
                         const float *dkcr = dK_c + r * HD;
                         const float *dvcr = dV_c + r * HD;
-                        for (int i = 0; i < HD; i++) {
-                            dqt[i] += dqcr[i] * phi_g_(qrow[i]) * inv_hd;
-                            dkt[i] += dkcr[i] * phi_g_(krow[i]) * inv_hd;
-                            dvt[i] += dvcr[i];
+                        if (gk_h) {
+                            for (int i = 0; i < HD; i++) {
+                                dqt[i] += pade_gla_phi_bwd_(qrow[i], dqcr[i] * inv_hd, gk_h, dgk_h);
+                                dkt[i] += pade_gla_phi_bwd_(krow[i], dkcr[i] * inv_hd, gk_h, dgk_h);
+                                dvt[i] += dvcr[i];
+                            }
+                        } else {
+                            for (int i = 0; i < HD; i++) {
+                                dqt[i] += dqcr[i] * phi_g_(qrow[i]) * inv_hd;
+                                dkt[i] += dkcr[i] * phi_g_(krow[i]) * inv_hd;
+                                dvt[i] += dvcr[i];
+                            }
                         }
                     }
 
@@ -1706,15 +1749,17 @@ void hydra_decode_step(
             }
 
             const float *dec = lw + ly.decay;
+            const float *gkan_l = c.gla_kan ? (lw + ly.gla_kan) : NULL;
             for (int h = 0; h < H; h++) {
                 int ho = h * HD;
                 float ah = sigm_(dec[h]);
+                const float *gk_h = gkan_l ? (gkan_l + (size_t)h * HYDRA_PADE_COEFFS) : NULL;
                 float *S = S_all + (size_t)h * HD2;
                 float *Z = Z_all + (size_t)h * HD;
                 float fq[64], fk[64];
                 for (int d = 0; d < HD; d++) {
-                    fq[d] = phi_(q[ho + d]) * inv_hd;
-                    fk[d] = phi_(kv[ho + d]) * inv_hd;
+                    fq[d] = (gk_h ? pade_gla_phi_fwd_(q[ho + d], gk_h)  : phi_(q[ho + d]))  * inv_hd;
+                    fk[d] = (gk_h ? pade_gla_phi_fwd_(kv[ho + d], gk_h) : phi_(kv[ho + d])) * inv_hd;
                 }
                 for (int i = 0; i < HD; i++) {
                     float ki = fk[i];
@@ -1927,6 +1972,7 @@ int hydra_run_self_tests(const HydraModel *m) {
         l0 + ly.wv + 1 * (size_t)c.d_model + 6,
         l0 + ly.wo + 5 * (size_t)c.d_model + 1,
         l0 + ly.decay + 0,
+        c.gla_kan ? (l0 + ly.gla_kan + 1) : (l0 + ly.ln2 + 8),
         l0 + ly.ln2 + 8,
         l0 + ly.router + (size_t)active_e * c.d_model + 3,
         l0 + ly.ew1 + (size_t)active_e * c.exp_h * ((c.kan_mode == HYDRA_KAN_CHEBY3) ? (3 * (size_t)c.d_model) : (size_t)c.d_model) + 11,
@@ -1941,7 +1987,7 @@ int hydra_run_self_tests(const HydraModel *m) {
     };
     const char *probe_names[] = {
         "tok_emb", "pos_emb", "ln1", "conv", "wq", "wk", "wv", "wo",
-        "decay0", "ln2", "router", "ew1", "ew2", "kan_a1", "gw1", "gw2", "last_mix", "loop_gate", "lnf", "head"
+        "decay0", "gla_kan", "ln2", "router", "ew1", "ew2", "kan_a1", "gw1", "gw2", "last_mix", "loop_gate", "lnf", "head"
     };
     int n_probes = (int)(sizeof(probe_idx) / sizeof(probe_idx[0]));
     float max_rel = 0.0f;

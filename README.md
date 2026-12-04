@@ -185,6 +185,14 @@ Following Thinking Machines' **Inkling** and Moonshot's **Kimi K2**, we implemen
 
 *Standout result:* **Muon + GR-KAN** unlocks a clear synergy — orthogonalizing the 2D expert matrices lets `GR-KAN`'s 64 per-layer Padé curves converge cleanly and beat `ReLU²` on **both** `enwik8` (`1.5689` vs `1.5765`, **`-33.7%` perplexity** vs Llama-3) and Rust+C code (`1.0284` vs `1.0306`, **`-40.3%` perplexity** vs Llama-3), winning both per-token and wall-clock time despite the 5-step Newton–Schulz cost.
 
+### 10. Positive GLA Padé Kernels, Router Interpretability & `6.8 KB` Online Test-Time Training
+
+Building on the spectral analysis in [docs/ISOMETRIC_KAN_NOTE.md](docs/ISOMETRIC_KAN_NOTE.md) (`./build/research-345`):
+
+- **Learnable Positive GLA Padé Kernel ($\phi_h(x) = F_h(x)^2 + 10^{-3}$, `+768 B` total):** Breaks `1.00` nats on Rust+C code for the first time (**`0.9852` / `1.421 bpb` / `ppl 2.68`**, **`-42.9%` ppl** vs Llama-3) and improves `enwik8` (`1.6059 → 1.5829` with Diverse 4-Archetype Padé init) at **higher** speed (`35.8k` vs `35.4k tok/s`). Heads spontaneously sharpen up to **`689×`** ($\phi(+2)/\phi(-2)$ vs `22×` for `ELU+1`).
+- **Mechanistic Router Interpretability:** Top-2 router cleanly dispatches syntax to Padé archetypes — **`83.6%`** of whitespace/indentation and **`45.9%`** of operators route to Arch 0 (cubic amplifier), **`49.3%`** of digits route to Arch 3 (soft saturating tanh), and **`36.1%`** of uppercase types route to Arch 1 (`SiLU/ReLU`).
+- **Cross-Domain Online TTT (`enwik8 → unseen llama_model.c`, `272–280 ms` on M5 Max):** Adapting **only `6.8 KB` (`0.04%`)** of Padé curves cuts unseen perplexity by **`-26.8%`** (`25.07 → 18.34`); adapting **`107.9 KB` (`0.63%`: Padé + Router + Conv + Norms, `99.37%` frozen)** cuts perplexity by **`-36.4%`** (`25.07 → 15.95`).
+
 ---
 
 ## Quickstart

@@ -41,6 +41,10 @@ typedef struct {
     int attn_every;
     /* Kolmogorov-Arnold CPU L2 Expert mode: 0 = ReLU^2, 1 = GR-KAN (Padé), 2 = ChebyKAN (deg-3) */
     int kan_mode;
+    /* Direction #3: Learnable positive per-head Padé kernel phi_h(x)=F_h(x)^2+1e-3 inside GLA */
+    int gla_kan;
+    /* Direction #4: Heterogeneous 4-archetype Padé initialization across experts from step 0 */
+    int kan_diverse_init;
 } HydraConfig;
 
 /* Per-layer offsets inside flat float weight buffer */
@@ -52,6 +56,7 @@ typedef struct {
     size_t wv;       /* D * D */
     size_t wo;       /* D * D */
     size_t decay;    /* n_heads */
+    size_t gla_kan;  /* n_heads * 6 (Positive Padé kernel coeffs per head, 0 if gla_kan==0) */
     size_t ln2;      /* D */
     size_t router;   /* E * D */
     size_t ew1;      /* E * EH * (D or 3*D for ChebyKAN) */
