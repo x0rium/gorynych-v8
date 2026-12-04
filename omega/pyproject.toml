@@ -1,0 +1,14 @@
+[project]
+name = "hydra-omega"
+version = "0.3.0"
+description = "HYDRA-Omega v3: Post-Transformer LLM (NoPE + Multi-Scale Householder Padé-Delta + 2-Stage Butterfly FWHT2 + Muon) on Apple MLX"
+requires-python = ">=3.11"
+dependencies = [
+    "mlx>=0.20.0",
+    "numpy>=1.26.0",
+    "tiktoken>=0.7.0",
+]
+
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"

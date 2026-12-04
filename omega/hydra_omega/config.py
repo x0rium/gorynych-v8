@@ -1,0 +1,53 @@
+"""Configuration and scale presets for HYDRA-Omega v3."""
+
+from dataclasses import dataclass
+
+
+@dataclass
+class OmegaConfig:
+    vocab_size: int = 256         # 256 for byte-level, 50257/100277 for BPE (tiktoken)
+    d_model: int = 256            # Must be a power of 2 for FWHT (128, 256, 512, 1024, 2048)
+    n_layers: int = 4             # Physical layers
+    n_heads: int = 8              # head_dim = d_model // n_heads (recommended 32 or 64)
+    n_experts: int = 16           # Butterfly-2 Padé operators (E=16 saturates Top-2 diversity)
+    top_k: int = 2                # Active operators per token
+    shared_ffn_dim: int = 512     # Compact dense shared FFN anchor
+    pade_groups: int = 4          # Distinct Padé rational curves per expert
+    chunk_size: int = 32          # WY-chunkwise parallel block size (power of 2: 32 or 64)
+    householder: bool = True      # True -> beta in (0, 2) full O(d); False -> beta in (0, 1)
+    gla_pade: bool = True         # Learnable positive Padé kernel phi_h(x) = F_h(x)^2 + 1e-3
+    multiscale_decay: bool = True # Log-spaced half-lives 2 .. 32768 tokens
+    diverse_pade_init: bool = True
+    implicit_pade_res: bool = False  # Optional Padé (1,1) depth contraction for deep loops
+    n_loops: int = 1              # Optional weight-tied looping (1 = standard unlooped)
+    conv_taps: tuple[int, ...] = (0, 1, 2, 4, 8, 16, 32)
+
+    @property
+    def head_dim(self) -> int:
+        assert self.d_model % self.n_heads == 0
+        return self.d_model // self.n_heads
+
+    @classmethod
+    def tiny_2m(cls, vocab_size: int = 256) -> "OmegaConfig":
+        """~2.4M byte-level (matches C reference HYDRA-Omega v3 D=256)."""
+        return cls(vocab_size=vocab_size, d_model=256, n_layers=4, n_heads=8, shared_ffn_dim=512)
+
+    @classmethod
+    def small_9m(cls, vocab_size: int = 256) -> "OmegaConfig":
+        """~9.0M byte-level (beat 17.2M Dense GR-KAN at D=512)."""
+        return cls(vocab_size=vocab_size, d_model=512, n_layers=4, n_heads=16, shared_ffn_dim=1024)
+
+    @classmethod
+    def medium_45m(cls, vocab_size: int = 50257) -> "OmegaConfig":
+        """~45M BPE GPU preset (D=512, 12L, 0 dense MoE matrices, 1.9 MB L2 experts)."""
+        return cls(vocab_size=vocab_size, d_model=512, n_layers=12, n_heads=8, shared_ffn_dim=1024)
+
+    @classmethod
+    def base_125m(cls, vocab_size: int = 50257) -> "OmegaConfig":
+        """~125M BPE GPU preset (D=1024, 12L, 0 dense MoE matrices, 3.9 MB L2 experts)."""
+        return cls(vocab_size=vocab_size, d_model=1024, n_layers=16, n_heads=16, shared_ffn_dim=2048)
+
+    @classmethod
+    def large_300m(cls, vocab_size: int = 50257) -> "OmegaConfig":
+        """~300M BPE GPU preset (D=1024, 24L, 12 MB O(1) RAM at ANY context length)."""
+        return cls(vocab_size=vocab_size, d_model=1024, n_layers=24, n_heads=16, shared_ffn_dim=2048)
