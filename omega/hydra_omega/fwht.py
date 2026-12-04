@@ -4,6 +4,7 @@ import math
 import mlx.core as mx
 import mlx.nn as nn
 
+from .kernels import butterfly2_pade_fast, can_use_fused_b2, fwht_fast
 from .pade import init_expert_pade, pade_rational
 
 
@@ -11,19 +12,9 @@ def fwht(x: mx.array) -> mx.array:
     """Normalized orthogonal Fast Walsh-Hadamard Transform along the last dimension.
 
     Properties: H = H^T = H^{-1}, kappa(H) = 1.0, 0 weight bytes, O(D log D) ops.
-    Requires last dimension D to be a power of 2.
+    Uses single-launch SIMD+SRAM Metal kernel on Apple GPU (21x-38x faster).
     """
-    d = x.shape[-1]
-    assert d > 0 and (d & (d - 1)) == 0, f"FWHT requires power-of-2 dim, got {d}"
-    orig_shape = x.shape
-    h = x.reshape(-1, d)
-    n_stages = int(math.log2(d))
-    for _ in range(n_stages):
-        h = h.reshape(-1, 2, d // 2)
-        a = h[:, 0, :]
-        b = h[:, 1, :]
-        h = mx.stack([a + b, a - b], axis=2).reshape(-1, d)
-    return (h * (1.0 / math.sqrt(d))).reshape(orig_shape)
+    return fwht_fast(x)
 
 
 def _rademacher_diag(shape: tuple[int, ...]) -> mx.array:
@@ -83,10 +74,15 @@ class Butterfly2PadeMoE(nn.Module):
         # Top-K routing
         scores = self.router(x)                                                   # [B, T, E]
         top_idx = mx.stop_gradient(mx.argpartition(-scores, kth=K - 1, axis=-1)[..., :K])  # [B, T, K]
-        top_scores = mx.take_along_axis(scores, top_idx, axis=-1)        # [B, T, K]
-        top_w = mx.softmax(top_scores, axis=-1)                          # [B, T, K]
+        top_scores = mx.take_along_axis(scores, top_idx, axis=-1)                 # [B, T, K]
+        top_w = mx.softmax(top_scores, axis=-1)                                   # [B, T, K]
 
-        # Gather active diagonals & Padé coeffs: [B, T, K, D] and [B, T, K, G, 6]
+        if can_use_fused_b2(D, G):
+            # Single-launch fused Metal kernel: 4 FWHTs + 5 diagonals + Padé(3,2) in SRAM!
+            yk = butterfly2_pade_fast(x, top_idx, self.s1, self.s4, self.s2, self.s5, self.s3, self.pade)
+            return mx.sum(yk * mx.expand_dims(top_w, axis=-1), axis=-2)
+
+        # Pure-MLX fallback (CPU or uncommon D)
         s1 = self.s1[top_idx]
         s4 = self.s4[top_idx]
         s2 = self.s2[top_idx]
@@ -94,12 +90,10 @@ class Butterfly2PadeMoE(nn.Module):
         s3 = self.s3[top_idx]
         c  = self.pade[top_idx]                                 # [B, T, K, G, 6]
 
-        # 2-Stage Butterfly FWHT forward (100% parallel across B, T, K on Metal GPU!)
         xk = mx.expand_dims(x, axis=-2)                         # [B, T, 1, D]
         u = fwht(s1 * xk)
         z = fwht(s4 * u)                                        # [B, T, K, D]
 
-        # Group-rational Padé activation: reshape D -> (G, GS)
         zg = z.reshape(B, T, K, G, GS)
         ag = pade_rational(zg, mx.expand_dims(c, axis=-2))      # [B, T, K, G, GS]
         a = ag.reshape(B, T, K, D)

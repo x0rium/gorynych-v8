@@ -44,7 +44,7 @@ def evaluate(model: HydraOmega, val_data: np.ndarray, seq_len: int, n_batches: i
         offs = [((i * batch_size + b) * max_off) // max(1, n_batches * batch_size - 1) for b in range(batch_size)]
         seqs = np.stack([val_data[o : o + seq_len + 1] for o in offs], axis=0)
         logits, _ = model(mx.array(seqs[:, :-1], dtype=mx.int32))
-        loss = mx.mean(nn.losses.cross_entropy(logits, mx.array(seqs[:, 1:], dtype=mx.int32)))
+        loss = mx.mean(nn.losses.cross_entropy(logits.astype(mx.float32), mx.array(seqs[:, 1:], dtype=mx.int32)))
         losses.append(float(loss.item()))
     return sum(losses) / len(losses)
 
@@ -59,6 +59,8 @@ def main():
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--seq-len", type=int, default=256)
     ap.add_argument("--lr", type=float, default=3e-3)
+    ap.add_argument("--fp32", action="store_true", help="Train in pure float32 instead of mixed-precision bfloat16")
+    ap.add_argument("--no-compile", action="store_true", help="Disable @mx.compile graph fusion")
     ap.add_argument("--save", type=str, default="", help="Optional path to save .safetensors checkpoint")
     args = ap.parse_args()
 
@@ -70,18 +72,30 @@ def main():
     cfg = getattr(OmegaConfig, args.preset)(vocab_size=vocab_size)
     mx.random.seed(42)
     model = HydraOmega(cfg)
+    use_bf16 = not args.fp32
+    if use_bf16:
+        model.set_dtype(mx.bfloat16)
     mx.eval(model.parameters())
     opt = MuonAdamW(model, lr=args.lr, weight_decay=0.01)
 
     n_params = count_params(model)
-    print(f"HYDRA-Omega v3 [{args.preset}] | Device={mx.default_device()} | Tokenizer={args.tokenizer} (V={vocab_size})")
+    dtype_str = "bf16" if use_bf16 else "fp32"
+    print(f"HYDRA-Omega v3 [{args.preset}] | Device={mx.default_device()} | {dtype_str} | compile={not args.no_compile} | Tok={args.tokenizer} (V={vocab_size})")
     print(f"Params={n_params/1e6:.2f}M | O(1) Cache={model.cache_bytes()/1024:.0f} KB | Train={len(tr_data):,} tok | Val={len(va_data):,} tok")
 
     def loss_fn(m, x, y):
         logits, _ = m(x)
-        return mx.mean(nn.losses.cross_entropy(logits, y))
+        return mx.mean(nn.losses.cross_entropy(logits.astype(mx.float32), y))
 
     loss_and_grad = nn.value_and_grad(model, loss_fn)
+    state = [model.state, opt.state]
+
+    def raw_step(x, y, lr_arr):
+        loss, grads = loss_and_grad(model, x, y)
+        opt.update(model, grads, lr=lr_arr)
+        return loss
+
+    step_fn = raw_step if args.no_compile else mx.compile(raw_step, inputs=state, outputs=state)
     rng = np.random.default_rng(2026)
     warm = max(20, args.steps // 10)
     t0 = time.perf_counter()
@@ -89,9 +103,8 @@ def main():
     for step in range(1, args.steps + 1):
         x, y = make_batch(tr_data, args.batch, args.seq_len, rng)
         lr = args.lr * (step / warm) if step < warm else args.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * (step - warm) / max(1, args.steps - warm))))
-        loss, grads = loss_and_grad(model, x, y)
-        opt.update(model, grads, lr=lr)
-        mx.eval(loss, model.parameters(), opt.m1, opt.m2)
+        loss = step_fn(x, y, mx.array(lr, dtype=mx.float32))
+        mx.eval(loss, state)
 
         if step % max(1, args.steps // 6) == 0 or step == args.steps:
             dt = time.perf_counter() - t0

@@ -1,4 +1,11 @@
-"""GPU-Accelerated 5-Step Quintic Newton-Schulz Muon + AdamW Hybrid Optimizer for MLX."""
+"""GPU-Accelerated 5-Step Quintic Newton-Schulz Muon + AdamW Hybrid Optimizer for MLX.
+
+Supports both pure float32 and mixed-precision bfloat16 training:
+  - When model weights are bfloat16, maintains float32 master weights & AdamW
+    moments so tiny LR steps never underflow bfloat16 ULP, while running
+    quintic Newton-Schulz directly in bfloat16 (Keller Jordan / Kimi K2).
+  - Exposes `opt.state` for full-step `@mx.compile(inputs=..., outputs=...)`.
+"""
 
 import math
 import mlx.core as mx
@@ -6,10 +13,15 @@ from mlx.utils import tree_flatten, tree_unflatten
 
 
 def newton_schulz_5(G: mx.array, eps: float = 1e-7) -> mx.array:
-    """5-step quintic polar orthogonalization (Keller Jordan / Kimi K2 coefficients)."""
+    """5-step quintic polar orthogonalization (Keller Jordan / Kimi K2 coefficients).
+
+    Runs natively in bfloat16 when G is bfloat16 (2x faster on Apple Metal GPU;
+    these quintic coefficients were specifically tuned for bfloat16 stability).
+    """
     a, b, c = 3.4445, -4.7750, 2.0315
-    X = G.astype(mx.float32)
-    X = X / (mx.sqrt(mx.sum(X * X)) + eps)
+    work_dtype = mx.bfloat16 if G.dtype == mx.bfloat16 else mx.float32
+    norm = mx.sqrt(mx.sum(G.astype(mx.float32) * G.astype(mx.float32))) + eps
+    X = (G.astype(mx.float32) / norm).astype(work_dtype)
     transposed = X.shape[0] > X.shape[1]
     if transposed:
         X = X.T
@@ -26,8 +38,7 @@ def _is_muon_param(path: str, param: mx.array) -> bool:
     """Route internal 2D projection matrices to Muon; embeddings, head, router, Padé, diagonals, 1D -> AdamW."""
     if param.ndim != 2:
         return False
-    # Exclude embeddings, LM head, MoE router, Butterfly 1D diagonal banks, and small gate vectors
-    excluded = ("tok_emb", "lm_head", "router", "w_beta", "s1", "s2", "s3", "s4", "s5", "conv_w", "loop_gates")
+    excluded = ("tok_emb", "lm_head", "router", "w_beta", "s1", "s2", "s3", "s4", "s5", "diags", "conv_w", "loop_gates")
     for key in excluded:
         if key in path:
             return False
@@ -56,35 +67,57 @@ class MuonAdamW:
         self.beta1, self.beta2 = betas
         self.eps = eps
         self.grad_clip = grad_clip
-        self.step_count = 0
 
         flat_params = tree_flatten(model.trainable_parameters())
         self.use_muon: dict[str, bool] = {}
         self.m1: dict[str, mx.array] = {}
         self.m2: dict[str, mx.array] = {}
+        self.master: dict[str, mx.array] = {}
+        self._step = [mx.array(0.0, dtype=mx.float32)]
+
         for path, p in flat_params:
             is_m = _is_muon_param(path, p)
             self.use_muon[path] = is_m
-            self.m1[path] = mx.zeros_like(p)
-            if not is_m:
-                self.m2[path] = mx.zeros_like(p)
+            if p.dtype == mx.bfloat16:
+                self.master[path] = p.astype(mx.float32)
+            if is_m:
+                # Muon momentum buffer matches param compute dtype (bf16 or fp32)
+                self.m1[path] = mx.zeros_like(p)
+            else:
+                # AdamW moments stay in fp32 for exact small-step updates
+                self.m1[path] = mx.zeros(p.shape, dtype=mx.float32)
+                self.m2[path] = mx.zeros(p.shape, dtype=mx.float32)
 
-    def update(self, model, grads, lr: float | None = None):
-        self.step_count += 1
-        cur_lr = self.lr if lr is None else lr
+        self._state = {"step": self._step, "m1": self.m1, "m2": self.m2, "master": self.master}
+
+    @property
+    def state(self) -> dict:
+        """Persistent mutable state tree for `mx.eval` and `@mx.compile(inputs=..., outputs=...)`."""
+        return self._state
+
+    def update(self, model, grads, lr: float | mx.array | None = None):
+        self._step[0] = self._step[0] + 1.0
+        step_arr = self._step[0]
+        cur_lr = mx.array(self.lr, dtype=mx.float32) if lr is None else (
+            lr if isinstance(lr, mx.array) else mx.array(lr, dtype=mx.float32)
+        )
         flat_params = tree_flatten(model.trainable_parameters())
         flat_grads = dict(tree_flatten(grads))
 
-        # Global L2 gradient clipping
+        # Global L2 gradient clipping in fp32
         if self.grad_clip > 0.0:
-            norm_sq = sum(mx.sum(g.astype(mx.float32) * g.astype(mx.float32)) for g in flat_grads.values())
+            norm_sq = mx.array(0.0, dtype=mx.float32)
+            for g in flat_grads.values():
+                gf = g.astype(mx.float32)
+                norm_sq = norm_sq + mx.sum(gf * gf)
             gnorm = mx.sqrt(norm_sq)
-            clip = mx.minimum(1.0, self.grad_clip / (gnorm + 1e-8))
+            clip = mx.minimum(mx.array(1.0, dtype=mx.float32), self.grad_clip / (gnorm + 1e-8))
         else:
             clip = mx.array(1.0, dtype=mx.float32)
 
-        bc1 = 1.0 - (self.beta1 ** self.step_count)
-        bc2 = 1.0 - (self.beta2 ** self.step_count)
+        bc1 = 1.0 - mx.power(mx.array(self.beta1, dtype=mx.float32), step_arr)
+        bc2 = 1.0 - mx.power(mx.array(self.beta2, dtype=mx.float32), step_arr)
+        wd_scale = 1.0 - cur_lr * self.weight_decay
         updated = []
 
         for path, p in flat_params:
@@ -92,23 +125,35 @@ class MuonAdamW:
             if g is None:
                 updated.append((path, p))
                 continue
-            g = g * clip.astype(g.dtype)
 
             if self.use_muon[path]:
-                m = self.muon_momentum * self.m1[path] + g
+                gc = g * clip.astype(g.dtype)
+                m = self.muon_momentum * self.m1[path] + gc
                 self.m1[path] = m
-                u = g + self.muon_momentum * m  # Nesterov momentum
-                orth = newton_schulz_5(u)
-                eff_lr = cur_lr * 0.2 * math.sqrt(max(p.shape))
-                p_new = p * (1.0 - cur_lr * self.weight_decay) - eff_lr * orth
+                u = gc + self.muon_momentum * m  # Nesterov momentum
+                orth = newton_schulz_5(u).astype(mx.float32)
+                eff_lr = cur_lr * (0.2 * math.sqrt(max(p.shape)))
+                if path in self.master:
+                    p_f = self.master[path] * wd_scale - eff_lr * orth
+                    self.master[path] = p_f
+                    p_new = p_f.astype(p.dtype)
+                else:
+                    p_new = (p * wd_scale - eff_lr * orth).astype(p.dtype)
             else:
-                m1 = self.beta1 * self.m1[path] + (1.0 - self.beta1) * g
-                m2 = self.beta2 * self.m2[path] + (1.0 - self.beta2) * (g * g)
+                gf = g.astype(mx.float32) * clip
+                m1 = self.beta1 * self.m1[path] + (1.0 - self.beta1) * gf
+                m2 = self.beta2 * self.m2[path] + (1.0 - self.beta2) * (gf * gf)
                 self.m1[path] = m1
                 self.m2[path] = m2
                 m1_hat = m1 / bc1
                 m2_hat = m2 / bc2
-                p_new = p - cur_lr * (m1_hat / (mx.sqrt(m2_hat) + self.eps) + self.weight_decay * p)
+                if path in self.master:
+                    p_f = self.master[path]
+                    p_f = p_f - cur_lr * (m1_hat / (mx.sqrt(m2_hat) + self.eps) + self.weight_decay * p_f)
+                    self.master[path] = p_f
+                    p_new = p_f.astype(p.dtype)
+                else:
+                    p_new = p - cur_lr * (m1_hat / (mx.sqrt(m2_hat) + self.eps) + self.weight_decay * p)
 
             updated.append((path, p_new))
 

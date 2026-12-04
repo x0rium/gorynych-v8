@@ -22,12 +22,12 @@ def test_fwht_isometry():
     assert inv_err < 1e-5 and norm_err < 1e-5
 
 
-def test_causality_and_prefill_decode_equivalence(cfg: OmegaConfig, label: str):
+def test_causality_and_prefill_decode_equivalence(cfg: OmegaConfig, label: str, seq_len: int = 75):
     mx.random.seed(42)
     model = HydraOmega(cfg)
     mx.eval(model.parameters())
 
-    B, T = 2, 75  # Intentionally NOT a multiple of chunk_size=32 to verify padding!
+    B, T = 2, seq_len
     tokens = mx.random.randint(0, cfg.vocab_size, shape=(B, T))
 
     # 1. Full WY-Chunkwise parallel prefill
@@ -55,21 +55,23 @@ def test_causality_and_prefill_decode_equivalence(cfg: OmegaConfig, label: str):
     decode_diff = float(mx.max(mx.abs(probs_decode - probs_full)).item())
     decode_mean = float(mx.mean(mx.abs(probs_decode - probs_full)).item())
 
-    # 4. Chunked Streaming Prefill (0..41 then 41..75) == Full Prefill
+    # 4. Chunked Streaming Prefill (0..41 then 41..T) == Full Prefill
+    split_pt = min(41, T - 1)
     cache2 = model.init_cache(batch_size=B)
-    l_a, cache2 = model(tokens[:, :41], cache2)
-    l_b, cache2 = model(tokens[:, 41:], cache2)
+    l_a, cache2 = model(tokens[:, :split_pt], cache2)
+    l_b, cache2 = model(tokens[:, split_pt:], cache2)
     probs_chunked = mx.softmax(mx.concatenate([l_a, l_b], axis=1), axis=-1)
     chunk_diff = float(mx.max(mx.abs(probs_chunked - probs_full)).item())
 
-    # 5. Gradient & MuonAdamW step sanity
+    # 5. Gradient & MuonAdamW step sanity (exact T when T is multiple of chunk_size!)
     opt = MuonAdamW(model, lr=3e-3)
     def loss_fn(m, inp, tgt):
         lg, _ = m(inp)
         return mx.mean(nn.losses.cross_entropy(lg, tgt))
 
     loss_and_grad = nn.value_and_grad(model, loss_fn)
-    inp, tgt = tokens[:, :-1], tokens[:, 1:]
+    inp = tokens
+    tgt = mx.roll(tokens, -1, axis=1)
     loss0, grads = loss_and_grad(model, inp, tgt)
     flat_g = tree_flatten(grads)
     n_nan = sum(int(mx.any(mx.isnan(g) | mx.isinf(g)).item()) for _, g in flat_g)
@@ -92,20 +94,58 @@ def test_causality_and_prefill_decode_equivalence(cfg: OmegaConfig, label: str):
     assert float(loss1) < float(loss0), "Loss did not decrease!"
 
 
+def test_bf16_compiled_training():
+    mx.random.seed(7)
+    cfg = OmegaConfig(vocab_size=256, d_model=256, n_layers=2, n_heads=4, n_experts=8, shared_ffn_dim=256, chunk_size=32)
+    model = HydraOmega(cfg)
+    model.set_dtype(mx.bfloat16)
+    mx.eval(model.parameters())
+    opt = MuonAdamW(model, lr=3e-3)
+
+    def loss_fn(m, inp, tgt):
+        lg, _ = m(inp)
+        return mx.mean(nn.losses.cross_entropy(lg.astype(mx.float32), tgt))
+
+    loss_and_grad = nn.value_and_grad(model, loss_fn)
+    state = [model.state, opt.state]
+
+    def raw_step(inp, tgt, lr_arr):
+        l, g = loss_and_grad(model, inp, tgt)
+        opt.update(model, g, lr=lr_arr)
+        return l
+
+    step_fn = mx.compile(raw_step, inputs=state, outputs=state)
+    inp = mx.random.randint(0, 256, shape=(2, 64), dtype=mx.int32)
+    tgt = mx.roll(inp, -1, axis=1)
+    lr_arr = mx.array(3e-3, dtype=mx.float32)
+
+    l0 = step_fn(inp, tgt, lr_arr)
+    mx.eval(l0, state)
+    for _ in range(5):
+        l1 = step_fn(inp, tgt, lr_arr)
+        mx.eval(l1, state)
+    print(f"[TEST] BF16 + @mx.compile + WY-Scan | Loss {float(l0):.3f}->{float(l1):.3f} | NaN=0")
+    assert not mx.isnan(l1).item() and float(l1) < float(l0)
+
+
 def main():
     print(f"MLX Device: {mx.default_device()}\n")
     test_fwht_isometry()
 
-    # Canonical HYDRA-Omega v3 (Householder beta in (0,2) + Pos-Padé + Butterfly-2)
+    # Canonical HYDRA-Omega v3 — unpadded (T=75) AND exact chunk-multiple fused WY-scan (T=64)!
     cfg_v3 = OmegaConfig(vocab_size=256, d_model=128, n_layers=2, n_heads=4, n_experts=8, shared_ffn_dim=256)
-    test_causality_and_prefill_decode_equivalence(cfg_v3, "HYDRA-Omega v3 (HH2+FWHT2)")
+    test_causality_and_prefill_decode_equivalence(cfg_v3, "HYDRA-Omega v3 (T=75 pad)", seq_len=75)
+    test_causality_and_prefill_decode_equivalence(cfg_v3, "HYDRA-Omega v3 (T=64 scan)", seq_len=64)
 
     # Looped + Implicit Padé (1,1) Residual
     cfg_loop = OmegaConfig(
         vocab_size=256, d_model=128, n_layers=2, n_heads=4, n_experts=8,
         shared_ffn_dim=256, n_loops=2, implicit_pade_res=True,
     )
-    test_causality_and_prefill_decode_equivalence(cfg_loop, "HYDRA-Omega Looped+ImpPadé")
+    test_causality_and_prefill_decode_equivalence(cfg_loop, "HYDRA-Omega Looped+ImpPadé", seq_len=75)
+
+    # Mixed-precision BF16 + full-step @mx.compile + all fused Metal kernels
+    test_bf16_compiled_training()
 
     print("\nALL MATHEMATICAL INVARIANTS PASSED!")
 

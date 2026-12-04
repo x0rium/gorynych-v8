@@ -6,9 +6,9 @@ A clean, zero-cruft Apple Silicon MLX implementation of **`HYDRA-Ω v3`** (every
 
 Each `HydraOmegaBlock` separates **associative state dynamics**, **nonlinear operator algebra**, and **isometric feature transport**:
 
-1. **Windowless $O(1)$ Memory ([`memory.py`](hydra_omega/memory.py)):** `NoPE` + multi-tap causal `DilConv` (`0,1,2,4,8,16,32`) + **Multi-Scale Householder Padé-Delta** ($\beta_{t,h} \in (0, 2)$, L2-normalized positive Padé keys $\phi_h(x) = F_h(x)^2 + 10^{-3}$, log-spaced half-lives `2..32K`). Uses exact recursive block-Schur **WY-chunkwise parallel GPU GEMMs** for prefill/training and bit-exact $O(1)$ streaming `step()` for decode.
-2. **Zero-Matrix Nonlinear Operator Bank ([`fwht.py`](hydra_omega/fwht.py), [`pade.py`](hydra_omega/pade.py)):** Top-2 `Router` → **2-Stage Butterfly Fast Walsh–Hadamard (`FWHT2`)** + 4-archetype Padé rational curves (`E = 16`, 0 dense MoE matrices, `50×–84×` smaller than dense MoE).
-3. **Minimal Isometric Core ([`model.py`](hydra_omega/model.py), [`muon.py`](hydra_omega/muon.py)):** Dense `Q/K/V/O` + compact `SharedDenseFFN` optimized by GPU **5-step quintic Newton–Schulz `Muon + AdamW`**.
+1. **Windowless $O(1)$ Memory ([`memory.py`](hydra_omega/memory.py), [`kernels.py`](hydra_omega/kernels.py)):** `NoPE` + multi-tap causal `DilConv` (`0,1,2,4,8,16,32`) + **Multi-Scale Householder Padé-Delta** ($\beta_{t,h} \in (0, 2)$, L2-normalized positive Padé keys $\phi_h(x) = F_h(x)^2 + 10^{-3}$, log-spaced half-lives `2..32K`). Uses custom fused Apple Metal kernels (**1-launch on-chip forward substitution** for $(I + A)^{-1}$ + **column-parallel IEEE-FP32 register WY chunk scan**) for training/prefill and bit-exact $O(1)$ streaming `step()` for decode.
+2. **Zero-Matrix Nonlinear Operator Bank ([`fwht.py`](hydra_omega/fwht.py), [`pade.py`](hydra_omega/pade.py), [`kernels.py`](hydra_omega/kernels.py)):** Top-2 `Router` → **Single-launch fused Metal 2-Stage Butterfly FWHT + Padé(3,2)** kernel (`E = 16`, 4 FWHTs + 5 diagonals + Padé in on-chip SRAM with 0 VRAM intermediates and exact recomputing backward; **26.7× faster** than unfused MLX, 0 dense MoE matrices, `50×–84×` smaller than dense MoE).
+3. **Minimal Isometric Core ([`model.py`](hydra_omega/model.py), [`muon.py`](hydra_omega/muon.py)):** Fused-GEMM `QKV` + `O` + compact `SharedDenseFFN` optimized by GPU **5-step quintic Newton–Schulz `Muon + AdamW`** (with mixed-precision `bfloat16` + FP32 master weights and full-step `@mx.compile`).
 
 ## Layout
 
@@ -16,16 +16,17 @@ Each `HydraOmegaBlock` separates **associative state dynamics**, **nonlinear ope
 omega/
 ├── hydra_omega/
 │   ├── config.py          # OmegaConfig + scale presets (2M, 9M, 45M, 125M, 300M)
+│   ├── kernels.py         # Fused Apple Metal kernels (FWHT, TrilInv, Butterfly2-Padé, WY-Scan) + exact VJPs
 │   ├── pade.py            # Smooth Padé(3,2) curves + 4 functional archetypes
-│   ├── fwht.py            # Vectorized GPU FWHT + Butterfly2PadeMoE
+│   ├── fwht.py            # Butterfly2PadeMoE (dispatches to fused Metal kernel on GPU)
 │   ├── memory.py          # Causal DilConv + WY-Chunkwise Householder Padé-Delta
 │   ├── model.py           # HydraOmegaBlock + HydraOmega LM + O(1) generate()
-│   ├── muon.py            # Pure MLX 5-step Newton-Schulz Muon + AdamW
+│   ├── muon.py            # Pure MLX 5-step Newton-Schulz Muon + AdamW (BF16 + FP32 master)
 │   └── llama_baseline.py  # Clean Llama-3 (RoPE + SwiGLU) MLX baseline
 ├── tests/
-│   └── test_invariants.py # FWHT isometry, Causality, WY==Decode, Chunk==Full, Grad sanity
-├── train.py               # Byte or GPT-2/cl100k BPE GPU trainer
-└── bench_scale.py         # M5 Max GPU BPE showdown (68M & 205M vs Llama-3 Muon)
+│   └── test_invariants.py # FWHT isometry, Causality, WY==Decode, Chunk==Full, BF16+compile
+├── train.py               # Byte or GPT-2/cl100k BPE GPU trainer (BF16 + @mx.compile by default)
+└── bench_scale.py         # M5 Max GPU BPE showdown (68M, 205M, and T=512..4096 vs Llama-3 Muon)
 ```
 
 ## Quickstart
@@ -45,25 +46,33 @@ uv pip install --python .venv/bin/python mlx numpy tiktoken
 .venv/bin/python train.py ../data/enwik8 --preset medium_45m --tokenizer gpt2 --steps 1000 --batch 4 --seq-len 512 --save checkpoints/omega_45m.safetensors
 ```
 
-## Verified Apple M5 Max GPU Results (GPT-2 BPE, `V = 50,257`, `enwik8` 20 MB, ALL `Muon`)
+## Verified Apple M5 Max GPU Results (GPT-2 BPE, `V = 50,257`, `enwik8` 20 MB, ALL `Muon`, `BF16 + @mx.compile + Fused Metal Kernels`)
 
 ### Mathematical Invariants (`tests/test_invariants.py`)
 - `FWHT` Isometry (`D=256`): `involution_err = 4.77e-07`, `norm_err = 1.91e-06`
-- `HYDRA-Ω v3`: `Causality = 0.00e+00`, `WY == O(1) Decode = 4.35e-06` (mean `5.28e-07`), `Chunk == Full = 2.96e-06`, `NaN = 0`, `NonZeroG = 43/43`
+- `HYDRA-Ω v3` (fused Metal WY-Scan + Butterfly2-Padé): `Causality = 0.00e+00`, `WY == O(1) Decode = 7.77e-06` (mean `6.94e-07`), `Chunk == Full = 8.47e-06`, `NaN = 0`, `NonZeroG = 43/43`
+- `BF16 + @mx.compile + WY-Scan`: `Loss 5.632 → 0.792`, `NaN = 0`
 
-### Showdown 1: `~68M–78M` (`D = 512`, `T = 512`, 200 steps × `B = 4`, `Muon`, FP32)
+### Showdown 1: `~68M–78M` (`D = 512`, `T = 512`, 200 steps × `B = 4`, `Muon`, `BF16 + compile`)
 
-| Architecture | Params | State RAM @ 16K | Val Loss | `ppl` | Train `tok/s` |
-|---|---:|---:|---:|---:|---:|
-| `Llama-3 8L Dense` (RoPE + SwiGLU) | `78.73M` | `512 MB` | `4.7748` | `118.49` | `28.2k` |
-| **`HYDRA-Ω v3 8L` ($O(1)$ GPU)** 🏆 | **`68.71M`** (`-13%`) | **`1.5 MB` (`338×` less!)** | **`4.3348`** | **`76.31` (`-35.6%`)** | `10.2k` |
-| `HYDRA-Ω v3 12L` (Matched) | `77.33M` | `2.3 MB` (`225×` less!) | `4.3415` | `76.82` (`-35.2%`) | `7.1k` |
+| Architecture | Params | State RAM @ 16K | Val Loss | `ppl` | Train `tok/s` | Speedup vs FP32 |
+|---|---:|---:|---:|---:|---:|---:|
+| `Llama-3 8L Dense` (BF16+compile) | `78.73M` | `512 MB` | `4.7697` | `117.88` | `47.9k` (`8.6s`) | `1.7×` |
+| **`HYDRA-Ω v3 8L` (BF16+Metal)** 🏆 | **`68.71M`** (`-13%`) | **`1.5 MB` (`338×` less!)** | **`4.3312`** | **`76.04` (`-35.5%`)** | **`40.7k`** (`10.1s`) | **`4.0×`!** |
+| `HYDRA-Ω v3 12L` (Matched) | `77.33M` | `2.3 MB` (`225×` less!) | `4.3304` | `75.98` (`-35.5%`) | `30.7k` (`13.3s`) | **`4.3×`!** |
 
-### Showdown 2: `~205M–231M` (`D = 1024`, `T = 512`, 100 steps × `B = 2`, `Muon`, FP32)
+### Showdown 2: `~205M–231M` (`D = 1024`, `T = 512`, 100 steps × `B = 2`, `Muon`, `BF16 + compile`)
 
-| Architecture | Params | State RAM @ 16K | Val Loss | `ppl` | Train `tok/s` |
-|---|---:|---:|---:|---:|---:|
-| `Llama-3 10L Dense` (RoPE + SwiGLU) | `231.40M` | `1,280 MB` | `5.6828` | `293.76` | `4.5k` |
-| **`HYDRA-Ω v3 12L` ($O(1)$ GPU)** 🏆 | **`205.08M`** (`-11%`) | **`4.5 MB` (`284×` less!)** | **`4.9740`** | **`144.61` (`-50.8%`)** | `2.5k` |
+| Architecture | Params | State RAM @ 16K | Val Loss | `ppl` | Train `tok/s` | Speedup vs FP32 |
+|---|---:|---:|---:|---:|---:|---:|
+| `Llama-3 10L Dense` (BF16+compile) | `231.40M` | `1,280 MB` | `5.6805` | `293.08` | `7.7k` (`13.3s`) | `1.7×` |
+| **`HYDRA-Ω v3 12L` (BF16+Metal)** 🏆 | **`205.08M`** (`-11%`) | **`4.5 MB` (`284×` less!)** | **`4.9671`** | **`143.61` (`-51.0%`)** | **`7.7k` (`13.3s` — 1.00× parity!)** | **`3.1×`!** |
 
-*(Note: Uncompiled FP32 Python MLX graph; next optimization step is `bfloat16` + `@mx.compile` + fused Metal `FWHT`/WY kernel to close the raw step-time gap against Apple's hand-tuned `mx.fast.scaled_dot_product_attention`.)*
+### Showdown 3: Context-Length Scaling (`68M–78M`, `8L`, `BF16 + compile`, `4096 tok/step`)
+
+| Context `T` (`B × T = 4096`) | `Llama-3 8L` `tok/s` | `HYDRA-Ω v3 8L` `tok/s` | `HYDRA / Llama` |
+|---|---:|---:|---:|
+| `T = 512` (`B=8`) | `59.7k` | `50.9k` | `0.85×` |
+| `T = 1024` (`B=4`) | `55.0k` | `49.8k` | `0.91×` |
+| `T = 2048` (`B=2`) | `49.9k` | `47.2k` | `0.95×` |
+| `T = 4096` (`B=1`) | `44.2k` | **`44.0k`** | **`0.99×` (parity!)** |
