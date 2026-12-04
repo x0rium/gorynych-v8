@@ -89,85 +89,89 @@ static uint8_t sample_token(const float *logits, int V, float temp, float top_p,
     return (uint8_t)items[0].idx;
 }
 
-static void run_fp32_vs_int8_bench(HydraModel *m) {
+static void run_quant_bench(HydraModel *m) {
     hydra_model_quantize_experts_int8(m);
+    hydra_model_quantize_experts_int4(m);
     const HydraConfig c = m->cfg;
     const int V = c.vocab_size;
     const int N_BENCH = 256;
 
-    HydraDecodeState *st_f32 = hydra_decode_state_create(m);
-    HydraDecodeState *st_i8  = hydra_decode_state_create(m);
-    float *log_f32 = (float *)malloc((size_t)V * sizeof(float));
-    float *log_i8  = (float *)malloc((size_t)V * sizeof(float));
+    const int modes[4] = { HYDRA_QUANT_FP32, HYDRA_QUANT_INT8, HYDRA_QUANT_MIXED_4_8, HYDRA_QUANT_INT4 };
+    const char *names[4] = {
+        "FP32 Experts       ",
+        "INT8 Experts       ",
+        "INT4+INT8 Mixed    ",
+        "INT4 Group-32 Pure "
+    };
+
+    HydraDecodeState *st_ref = hydra_decode_state_create_ctx(m, N_BENCH);
+    float *ref_logits = (float *)malloc((size_t)N_BENCH * V * sizeof(float));
+    float *cur_logits = (float *)malloc((size_t)V * sizeof(float));
 
     const char *seed_str = "fn verify_block(ctx: &mut Context, ptr: usize) -> Result<(), Error> {\n";
     int seed_len = (int)strlen(seed_str);
 
-    /* Parity test: feed identical tokens through FP32 and INT8 states */
-    double sum_abs_diff = 0.0;
-    float max_abs_diff = 0.0f;
-    int top1_matches = 0;
     for (int t = 0; t < N_BENCH; t++) {
-        uint8_t tok = (uint8_t)seed_str[t % seed_len];
-        hydra_decode_step(m, st_f32, tok, t, 0, log_f32);
-        hydra_decode_step(m, st_i8,  tok, t, 1, log_i8);
-        int b32 = 0, b8 = 0;
-        for (int v = 0; v < V; v++) {
-            float d = fabsf(log_f32[v] - log_i8[v]);
-            sum_abs_diff += d;
-            if (d > max_abs_diff) max_abs_diff = d;
-            if (log_f32[v] > log_f32[b32]) b32 = v;
-            if (log_i8[v]  > log_i8[b8])   b8  = v;
-        }
-        if (b32 == b8) top1_matches++;
-    }
-    double mean_abs_diff = sum_abs_diff / (double)(N_BENCH * V);
-
-    /* Timing benchmark: FP32 (3 runs, take best) */
-    double best_f32 = 1e9, best_i8 = 1e9;
-    for (int run = 0; run < 3; run++) {
-        hydra_decode_state_reset(st_f32);
-        double t0 = now_sec();
-        for (int t = 0; t < N_BENCH; t++) {
-            hydra_decode_step(m, st_f32, (uint8_t)seed_str[t % seed_len], t, 0, log_f32);
-        }
-        double dt = now_sec() - t0;
-        if (dt < best_f32) best_f32 = dt;
-
-        hydra_decode_state_reset(st_i8);
-        t0 = now_sec();
-        for (int t = 0; t < N_BENCH; t++) {
-            hydra_decode_step(m, st_i8, (uint8_t)seed_str[t % seed_len], t, 1, log_i8);
-        }
-        dt = now_sec() - t0;
-        if (dt < best_i8) best_i8 = dt;
+        hydra_decode_step(m, st_ref, (uint8_t)seed_str[t % seed_len], t, HYDRA_QUANT_FP32, ref_logits + (size_t)t * V);
     }
 
     size_t fp32_exp_bytes = (size_t)c.n_layers * c.n_experts * 2 * c.d_model * c.exp_h * sizeof(float);
     size_t int8_exp_bytes = m->q8->total_bytes;
-    size_t state_bytes = (size_t)st_f32->n_layers * st_f32->layer_state_floats * sizeof(float);
+    size_t int4_exp_bytes = m->q4->total_bytes;
+    size_t mixed_exp_bytes = (c.n_layers > 1)
+        ? ((int4_exp_bytes * (size_t)(c.n_layers - 1) + int8_exp_bytes) / (size_t)c.n_layers)
+        : int8_exp_bytes;
+    size_t mode_bytes[4] = { fp32_exp_bytes, int8_exp_bytes, mixed_exp_bytes, int4_exp_bytes };
 
-    double us_f32 = (best_f32 * 1e6) / (double)N_BENCH;
-    double us_i8  = (best_i8  * 1e6) / (double)N_BENCH;
-    double tps_f32 = (double)N_BENCH / best_f32;
-    double tps_i8  = (double)N_BENCH / best_i8;
+    printf("\n=== HYDRA-UMA v2 L2-Expert Quantization Benchmark (%d tokens, single P-core) ===\n", N_BENCH);
+    printf("  Decode State @ T=%d : %.1f KB (GLA steps=%d, Attn steps=%d)\n",
+           N_BENCH, (double)st_ref->total_bytes / 1024.0, st_ref->n_gla_steps, st_ref->n_attn_steps);
+    printf("  Mode                | L2 Bank (Ratio)  | Latency (Tok/s)      | MeanDiff | Top-1 Parity\n");
+    printf("  --------------------+------------------+----------------------+----------+-------------\n");
 
-    printf("\n=== HYDRA-UMA v2 O(1) Autoregressive Decode Benchmark (%d tokens, single-core CPU) ===\n", N_BENCH);
-    printf("  O(1) Constant State  : %.1f KB (0 bytes KV-cache, independent of context length!)\n",
-           (double)state_bytes / 1024.0);
-    printf("  CPU L2 Expert Bank   : %.2f MB (FP32) -> %.2f MB (INT8, %.2fx compression)\n",
-           (double)fp32_exp_bytes / (1024.0 * 1024.0),
-           (double)int8_exp_bytes / (1024.0 * 1024.0),
-           (double)fp32_exp_bytes / (double)int8_exp_bytes);
-    printf("  FP32 Experts Decode  : %7.1f us/tok  (%7.1f tok/s)\n", us_f32, tps_f32);
-    printf("  INT8 Experts Decode  : %7.1f us/tok  (%7.1f tok/s)  [%.2fx vs FP32]\n",
-           us_i8, tps_i8, tps_i8 / tps_f32);
-    printf("  FP32 vs INT8 Parity  : mean_logit_diff=%.4f | max_logit_diff=%.4f | top-1 agreement=%d/%d (%.1f%%)\n",
-           mean_abs_diff, max_abs_diff, top1_matches, N_BENCH, 100.0 * top1_matches / N_BENCH);
+    HydraDecodeState *st = hydra_decode_state_create_ctx(m, N_BENCH);
+    double ref_tps = 0.0;
+    for (int mi = 0; mi < 4; mi++) {
+        hydra_decode_state_reset(st);
+        double sum_diff = 0.0;
+        int top1 = 0;
+        for (int t = 0; t < N_BENCH; t++) {
+            hydra_decode_step(m, st, (uint8_t)seed_str[t % seed_len], t, modes[mi], cur_logits);
+            const float *rl = ref_logits + (size_t)t * V;
+            int br = 0, bc = 0;
+            for (int v = 0; v < V; v++) {
+                sum_diff += fabsf(rl[v] - cur_logits[v]);
+                if (rl[v] > rl[br]) br = v;
+                if (cur_logits[v] > cur_logits[bc]) bc = v;
+            }
+            if (br == bc) top1++;
+        }
+        double best_dt = 1e9;
+        for (int run = 0; run < 3; run++) {
+            hydra_decode_state_reset(st);
+            double t0 = now_sec();
+            for (int t = 0; t < N_BENCH; t++) {
+                hydra_decode_step(m, st, (uint8_t)seed_str[t % seed_len], t, modes[mi], cur_logits);
+            }
+            double dt = now_sec() - t0;
+            if (dt < best_dt) best_dt = dt;
+        }
+        double us = (best_dt * 1e6) / (double)N_BENCH;
+        double tps = (double)N_BENCH / best_dt;
+        if (mi == 0) ref_tps = tps;
+        printf("  %s | %4.2f MB (%4.2fx)  | %5.1f us (%5.0f t/s) |  %.4f  | %3d/%d (%5.1f%%)\n",
+               names[mi],
+               (double)mode_bytes[mi] / (1024.0 * 1024.0),
+               (double)fp32_exp_bytes / (double)mode_bytes[mi],
+               us, tps,
+               sum_diff / (double)(N_BENCH * V),
+               top1, N_BENCH, 100.0 * top1 / N_BENCH);
+        (void)ref_tps;
+    }
 
-    free(log_f32); free(log_i8);
-    hydra_decode_state_free(st_f32);
-    hydra_decode_state_free(st_i8);
+    free(cur_logits); free(ref_logits);
+    hydra_decode_state_free(st);
+    hydra_decode_state_free(st_ref);
 }
 
 int main(int argc, char **argv) {
@@ -182,7 +186,7 @@ int main(int argc, char **argv) {
     int tokens_explicit = 0;
     float temp = 0.7f;
     float top_p = 0.9f;
-    int use_int8 = 0;
+    int quant_mode = HYDRA_QUANT_FP32;
     int do_bench = 0;
     uint32_t seed = 1337u;
 
@@ -198,7 +202,11 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) {
             top_p = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--int8") == 0) {
-            use_int8 = 1;
+            quant_mode = HYDRA_QUANT_INT8;
+        } else if (strcmp(argv[i], "--int4") == 0) {
+            quant_mode = HYDRA_QUANT_INT4;
+        } else if (strcmp(argv[i], "--mixed") == 0) {
+            quant_mode = HYDRA_QUANT_MIXED_4_8;
         } else if (strcmp(argv[i], "--bench") == 0) {
             do_bench = 1;
         } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
@@ -213,25 +221,36 @@ int main(int argc, char **argv) {
     }
 
     const HydraConfig c = m->cfg;
-    printf("[HYDRA-GEN] Loaded %s | L=%d D=%d H=%d E=%d(EH=%d) GPU_H=%d T=%d | %.2fM params\n",
-           model_path, c.n_layers, c.d_model, c.n_heads, c.n_experts, c.exp_h, c.gpu_h, c.seq_len,
+    printf("[HYDRA-GEN] Loaded %s | L=%d(eff=%d,attn=%d) D=%d H=%d E=%d(EH=%d) GPU_H=%d T=%d | %.2fM params\n",
+           model_path, c.n_layers, hydra_effective_layers(c), c.attn_every,
+           c.d_model, c.n_heads, c.n_experts, c.exp_h, c.gpu_h, c.seq_len,
            (double)m->total_params / 1e6);
 
     if (do_bench) {
-        run_fp32_vs_int8_bench(m);
+        run_quant_bench(m);
         if (!tokens_explicit) {
             hydra_model_free(m);
             return 0;
         }
     }
 
-    if (use_int8 && !m->q8) hydra_model_quantize_experts_int8(m);
+    if ((quant_mode == HYDRA_QUANT_INT8 || quant_mode == HYDRA_QUANT_MIXED_4_8) && !m->q8) {
+        hydra_model_quantize_experts_int8(m);
+    }
+    if ((quant_mode == HYDRA_QUANT_INT4 || quant_mode == HYDRA_QUANT_MIXED_4_8) && !m->q4) {
+        hydra_model_quantize_experts_int4(m);
+    }
 
-    HydraDecodeState *st = hydra_decode_state_create(m);
+    int max_ctx = (int)strlen(prompt) + n_tokens + 16;
+    if (max_ctx < c.seq_len) max_ctx = c.seq_len;
+    HydraDecodeState *st = hydra_decode_state_create_ctx(m, max_ctx);
     float *logits = (float *)malloc((size_t)c.vocab_size * sizeof(float));
 
+    const char *qlabel = (quant_mode == HYDRA_QUANT_INT4) ? "INT4 Group-32 Experts"
+                       : (quant_mode == HYDRA_QUANT_MIXED_4_8) ? "INT4+INT8 Mixed Experts"
+                       : (quant_mode == HYDRA_QUANT_INT8) ? "INT8 L2 Experts" : "FP32 Experts";
     printf("\n--- Generation (%s, temp=%.2f, top_p=%.2f, seed=%u) ---\n",
-           use_int8 ? "INT8 L2 Experts" : "FP32 Experts", temp, top_p, seed);
+           qlabel, temp, top_p, seed);
     fputs(prompt, stdout);
     fflush(stdout);
 
@@ -240,7 +259,7 @@ int main(int argc, char **argv) {
     if (plen == 0) { prompt = "\n"; plen = 1; }
 
     for (size_t i = 0; i < plen; i++) {
-        hydra_decode_step(m, st, (uint8_t)prompt[i], pos++, use_int8, logits);
+        hydra_decode_step(m, st, (uint8_t)prompt[i], pos++, quant_mode, logits);
     }
 
     uint32_t rng = seed;
@@ -249,7 +268,7 @@ int main(int argc, char **argv) {
         uint8_t tok = sample_token(logits, c.vocab_size, temp, top_p, &rng);
         putchar((int)tok);
         fflush(stdout);
-        hydra_decode_step(m, st, tok, pos++, use_int8, logits);
+        hydra_decode_step(m, st, tok, pos++, quant_mode, logits);
     }
     double dt = now_sec() - t0;
 

@@ -141,6 +141,9 @@ int main(int argc, char **argv) {
             batch_size = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--layers") == 0 && i + 1 < argc) {
             cfg.n_layers = atoi(argv[++i]);
+            cfg.n_core = cfg.n_layers;
+        } else if (strcmp(argv[i], "--attn-every") == 0 && i + 1 < argc) {
+            cfg.attn_every = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--dim") == 0 && i + 1 < argc) {
             cfg.d_model = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--heads") == 0 && i + 1 < argc) {
@@ -192,7 +195,7 @@ int main(int argc, char **argv) {
     }
 
     HydraDecodeState *st_tmp = hydra_decode_state_create(m);
-    size_t state_bytes = (size_t)st_tmp->n_layers * st_tmp->layer_state_floats * sizeof(float);
+    size_t state_bytes = st_tmp->total_bytes;
     hydra_decode_state_free(st_tmp);
 
     size_t expert_fp32_bytes = (size_t)cfg.n_layers * cfg.n_experts * 2 * cfg.d_model * cfg.exp_h * sizeof(float);

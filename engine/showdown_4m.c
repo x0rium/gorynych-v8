@@ -360,11 +360,13 @@ int main(int argc, char **argv) {
     int self_test_only = 0;
     int decode_only = 0;
     int run_looped = 0;
+    int run_hybrid = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--self-test-only") == 0) self_test_only = 1;
         else if (strcmp(argv[i], "--decode-only") == 0) decode_only = 1;
         else if (strcmp(argv[i], "--looped") == 0) run_looped = 1;
+        else if (strcmp(argv[i], "--hybrid") == 0) run_hybrid = 1;
         else if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc) steps = atoi(argv[++i]);
         else if (strcmp(argv[i], "--batch") == 0 && i + 1 < argc) batch = atoi(argv[++i]);
         else if (strcmp(argv[i], "--lr") == 0 && i + 1 < argc) lr = (float)atof(argv[++i]);
@@ -375,20 +377,26 @@ int main(int argc, char **argv) {
 
     LlamaConfig lcfg = llama_default_config();
     HydraConfig hcfg = hydra_default_config();
+    HydraConfig hhyb = hydra_hybrid_config(4, 4);             /* 3:1 Hybrid: 3x HYDRA-UMA v2 + 1x Global RoPE Attention */
     HydraConfig hloop_half = hydra_looped_config(0, 2, 2, 0); /* 2 physical -> 4 eff (2.31M = HALF weights!) */
     HydraConfig hloop_ink  = hydra_looped_config(1, 2, 3, 1); /* 1+2x3+1 = 4 physical -> 8 eff (Inkling 2 Mini ratio!) */
     LlamaModel *lm = llama_model_create(lcfg, seed);
     HydraModel *hm = hydra_model_create(hcfg, seed);
+    HydraModel *hh = hydra_model_create(hhyb, seed);
     HydraModel *hl_half = hydra_model_create(hloop_half, seed);
     HydraModel *hl_ink  = hydra_model_create(hloop_ink,  seed);
 
     printf("===========================================================================================\n");
-    printf("  4.4M SCALING SHOWDOWN: Llama-3 vs HYDRA-UMA v2 vs Inkling-Style Looped HYDRA (M5 Max AMX)\n");
+    printf("  4.4M SCALING SHOWDOWN: Llama-3 vs HYDRA-UMA v2 vs HYDRA-Hybrid 3:1 (Apple M5 Max AMX)\n");
     printf("===========================================================================================\n");
     printf("  Llama-3 Transformer : %zu params (%.2fM dense, 4L)     | RoPE + 8H MHA + SwiGLU(1056)\n",
            lm->total_params, (double)lm->total_params / 1e6);
-    printf("  HYDRA-UMA v2 (std)  : %zu params (%.2fM total, 4L)     | DilConv + 8H GLA + Split MoE\n",
+    printf("  HYDRA-UMA v2 (pure) : %zu params (%.2fM total, 4L)     | 4x [DilConv + GLA + Split MoE]\n",
            hm->total_params, (double)hm->total_params / 1e6);
+    if (run_hybrid || self_test_only) {
+        printf("  HYDRA-Hybrid 3:1    : %zu params (%.2fM total, 3+1L)   | 3x HYDRA v2 + 1x Global RoPE Attn\n",
+               hh->total_params, (double)hh->total_params / 1e6);
+    }
     if (run_looped || self_test_only) {
         printf("  HYDRA-Looped-2.3M   : %zu params (%.2fM, 2Lx2 -> 4eff) | HALF weights + Cross-Pass Gate\n",
                hl_half->total_params, (double)hl_half->total_params / 1e6);
@@ -397,31 +405,33 @@ int main(int argc, char **argv) {
     }
     printf("===========================================================================================\n");
 
-    int ok_l = llama_run_self_tests(lm);
-    int ok_h = hydra_run_self_tests(hm);
+    int ok_l  = llama_run_self_tests(lm);
+    int ok_h  = hydra_run_self_tests(hm);
+    int ok_hy = (run_hybrid || self_test_only) ? hydra_run_self_tests(hh) : 1;
     int ok_lh = (run_looped || self_test_only) ? hydra_run_self_tests(hl_half) : 1;
     int ok_li = (run_looped || self_test_only) ? hydra_run_self_tests(hl_ink)  : 1;
-    if (!ok_l || !ok_h || !ok_lh || !ok_li) {
-        fprintf(stderr, "[FATAL] Self-test failed (llama=%d hydra=%d half=%d inkling=%d)!\n", ok_l, ok_h, ok_lh, ok_li);
-        llama_model_free(lm); hydra_model_free(hm); hydra_model_free(hl_half); hydra_model_free(hl_ink);
+    if (!ok_l || !ok_h || !ok_hy || !ok_lh || !ok_li) {
+        fprintf(stderr, "[FATAL] Self-test failed (llama=%d hydra=%d hybrid=%d half=%d inkling=%d)!\n",
+                ok_l, ok_h, ok_hy, ok_lh, ok_li);
+        llama_model_free(lm); hydra_model_free(hm); hydra_model_free(hh); hydra_model_free(hl_half); hydra_model_free(hl_ink);
         return 1;
     }
     printf("[SELF-TEST] ALL MODELS PASSED EVERY MATHEMATICAL GATE.\n");
 
     if (self_test_only) {
-        llama_model_free(lm); hydra_model_free(hm); hydra_model_free(hl_half); hydra_model_free(hl_ink);
+        llama_model_free(lm); hydra_model_free(hm); hydra_model_free(hh); hydra_model_free(hl_half); hydra_model_free(hl_ink);
         return 0;
     }
 
     if (decode_only) {
         bench_decode_scaling(lm, hm);
-        llama_model_free(lm); hydra_model_free(hm); hydra_model_free(hl_half); hydra_model_free(hl_ink);
+        llama_model_free(lm); hydra_model_free(hm); hydra_model_free(hh); hydra_model_free(hl_half); hydra_model_free(hl_ink);
         return 0;
     }
 
     if (!corpus_path) {
-        fprintf(stderr, "Usage: %s <corpus_path> [--steps N --batch B --lr F --wd F --looped]\n", argv[0]);
-        llama_model_free(lm); hydra_model_free(hm); hydra_model_free(hl_half); hydra_model_free(hl_ink);
+        fprintf(stderr, "Usage: %s <corpus_path> [--steps N --batch B --lr F --wd F --hybrid --looped]\n", argv[0]);
+        llama_model_free(lm); hydra_model_free(hm); hydra_model_free(hh); hydra_model_free(hl_half); hydra_model_free(hl_ink);
         return 1;
     }
 
@@ -429,7 +439,7 @@ int main(int argc, char **argv) {
     uint8_t *data = load_file(corpus_path, &data_len);
     if (!data || data_len < 4096) {
         fprintf(stderr, "Failed to load corpus: %s\n", corpus_path);
-        free(data); llama_model_free(lm); hydra_model_free(hm); hydra_model_free(hl_half); hydra_model_free(hl_ink);
+        free(data); llama_model_free(lm); hydra_model_free(hm); hydra_model_free(hh); hydra_model_free(hl_half); hydra_model_free(hl_ink);
         return 1;
     }
 
@@ -440,10 +450,13 @@ int main(int argc, char **argv) {
            (double)train_len / (1024.0 * 1024.0), (double)val_len / (1024.0 * 1024.0),
            steps, batch, batch * hcfg.seq_len, lr);
 
-    TrainResult results[4];
+    TrainResult results[5];
     int n_res = 0;
     results[n_res++] = train_llama(lm, data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
-    results[n_res++] = train_hydra(hm, "HYDRA-UMA v2 (4.42M, 4L std)", data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
+    results[n_res++] = train_hydra(hm, "HYDRA-UMA v2 (4.42M, 4L pure)", data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
+    if (run_hybrid) {
+        results[n_res++] = train_hydra(hh, "HYDRA-Hybrid 3:1 (4.42M, 3H+1A)", data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
+    }
     if (run_looped) {
         results[n_res++] = train_hydra(hl_half, "HYDRA-Looped-2.3M (2Lx2 -> 4eff)", data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
         results[n_res++] = train_hydra(hl_ink,  "HYDRA-Inkling-4.4M (1+2x3+1->8eff)", data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
@@ -474,6 +487,67 @@ int main(int argc, char **argv) {
 
     bench_decode_scaling(lm, hm);
 
+    if (run_hybrid) {
+        /* Benchmark HYDRA-Hybrid 3:1 decode scaling + FP32 / INT8 / INT4-Mixed / INT4-Pure parity! */
+        hydra_model_quantize_experts_int8(hh);
+        hydra_model_quantize_experts_int4(hh);
+        float logits[256], ref_logits[256 * 256];
+        int ctx_lens[3] = { 256, 1024, 2048 };
+        printf("\n=== HYDRA-Hybrid 3:1 Decode Scaling (4x smaller KV-cache than Llama-3!) ===\n");
+        for (int ci = 0; ci < 3; ci++) {
+            int C = ctx_lens[ci];
+            int pre = C - 128;
+            HydraDecodeState *st = hydra_decode_state_create_ctx(hh, C);
+            for (int t = 0; t < pre; t++) hydra_decode_step(hh, st, (uint8_t)(32 + (t % 90)), t, HYDRA_QUANT_MIXED_4_8, logits);
+            double t0 = now_sec();
+            for (int t = pre; t < C; t++) hydra_decode_step(hh, st, (uint8_t)(32 + (t % 90)), t, HYDRA_QUANT_MIXED_4_8, logits);
+            double us = ((now_sec() - t0) * 1e6) / 128.0;
+            printf("  HYDRA-Hybrid 3:1 (INT4/8 Mixed) @ T=%-4d | %5.1f us/tok (%5.0f tok/s) | State: %6.1f KB\n",
+                   C, us, 1e6 / us, (double)st->total_bytes / 1024.0);
+            hydra_decode_state_free(st);
+        }
+
+        /* Head-to-head quantization parity on trained HYDRA-Hybrid 3:1 weights! */
+        HydraDecodeState *st_ref = hydra_decode_state_create_ctx(hh, 256);
+        for (int t = 0; t < 256; t++) {
+            hydra_decode_step(hh, st_ref, data[train_len + t], t, HYDRA_QUANT_FP32, ref_logits + (size_t)t * 256);
+        }
+        hydra_decode_state_free(st_ref);
+
+        const int qmodes[4] = { HYDRA_QUANT_FP32, HYDRA_QUANT_INT8, HYDRA_QUANT_MIXED_4_8, HYDRA_QUANT_INT4 };
+        const char *qnames[4] = { "FP32 Experts       ", "INT8 Experts       ", "INT4+INT8 Mixed    ", "INT4 Group-32 Pure " };
+        size_t fp32_b = (size_t)hh->cfg.n_layers * hh->cfg.n_experts * 2 * hh->cfg.d_model * hh->cfg.exp_h * sizeof(float);
+        size_t mixed_b = (hh->q4->total_bytes * 3 + hh->q8->total_bytes) / 4;
+        size_t qbytes[4] = { fp32_b, hh->q8->total_bytes, mixed_b, hh->q4->total_bytes };
+
+        printf("\n=== Trained HYDRA-Hybrid 3:1 L2-Expert Quantization Parity (256 unseen tokens) ===\n");
+        printf("  Mode                | L2 Bank (Ratio) | Latency (Tok/s)      | MeanDiff | Top-1 Parity\n");
+        printf("  --------------------+-----------------+----------------------+----------+-------------\n");
+        HydraDecodeState *stq = hydra_decode_state_create_ctx(hh, 256);
+        for (int qi = 0; qi < 4; qi++) {
+            hydra_decode_state_reset(stq);
+            double sdiff = 0.0;
+            int top1 = 0;
+            double t0 = now_sec();
+            for (int t = 0; t < 256; t++) {
+                hydra_decode_step(hh, stq, data[train_len + t], t, qmodes[qi], logits);
+                const float *rl = ref_logits + (size_t)t * 256;
+                int br = 0, bc = 0;
+                for (int v = 0; v < 256; v++) {
+                    sdiff += fabsf(rl[v] - logits[v]);
+                    if (rl[v] > rl[br]) br = v;
+                    if (logits[v] > logits[bc]) bc = v;
+                }
+                if (br == bc) top1++;
+            }
+            double us = ((now_sec() - t0) * 1e6) / 256.0;
+            printf("  %s | %4.2f MB (%4.2fx) | %5.1f us (%5.0f t/s) |  %.4f  | %3d/256 (%5.1f%%)\n",
+                   qnames[qi], (double)qbytes[qi] / (1024.0 * 1024.0), (double)fp32_b / (double)qbytes[qi],
+                   us, 1e6 / us, sdiff / (256.0 * 256.0), top1, 100.0 * top1 / 256.0);
+        }
+        hydra_decode_state_free(stq);
+    }
+
     if (run_looped) {
         /* Report O(1) decode speed & state for the looped models too! */
         hydra_model_quantize_experts_int8(hl_half);
@@ -484,10 +558,10 @@ int main(int argc, char **argv) {
         printf("\n=== Looped HYDRA-UMA v2 O(1) Decode (T=2048, constant state even across loops!) ===\n");
         for (int k = 0; k < 2; k++) {
             HydraDecodeState *st = hydra_decode_state_create(lmodels[k]);
-            double st_kb = (double)((size_t)st->n_layers * st->layer_state_floats * sizeof(float)) / 1024.0;
-            for (int t = 0; t < 1920; t++) hydra_decode_step(lmodels[k], st, (uint8_t)(32 + (t % 90)), t, 1, logits);
+            double st_kb = (double)st->total_bytes / 1024.0;
+            for (int t = 0; t < 1920; t++) hydra_decode_step(lmodels[k], st, (uint8_t)(32 + (t % 90)), t, HYDRA_QUANT_INT8, logits);
             double t0 = now_sec();
-            for (int t = 1920; t < 2048; t++) hydra_decode_step(lmodels[k], st, (uint8_t)(32 + (t % 90)), t, 1, logits);
+            for (int t = 1920; t < 2048; t++) hydra_decode_step(lmodels[k], st, (uint8_t)(32 + (t % 90)), t, HYDRA_QUANT_INT8, logits);
             double us = ((now_sec() - t0) * 1e6) / 128.0;
             printf("  %-34s | %5.1f us/tok (%5.0f tok/s) | O(1) State: %.0f KB (vs 16-32 MB KV-cache!)\n",
                    lnames[k], us, 1e6 / us, st_kb);
@@ -498,6 +572,7 @@ int main(int argc, char **argv) {
     free(data);
     llama_model_free(lm);
     hydra_model_free(hm);
+    hydra_model_free(hh);
     hydra_model_free(hl_half);
     hydra_model_free(hl_ink);
     return 0;

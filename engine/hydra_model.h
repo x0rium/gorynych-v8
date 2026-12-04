@@ -8,6 +8,13 @@
 #define HYDRA_RING_SZ   33
 #define HYDRA_N_TAPS    7
 #define HYDRA_GLA_CHUNK 32
+#define HYDRA_Q4_GROUP  32
+
+/* Quantization modes for CPU L2-resident micro-experts during decode */
+#define HYDRA_QUANT_FP32       0
+#define HYDRA_QUANT_INT8       1
+#define HYDRA_QUANT_INT4       2
+#define HYDRA_QUANT_MIXED_4_8  3 /* Inkling-style: INT4 body + INT8 final layer */
 
 typedef struct {
     int vocab_size;   /* 256 (byte-level UTF-8) */
@@ -23,6 +30,8 @@ typedef struct {
     int n_core;       /* middle layers looped n_loops times with shared weights */
     int n_loops;      /* number of core iterations (>= 1) */
     int n_coda;       /* layers run once after core */
+    /* Hybrid Attention ratio: 0 = pure O(1) HYDRA-UMA v2; e.g. 4 = 3:1 (every 4th step is Global RoPE Attention) */
+    int attn_every;
 } HydraConfig;
 
 /* Per-layer offsets inside flat float weight buffer */
@@ -52,6 +61,15 @@ typedef struct {
     size_t total_bytes;
 } HydraInt8Experts;
 
+/* Group-32 INT4 quantized weights for CPU L2-resident micro-experts (7.1x compression!) */
+typedef struct {
+    uint8_t  *ew1_q4;  /* [L][E * EH * (D / 2)] */
+    _Float16 *ew1_s;   /* [L][E * EH * (D / 32)] */
+    uint8_t  *ew2_q4;  /* [L][E * D * (EH / 2)] */
+    _Float16 *ew2_s;   /* [L][E * D * (EH / 32)] */
+    size_t total_bytes;
+} HydraInt4Experts;
+
 typedef struct {
     HydraConfig cfg;
     HydraLayerLayout layer_lay;
@@ -65,16 +83,24 @@ typedef struct {
 
     float *w;
     HydraInt8Experts *q8; /* Optional INT8 L2 quantized expert bank for fast CPU decode */
+    HydraInt4Experts *q4; /* Optional Group-32 INT4 L2 quantized expert bank (7.1x compression) */
 } HydraModel;
 
-/* O(1) decode state across all layers */
+/* O(1) GLA/ring state + optional sparse KV-cache ONLY for 1-in-N Global RoPE Attention steps */
 typedef struct {
-    int n_layers;
+    int n_layers;       /* effective execution steps (n_exec) */
     int d_model;
     int n_heads;
     int head_dim;
+    int max_ctx;
+    int n_gla_steps;
+    int n_attn_steps;
+    int step_slot[64];  /* maps exec step s -> index in gla buf or kv cache */
     size_t layer_state_floats;
-    float *buf; /* [L * (RING_SZ * D + H * HD * HD + H * HD)] */
+    float *buf;         /* [n_gla_steps * (RING_SZ * D + H * HD * HD + H * HD)] */
+    float *k_cache;     /* [n_attn_steps * max_ctx * D] (NULL if attn_every == 0) */
+    float *v_cache;     /* [n_attn_steps * max_ctx * D] (NULL if attn_every == 0) */
+    size_t total_bytes;
 } HydraDecodeState;
 
 /* Training workspace per sequence (one per parallel thread in batch) */
@@ -90,8 +116,9 @@ typedef struct {
     float *V;        /* [L, T, D] */
     float *S_hist;   /* [L, H, T, HD*HD] */
     float *Z_hist;   /* [L, H, T, HD] */
-    float *D_hist;   /* [L, H, T] */
-    float *C;        /* [L, T, D] */
+    float *D_hist;     /* [n_exec, H, T] */
+    float *attn_p;     /* [n_attn_steps, H, T, T] (NULL if attn_every == 0) */
+    float *C;          /* [n_exec, T, D] */
     float *mid;      /* [L, T, D] */
     float *xm;       /* [L, T, D] */
     float *inv2;     /* [L, T] */
@@ -111,7 +138,9 @@ typedef struct {
 
 HydraConfig hydra_default_config(void);
 HydraConfig hydra_looped_config(int n_prelude, int n_core, int n_loops, int n_coda);
+HydraConfig hydra_hybrid_config(int n_layers, int attn_every);
 int hydra_effective_layers(HydraConfig cfg);
+int hydra_is_attn_step(HydraConfig cfg, int step);
 HydraModel *hydra_model_create(HydraConfig cfg, uint32_t seed);
 void hydra_model_free(HydraModel *m);
 
@@ -119,6 +148,7 @@ int hydra_model_save(const HydraModel *m, const char *path);
 HydraModel *hydra_model_load(const char *path);
 
 void hydra_model_quantize_experts_int8(HydraModel *m);
+void hydra_model_quantize_experts_int4(HydraModel *m);
 
 HydraActs *hydra_acts_create(HydraConfig cfg);
 void hydra_acts_free(HydraActs *a);
@@ -132,8 +162,9 @@ float hydra_forward_backward(
     float grad_scale
 );
 
-/* O(1) Autoregressive single-token decode (supports both FP32 and INT8 L2-expert paths!) */
+/* Autoregressive single-token decode (supports FP32, INT8, INT4, and Mixed 4/8 L2-expert paths!) */
 HydraDecodeState *hydra_decode_state_create(const HydraModel *m);
+HydraDecodeState *hydra_decode_state_create_ctx(const HydraModel *m, int max_ctx);
 void hydra_decode_state_reset(HydraDecodeState *st);
 void hydra_decode_state_free(HydraDecodeState *st);
 
@@ -142,7 +173,7 @@ void hydra_decode_step(
     HydraDecodeState *st,
     uint8_t token,
     int pos,
-    int use_int8_experts,
+    int quant_mode,   /* HYDRA_QUANT_FP32 / INT8 / INT4 / MIXED_4_8 */
     float *logits_out /* [vocab_size] */
 );
 

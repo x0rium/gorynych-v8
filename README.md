@@ -136,6 +136,25 @@ Inspired by Thinking Machines Lab's **Inkling 2 Mini** (weight-shared looped mid
 1. **Weight-compression thesis confirmed:** `HYDRA-Looped-2.3M` uses **48% fewer physical parameters** (`2.31M` vs `4.43M`, only `1.04 MB` INT8 L2 expert bank), yet still beats `4.43M` dense Llama-3 by **`-18.6%` perplexity**, trains **`1.36×` faster (`56.8k tok/s`)**, and decodes **`5.2×` faster** at `T=2048` with `62×` less state RAM.
 2. **Honest trade-off on deep `3×` looping (`1+2×3+1 → 8 eff`):** Without Ouro Deep Supervision or multi-hop reasoning tasks, 3× shared looping converges slower on pure next-byte LM (`1.7903` vs `1.7286` for 4 unique layers at 1k steps) — matching the known literature trade-off where deep looping shines on multi-step reasoning and weight-constrained deployment rather than short-budget pure LM.
 
+### 7. HYDRA-UMA Hybrid 3:1 (`3× HYDRA v2 + 1× Global RoPE Attention`) + Group-32 INT4 L2 Experts
+
+Combining **Inkling 2's sparse Global Attention ratio** and **mixed 4-bit/8-bit quantization (`NVFP4 + MXFP8`)** with HYDRA-UMA's Split-Cache `CPU L2 || GPU` backbone (`--hybrid` in `showdown-4m`, `--attn-every 4` in `hydra-train`, `--int4` / `--mixed` in `hydra-gen`):
+
+- **Verification (`L=4, attn_every=4`, `4.42M`):** `Causality = 0.00e+00`, `Prefill == Decode = 1.68e-08`, `GradCheck (19 probes) = 0.0126`.
+- **`enwik8` (`1.54M` tokens):** `val = 1.7534` (`2.530 bpb`, `ppl 5.77` — **`-20.2%` ppl** vs Llama-3 `1.9797`), training at **`51.0k tok/s`** (`1.23×` faster than Llama-3).
+- **Decode @ `T=2048`:** **`3,727 tok/s`** (**`2.7×–3.0×` faster** than Llama-3's `1,246–1,385 tok/s`) with **`4×` smaller KV-cache** (`4.2 MB` total state vs `16.0 MB`).
+
+**CPU L2 Micro-Expert Quantization Modes (`dot_i8_f32_neon` & Group-32 `dot_i4_f32_neon`, trained 4.42M weights):**
+
+| Quantization Mode | CPU L2 Expert Bank (Compression) | Decode Speed (`T=256`, 1 P-core) | Mean Logit Diff (`enwik8` / `MQAR`) | Top-1 Parity (`enwik8` / `MQAR`) |
+|---|---:|---:|---:|---:|
+| `FP32` (reference) | `8.00 MB` (`1.00×`) | `4,834–5,136 tok/s` | `0.0000` / `0.0000` | `100.0%` / `100.0%` |
+| **`INT8` per-row** | `2.08 MB` (`3.85×`) | **`5,779–6,205 tok/s`** | `0.0029` / `0.0005` | **`100.0%` / `100.0%`** |
+| **`INT4+INT8 Mixed`** *(INT4 body + INT8 final layer)* | **`1.36 MB` (`5.87×`)** | `5,709–6,054 tok/s` | `0.0407` / **`0.0054`** | `96.1%` / **`98.4%`** |
+| **`INT4` Group-32 Pure** *(`_Float16` scales)* | **`1.12 MB` (`7.11×`)** | `5,711–6,101 tok/s` | `0.0410` / `0.0095` | `96.1%` / `97.3%` |
+
+*(At `7.11×` Group-32 INT4 compression, a 16 MB Apple M5 Max L2 cache holds ~28M parameters of CPU micro-experts 100% resident with zero Unified RAM traffic.)*
+
 ---
 
 ## Quickstart
