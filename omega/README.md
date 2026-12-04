@@ -202,3 +202,16 @@ Internal X-ray of `128M v6` revealed MoE router collapse (`5–7/16` alive, `top
 | `Full v7 w/ embed_scale + ShortConv` | `47.22M` | `2.59 MB` | `+0.038` nats worse | `42.2k` | ❌ **Rejected** (`DilConv` Metal kernel beats unfused `ShortConv`; tied `embed_scale` adds `z_self` shock) |
 
 - **Canonical «Горыныч v1» (`GorynychConfig`):** `Fused Metal DilConv {0..32} + Signed Orthogonal Householder Padé-Delta + GQA 4:1 QK-Norm O(1) SWA (W=1024 @ 45M / W=2048 @ 125M) + DeepSeek-V3 Balanced Butterfly-2 Padé MoE || SiLU FFN + MuonAdamW (Zero WD on 1D/biases/norms/Padé)`. All 16 invariants pass (`Causal=0.00e+00`, `WY==Decode=2.0e-07`).
+
+### Showdown 12: **«Горыныч v2» (`PLE` Layer-2 N-Gram Memory + Pre-RoPE Block-Sparse Attention `BSA`, `RoPE θ=1M`)**
+
+Adding **Context-Gated Multi-Hash `PLE`** ([`ple.py`](hydra_omega/ple.py): `262K × 128`, `64 MB` in UMA, `~0 FLOPs`, `8 B` decode state) + **Pre-RoPE Semantic Block-Sparse Attention (`BSA`)** (`B=16`, `Top-32` global blocks + `W=512` local = `1,024` active tokens, `RoPE base = 1,000,000`) on the **exact same `16.4M` FineWeb-Edu tokens (`T=1024`)**:
+
+| Architecture (`D=512, 8L`, `16.4M tok`) | Active Params | Speed | `Val@1K` (`ppl`) | `ppl@2K` | `ppl@4K` | `ppl@8K` | HellaSwag | NIAH `2K` (`10% / 50% / 90%`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `HYDRA-v5` (`SWA W=512`) | `46.13M` | `50.5k` | `4.3101` (`74.45`) | `80.73` | `75.54` | `66.20` | `31.5%` | `+0.01 / +0.00 / +7.80` |
+| `HYDRA-v6` (`Signed`, `SWA W=512`) | `46.13M` | `50.3k` | `4.3106` (`74.48`) | `82.01` | `76.42` | `66.62` | `30.5%` | `-0.01 / -0.00 / +8.69` |
+| **`Горыныч v2` (`PLE + Pre-RoPE BSA`)** 🏆 | **`45.5M`** (+33.5M `PLE`) | **`49.4k`** (`0.98×`) | **`4.2821` (`72.39`)** | **`77.48`** | **`74.05`** | **`66.04`** | **`33.0%`** | **`+1.53 / +2.57 / +10.28`** |
+
+- **`PLE` at Layer 2** delivered a clean **`-0.0285` nats (`-2.09 ppl` @ 1K, `-4.53 ppl` @ 2K)**, lifted **`HellaSwag +2.5%` (`30.5% → 33.0%`)**, and set new all-time records at `1K`, `2K`, `4K`, and `8K` (`ppl 66.04`) for only **`-1.8%` training overhead**!
+- **Pre-RoPE Semantic `BSA`** shattered the `W=512` NIAH ceiling **zero-shot** (never trained past `T=1,024`!): `1K @ 10%` (`~920` tok): `+0.01 → +2.06 nats`; `2K @ 50%` (`~1,024` tok): `0.00 → +2.57 nats`; `2K @ 10%` (`~1,840` tok): `-0.01 → +1.53 nats`; `4K`: `+2.49 nats` avg (`+7.31` @ `90%`); **`8K` (`14×` beyond `W=512`!): `+0.305 nats` (`+0.25` @ `10%` [~7.4K dist] / `+0.63` @ `90%`, `15×` jump over Post-RoPE indexing!)**. All 17 mathematical invariants pass (`Causal=0.00e+00`, `WY==Decode=5.19e-07`, `NonZeroG=84/84`).

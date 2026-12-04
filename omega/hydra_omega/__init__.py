@@ -7,6 +7,7 @@ from .memory import HouseholderPadeMemory, LayerCache, SWACache, SlidingWindowAt
 from .model import Gorynych, GorynychBlock, HydraOmega, HydraOmegaBlock
 from .muon import MuonAdamW, newton_schulz_5
 from .pade import PADE_ARCHETYPES, pade_positive_kernel, pade_rational
+from .ple import PLECache, PatternLookupEmbedding
 from .ttt import count_ttt_params, restore_ttt_params, snapshot_ttt_params, ttt_adapt
 
 __all__ = [

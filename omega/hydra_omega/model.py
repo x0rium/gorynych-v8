@@ -8,6 +8,7 @@ import mlx.nn as nn
 from .config import OmegaConfig
 from .fwht import Butterfly2PadeMoE
 from .memory import HouseholderPadeMemory, LayerCache, SWACache, SlidingWindowAttention
+from .ple import PLECache, PatternLookupEmbedding
 
 
 class SharedDenseFFN(nn.Module):
@@ -60,6 +61,9 @@ class HydraOmegaBlock(nn.Module):
                 window=cfg.swa_window,
                 n_kv_heads=cfg.swa_kv_heads,
                 qk_norm=cfg.qk_norm,
+                rope_base=cfg.rope_base,
+                bsa_block_size=cfg.bsa_block_size,
+                bsa_top_blocks=cfg.bsa_top_blocks,
                 res_scale=res_scale,
             )
         else:
@@ -147,6 +151,17 @@ class HydraOmega(nn.Module):
             # Anchor injection gate: h_in = (1 - g) * h_anchor + g * h_prev (sigmoid(1.0) ~ 0.73)
             self.loop_gates = mx.ones((cfg.n_loops - 1, cfg.d_model), dtype=mx.float32)
 
+        self.ple_layer = cfg.ple_layer
+        if 0 <= cfg.ple_layer < cfg.n_layers:
+            self.ple = PatternLookupEmbedding(
+                d_model=cfg.d_model,
+                table_size=cfg.ple_table_size,
+                d_ple=cfg.ple_dim,
+                res_scale=1.0 / math.sqrt(2.0 * n_eff),
+            )
+        else:
+            self.ple = None
+
         self.ln_f = nn.RMSNorm(cfg.d_model, eps=1e-5)
         self.tie_embeddings = cfg.tie_embeddings
         if not cfg.tie_embeddings:
@@ -176,6 +191,8 @@ class HydraOmega(nn.Module):
                 caches.append(layer.memory.init_cache(batch_size, dtype=dtype))
         for layer in self._coda_layers():
             caches.append(layer.memory.init_cache(batch_size, dtype=dtype))
+        if self.ple is not None:
+            caches.append(self.ple.init_cache(batch_size))
         return caches
 
     def cache_bytes(self, batch_size: int = 1, dtype_bytes: int = 2, n_loops: int | None = None) -> int:
@@ -230,10 +247,14 @@ class HydraOmega(nn.Module):
         if self.embed_scale != 1.0:
             x = x * mx.array(self.embed_scale, dtype=x.dtype)
         new_cache = [] if cache is not None else None
+        ple_in = cache[-1] if (cache is not None and self.ple is not None) else None
+        ple_out = None
         step = 0
 
         # 1. Prelude (unlooped encoder into latent reasoning space)
         for layer in self._prelude_layers():
+            if self.ple is not None and step == self.ple_layer:
+                x, ple_out = self.ple(x, tokens, ple_in)
             c_in = cache[step] if cache is not None else None
             x, c_out = layer(x, c_in, loop_idx=0)
             if new_cache is not None:
@@ -255,6 +276,8 @@ class HydraOmega(nn.Module):
                     g = mx.array(0.73, dtype=x.dtype)
                 x = (1.0 - g) * h_anchor + g * x
             for layer in core:
+                if self.ple is not None and loop_idx == 0 and step == self.ple_layer:
+                    x, ple_out = self.ple(x, tokens, ple_in)
                 c_in = cache[step] if cache is not None else None
                 x, c_out = layer(x, c_in, loop_idx=loop_idx)
                 if new_cache is not None:
@@ -273,6 +296,8 @@ class HydraOmega(nn.Module):
         x, coda_caches = self._run_coda(x, cache, step)
         if new_cache is not None:
             new_cache.extend(coda_caches)
+            if self.ple is not None:
+                new_cache.append(ple_out)
 
         return self._project_logits(x), new_cache
 
@@ -314,7 +339,9 @@ class HydraOmega(nn.Module):
         E = self.cfg.n_experts
         K = self.cfg.top_k
         target = 1.0 / E
-        for blk in self.layers:
+        for idx, blk in enumerate(self.layers):
+            if self.ple is not None and idx == self.ple_layer:
+                x, _ = self.ple(x, tokens)
             xn1 = blk.ln1(x)
             gla_out, conv_delta, _ = blk.memory(xn1)
             mid = x + conv_delta + gla_out

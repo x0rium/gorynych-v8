@@ -253,6 +253,17 @@ def main():
     assert float(mx.max(mx.abs(m_g.layers[0].moe.routing_bias)).item()) > 0.0
     print("[TEST] Gorynych v1 DeepSeek-V3 MoE Bias Update: OK")
 
+    # Gorynych v2: PLE (Layer-2 Context-Gated Multi-Hash N-Gram Memory) + BSA (Block-Sparse Attention W=16, B=8, Top-2 over T=75!)
+    cfg_v2 = OmegaConfig(
+        vocab_size=256, d_model=256, n_layers=4, n_heads=4, key_expand=2,
+        swa_every=2, swa_window=16, swa_kv_heads=2, qk_norm=True, rope_base=1_000_000.0,
+        bsa_block_size=8, bsa_top_blocks=2,
+        ple_layer=2, ple_table_size=4096, ple_dim=64,
+        n_experts=8, moe_balance=True, shared_ffn_dim=256,
+        gated_decay=True, signed_keys=True, tie_embeddings=True,
+    )
+    test_causality_and_prefill_decode_equivalence(cfg_v2, "Gorynych v2 (PLE + BSA)", seq_len=75)
+
     # Mixed-precision BF16 + full-step @mx.compile + all fused Metal kernels
     test_bf16_compiled_training()
 

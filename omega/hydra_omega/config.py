@@ -11,9 +11,15 @@ class OmegaConfig:
     n_heads: int = 8              # head_dim = d_model // n_heads (64 at D=512; 64 or 128 at D>=1024)
     key_expand: int = 1           # #1: Asymmetric Q/K head expansion (2 -> DK=128, DV=64 = 2x memory slots!)
     swa_every: int = 0            # #3: Replace every Nth layer with O(1) Sliding Window Attention (e.g. 4 -> 3:1 hybrid)
-    swa_window: int = 512         # Fixed SWA rolling cache window W (strictly O(1) RAM at any sequence length!)
+    swa_window: int = 512         # Fixed SWA local window W (strictly O(1) RAM at any sequence length!)
     swa_kv_heads: int = 0         # v7 GQA: KV heads in SWA (0 -> MHA = n_heads; e.g. n_heads//4 = 4x smaller SWA cache!)
     qk_norm: bool = False         # v7: Per-head QK RMSNorm before RoPE in SWA (Qwen3 / Gemma-3 stability)
+    rope_base: float = 10000.0    # RoPE base theta (10000.0 legacy; 1_000_000.0 Gorynych v2 for 32K-256K BSA!)
+    bsa_block_size: int = 32      # Gorynych v2 BSA: block size B for summary-key index (1/32th of KV!)
+    bsa_top_blocks: int = 0       # Gorynych v2 BSA: 0 -> pure O(1) SWA; >0 -> retrieve Top-K global blocks beyond W!
+    ple_layer: int = -1           # Gorynych v2 PLE: layer index for Context-Gated N-Gram Memory (-1 = off; 2 = Layer 2)
+    ple_table_size: int = 262144  # PLE hash table entries (power of 2; 262144 x 128 BF16 = 64 MB in UMA!)
+    ple_dim: int = 128            # PLE embedding dimension before low-rank projection to D
     n_experts: int = 16           # Butterfly-2 Padé operators (E=16 saturates Top-2 diversity)
     top_k: int = 2                # Active operators per token
     moe_balance: bool = False     # v7: DeepSeek-V3 Aux-Loss-Free routing bias balancing (16/16 alive experts!)
@@ -71,20 +77,24 @@ class OmegaConfig:
 
     @classmethod
     def gorynych_45m(cls, vocab_size: int = 50257) -> "OmegaConfig":
-        """~45.3M Gorynych v1 (ablation-proven): D=512, 8L (6H+2GQA4:1 QK-Norm SWA W=1024), Signed Keys + DilConv + MoE-Bal, 2.69 MB O(1) RAM!"""
+        """~45.4M active (+33.5M sparse PLE) Gorynych v2: D=512, 8L (6H+2GQA4:1 QK-Norm BSA), RoPE 1M, PLE L2, MoE-Bal."""
         return cls(
             vocab_size=vocab_size, d_model=512, n_layers=8, n_heads=8, key_expand=2,
-            swa_every=4, swa_window=1024, swa_kv_heads=2, qk_norm=True,
+            swa_every=4, swa_window=512, swa_kv_heads=2, qk_norm=True,
+            rope_base=1_000_000.0, bsa_block_size=16, bsa_top_blocks=32,
+            ple_layer=2, ple_table_size=262144, ple_dim=128,
             shared_ffn_dim=1024, use_swiglu=False, moe_balance=True,
             gated_decay=True, signed_keys=True, tie_embeddings=True,
         )
 
     @classmethod
     def gorynych_125m(cls, vocab_size: int = 32768) -> "OmegaConfig":
-        """~125M Gorynych v1 RU+EN flagship: D=1024, 12L (9H+3GQA4:1 QK-Norm SWA W=2048), Signed Keys + DilConv + MoE-Bal, 8.8 MB O(1) RAM!"""
+        """~125M active (+33.5M sparse PLE) Gorynych v2 RU+EN flagship: D=1024, 12L (9H+3GQA4:1 QK-Norm BSA), 32K-128K ctx!"""
         return cls(
             vocab_size=vocab_size, d_model=1024, n_layers=12, n_heads=16, key_expand=1,
-            swa_every=4, swa_window=2048, swa_kv_heads=4, qk_norm=True,
+            swa_every=4, swa_window=1024, swa_kv_heads=4, qk_norm=True,
+            rope_base=1_000_000.0, bsa_block_size=16, bsa_top_blocks=64,
+            ple_layer=2, ple_table_size=262144, ple_dim=128,
             shared_ffn_dim=1280, use_swiglu=False, moe_balance=True,
             gated_decay=True, signed_keys=True, tie_embeddings=True,
         )

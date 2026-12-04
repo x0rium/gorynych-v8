@@ -11,6 +11,23 @@ import tiktoken
 
 from hydra_omega import HydraOmega, OmegaConfig
 from hydra_omega.memory import LayerCache, SWACache
+from hydra_omega.ple import PLECache
+
+
+def _cache_arrays(cache) -> list[mx.array]:
+    arrs = []
+    for c in cache:
+        if isinstance(c, SWACache):
+            arrs.extend([c.k, c.v])
+            if c.k_sum is not None:
+                arrs.append(c.k_sum)
+            if c.k_sem_tail is not None:
+                arrs.append(c.k_sem_tail)
+        elif isinstance(c, PLECache):
+            arrs.append(c.prev_toks)
+        else:
+            arrs.extend([c.ring, c.S])
+    return arrs
 
 
 def sample_top_p(logits: mx.array, temperature: float = 0.8, top_p: float = 0.9, seen_ids: list[int] | None = None, rep_penalty: float = 1.08) -> int:
@@ -60,11 +77,11 @@ def stream_generate(
     x = mx.array([prompt_ids], dtype=mx.int32)
     logits, cache = model(x, cache, n_loops=n_loops)
     next_logits = logits[0, -1, :]
-    mx.eval(next_logits, [c.k if isinstance(c, SWACache) else c.ring for c in cache], [c.v if isinstance(c, SWACache) else c.S for c in cache])
+    mx.eval(next_logits, _cache_arrays(cache))
 
-    # Only @mx.compile when no SWA cache is still growing (< window); SWA rolling step runs directly in Metal SDPA!
-    has_swa = any(isinstance(c, SWACache) for c in cache)
-    if not has_swa:
+    # Only @mx.compile pure LayerCache models; SWA/BSA/PLE rolling steps run directly in Metal!
+    has_dynamic = any(isinstance(c, (SWACache, PLECache)) for c in cache)
+    if not has_dynamic:
         rings = [c.ring for c in cache]
         states = [c.S for c in cache]
 
@@ -88,13 +105,13 @@ def stream_generate(
         if print_stream:
             sys.stdout.write(enc.decode([tok]))
             sys.stdout.flush()
-        if not has_swa:
+        if not has_dynamic:
             next_logits, rings, states = decode_step(mx.array([[tok]], dtype=mx.int32), rings, states)
             mx.eval(next_logits, rings, states)
         else:
             lg, cache = model(mx.array([[tok]], dtype=mx.int32), cache, n_loops=n_loops)
             next_logits = lg[0, -1, :]
-            mx.eval(next_logits, [c.k if isinstance(c, SWACache) else c.ring for c in cache], [c.v if isinstance(c, SWACache) else c.S for c in cache])
+            mx.eval(next_logits, _cache_arrays(cache))
 
     dt = max(1e-6, time.perf_counter() - t0)
     tps = len(generated) / dt

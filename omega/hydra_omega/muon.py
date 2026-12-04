@@ -39,7 +39,7 @@ def _is_muon_param(path: str, param: mx.array) -> bool:
     if param.ndim != 2:
         return False
     excluded = (
-        "tok_emb", "lm_head", "router", "w_beta", "w_alpha",
+        "tok_emb", "lm_head", "router", "w_beta", "w_alpha", "ple.table",
         "s1", "s2", "s3", "s4", "s5", "diags", "conv_w", "q_conv", "k_conv", "v_conv", "loop_gates", "routing_bias",
     )
     for key in excluded:
@@ -53,7 +53,7 @@ def _no_weight_decay(path: str, param: mx.array) -> bool:
     if param.ndim < 2:
         return True
     no_wd_keys = (
-        "bias", "ln1", "ln2", "ln_f", "q_norm", "k_norm", "o_norm",
+        "bias", "ln1", "ln2", "ln_f", "q_norm", "k_norm", "o_norm", "h_norm", "ple.table",
         "pade", "gla_pade_c", "conv_w", "q_conv", "k_conv", "v_conv",
         "s1", "s2", "s3", "s4", "s5", "decay_logits", "imp_res_logits", "loop_gates",
     )
