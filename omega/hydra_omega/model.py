@@ -1,4 +1,5 @@
-"""HYDRA-Omega v6 Block and Language Model (Signed Orthogonal Padé Keys + O(1) SWA Hybrid)."""
+"""Gorynych (HYDRA-Omega v7) Block and Language Model:
+Signed Orthogonal Householder Padé-Delta + GQA QK-Norm O(1) SWA + Balanced Butterfly-2 Padé MoE + SwiGLU."""
 
 import math
 import mlx.core as mx
@@ -10,18 +11,33 @@ from .memory import HouseholderPadeMemory, LayerCache, SWACache, SlidingWindowAt
 
 
 class SharedDenseFFN(nn.Module):
-    """Compact dense SiLU FFN anchor (2D weights optimized by Muon)."""
+    """Compact dense FFN anchor (SiLU or v7 param-matched SwiGLU, 2D weights optimized by Muon)."""
 
-    def __init__(self, d_model: int, hidden_dim: int, res_scale: float = 1.0):
+    def __init__(self, d_model: int, hidden_dim: int, res_scale: float = 1.0, use_swiglu: bool = False):
         super().__init__()
-        self.w1 = nn.Linear(d_model, hidden_dim, bias=False)
-        self.w2 = nn.Linear(hidden_dim, d_model, bias=False)
-        s1 = 1.0 / math.sqrt(d_model)
-        s2 = (1.0 / math.sqrt(hidden_dim * 4)) * res_scale
-        self.w1.weight = mx.random.uniform(-s1, s1, shape=(hidden_dim, d_model))
-        self.w2.weight = mx.random.uniform(-s2, s2, shape=(d_model, hidden_dim))
+        self.use_swiglu = use_swiglu
+        if use_swiglu:
+            # Param-matched SwiGLU: 3 * D * h_g ~ 2 * D * hidden_dim
+            h_g = max(64, ((int(round(hidden_dim * 2.0 / 3.0)) + 31) // 64) * 64)
+            self.w1 = nn.Linear(d_model, h_g, bias=False)
+            self.w3 = nn.Linear(d_model, h_g, bias=False)
+            self.w2 = nn.Linear(h_g, d_model, bias=False)
+            s1 = 1.0 / math.sqrt(d_model)
+            s2 = (1.0 / math.sqrt(h_g * 4)) * res_scale
+            self.w1.weight = mx.random.uniform(-s1, s1, shape=(h_g, d_model))
+            self.w3.weight = mx.random.uniform(-s1, s1, shape=(h_g, d_model))
+            self.w2.weight = mx.random.uniform(-s2, s2, shape=(d_model, h_g))
+        else:
+            self.w1 = nn.Linear(d_model, hidden_dim, bias=False)
+            self.w2 = nn.Linear(hidden_dim, d_model, bias=False)
+            s1 = 1.0 / math.sqrt(d_model)
+            s2 = (1.0 / math.sqrt(hidden_dim * 4)) * res_scale
+            self.w1.weight = mx.random.uniform(-s1, s1, shape=(hidden_dim, d_model))
+            self.w2.weight = mx.random.uniform(-s2, s2, shape=(d_model, hidden_dim))
 
     def __call__(self, x: mx.array) -> mx.array:
+        if self.use_swiglu:
+            return self.w2(nn.silu(self.w1(x)) * self.w3(x))
         return self.w2(nn.silu(self.w1(x)))
 
 
@@ -42,6 +58,8 @@ class HydraOmegaBlock(nn.Module):
                 d_model=cfg.d_model,
                 n_heads=cfg.n_heads,
                 window=cfg.swa_window,
+                n_kv_heads=cfg.swa_kv_heads,
+                qk_norm=cfg.qk_norm,
                 res_scale=res_scale,
             )
         else:
@@ -51,8 +69,10 @@ class HydraOmegaBlock(nn.Module):
                 key_expand=cfg.key_expand,
                 chunk_size=cfg.chunk_size,
                 householder=cfg.householder,
+                beta_bias=cfg.beta_bias,
                 gla_pade=cfg.gla_pade,
                 signed_keys=cfg.signed_keys,
+                qkv_shortconv=cfg.qkv_shortconv,
                 multiscale_decay=cfg.multiscale_decay,
                 gated_decay=cfg.gated_decay,
                 head_norm=cfg.head_norm,
@@ -70,9 +90,10 @@ class HydraOmegaBlock(nn.Module):
             diverse_init=cfg.diverse_pade_init,
             res_scale=res_scale,
             n_pade_banks=n_pade_banks,
+            moe_balance=cfg.moe_balance,
         )
         self.shared_ffn = (
-            SharedDenseFFN(cfg.d_model, cfg.shared_ffn_dim, res_scale=res_scale)
+            SharedDenseFFN(cfg.d_model, cfg.shared_ffn_dim, res_scale=res_scale, use_swiglu=cfg.use_swiglu)
             if cfg.shared_ffn_dim > 0
             else None
         )
@@ -106,7 +127,12 @@ class HydraOmega(nn.Module):
         self.cfg = cfg
         n_eff = cfg.n_effective_layers
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
-        self.tok_emb.weight = mx.random.uniform(-0.04, 0.04, shape=(cfg.vocab_size, cfg.d_model))
+        if cfg.embed_scale:
+            # Gemma-style tied embedding scaling: std=0.02 keeps logits clean while x = E*sqrt(D) balances Layer 0!
+            self.tok_emb.weight = mx.random.uniform(-0.035, 0.035, shape=(cfg.vocab_size, cfg.d_model))
+        else:
+            self.tok_emb.weight = mx.random.uniform(-0.04, 0.04, shape=(cfg.vocab_size, cfg.d_model))
+        self.embed_scale = math.sqrt(cfg.d_model) if cfg.embed_scale else 1.0
 
         # Partition physical layers into [Prelude | Looped Core | Coda]
         core_banks = cfg.n_loops if (cfg.loop_specific_pade and cfg.n_loops > 1) else 1
@@ -156,9 +182,13 @@ class HydraOmega(nn.Module):
         """Exact maximum O(1) cache bytes at ANY sequence length (including SWA rolling window!)."""
         K = self.cfg.n_loops if n_loops is None else n_loops
         total = 0
-        ring_b = (max(self.cfg.conv_taps) + 1) * self.cfg.d_model * dtype_bytes
+        if self.cfg.qkv_shortconv:
+            ring_b = 3 * (2 * self.cfg.n_heads * self.cfg.key_dim + self.cfg.d_model) * dtype_bytes
+        else:
+            ring_b = (max(self.cfg.conv_taps) + 1) * self.cfg.d_model * dtype_bytes
         s_b = self.cfg.n_heads * self.cfg.key_dim * self.cfg.head_dim * 4  # S kept in fp32
-        swa_b = 2 * self.cfg.swa_window * self.cfg.d_model * dtype_bytes
+        kv_h = self.cfg.swa_kv_heads if self.cfg.swa_kv_heads > 0 else self.cfg.n_heads
+        swa_b = 2 * self.cfg.swa_window * kv_h * self.cfg.head_dim * dtype_bytes
 
         def layer_bytes(layer: HydraOmegaBlock) -> int:
             return swa_b if layer.use_swa else (ring_b + s_b)
@@ -197,6 +227,8 @@ class HydraOmega(nn.Module):
         """tokens: [B, T] int32 -> (logits [B, T, V], new_cache) or (list[logits_k], new_cache)."""
         K = self.cfg.n_loops if n_loops is None else n_loops
         x = self.tok_emb(tokens)
+        if self.embed_scale != 1.0:
+            x = x * mx.array(self.embed_scale, dtype=x.dtype)
         new_cache = [] if cache is not None else None
         step = 0
 
@@ -267,3 +299,39 @@ class HydraOmega(nn.Module):
             logits, cache = self(mx.array([[tok]], dtype=mx.int32), cache, n_loops=n_loops)
             next_logits = logits[0, -1, :]
         return out
+
+    def update_moe_biases(self, tokens: mx.array, gamma: float = 0.01) -> None:
+        """DeepSeek-V3 Aux-Loss-Free Load Balancing update (call every ~16 steps on 1-2 sequences).
+
+        Measures empirical expert selection load per layer and shifts `routing_bias` by
+        `-gamma * sign(load_e - 1/E)` without touching LM cross-entropy gradients!
+        """
+        if not self.cfg.moe_balance:
+            return
+        x = self.tok_emb(tokens)
+        if self.embed_scale != 1.0:
+            x = x * mx.array(self.embed_scale, dtype=x.dtype)
+        E = self.cfg.n_experts
+        K = self.cfg.top_k
+        target = 1.0 / E
+        for blk in self.layers:
+            xn1 = blk.ln1(x)
+            gla_out, conv_delta, _ = blk.memory(xn1)
+            mid = x + conv_delta + gla_out
+            xm = blk.ln2(mid)
+            scores = blk.moe.router(xm).astype(mx.float32)
+            sel = scores + blk.moe.routing_bias
+            top_idx = mx.argpartition(-sel, kth=K - 1, axis=-1)[..., :K]
+            # Vectorized one-hot expert load count on GPU (zero host sync per layer!)
+            oh = mx.equal(top_idx[..., None], mx.arange(E, dtype=top_idx.dtype))
+            load = mx.mean(oh.astype(mx.float32), axis=(0, 1, 2))  # sums to 1.0
+            delta = mx.where(load > target, -gamma, mx.where(load < target, gamma, 0.0))
+            blk.moe.routing_bias = mx.clip(blk.moe.routing_bias + delta, -4.0, 4.0)
+            x = mid + blk.moe(xm)
+            if blk.shared_ffn is not None:
+                x = x + blk.shared_ffn(xm)
+        mx.eval([blk.moe.routing_bias for blk in self.layers])
+
+
+GorynychBlock = HydraOmegaBlock
+Gorynych = HydraOmega

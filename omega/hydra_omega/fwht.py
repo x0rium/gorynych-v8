@@ -40,6 +40,7 @@ class Butterfly2PadeMoE(nn.Module):
         diverse_init: bool = True,
         res_scale: float = 1.0,
         n_pade_banks: int = 1,
+        moe_balance: bool = False,
     ):
         super().__init__()
         assert d_model % n_groups == 0
@@ -49,12 +50,17 @@ class Butterfly2PadeMoE(nn.Module):
         self.n_groups = n_groups
         self.group_size = d_model // n_groups
         self.n_pade_banks = n_pade_banks
+        self.moe_balance = moe_balance
 
         # Router: [E, D]
         self.router = nn.Linear(d_model, n_experts, bias=False)
         self.router.weight = mx.random.uniform(
             -0.4 / math.sqrt(d_model), 0.4 / math.sqrt(d_model), shape=(n_experts, d_model)
         )
+        if moe_balance:
+            # DeepSeek-V3 Aux-Loss-Free routing bias (selection only, NEVER backpropagated!)
+            self.routing_bias = mx.zeros((n_experts,), dtype=mx.float32)
+            self.freeze(keys=["routing_bias"], recurse=False)
 
         # 5 isometric/residual diagonals per expert: [E, 5, D] = (s1, s4, s2, s5, s3)
         self.s1 = _rademacher_diag((n_experts, d_model))
@@ -79,9 +85,10 @@ class Butterfly2PadeMoE(nn.Module):
 
         pade_bank = self.pade[min(loop_idx, self.n_pade_banks - 1)] if self.n_pade_banks > 1 else self.pade
 
-        # Top-K routing
+        # Top-K routing (DeepSeek-V3 bias affects selection ONLY; combination weights use pure unbiased scores!)
         scores = self.router(x)                                                   # [B, T, E]
-        top_idx = mx.stop_gradient(mx.argpartition(-scores, kth=K - 1, axis=-1)[..., :K])  # [B, T, K]
+        sel_scores = scores + mx.stop_gradient(self.routing_bias.astype(scores.dtype)) if self.moe_balance else scores
+        top_idx = mx.stop_gradient(mx.argpartition(-sel_scores, kth=K - 1, axis=-1)[..., :K])  # [B, T, K]
         top_scores = mx.take_along_axis(scores, top_idx, axis=-1)                 # [B, T, K]
         top_w = mx.softmax(top_scores, axis=-1)                                   # [B, T, K]
 

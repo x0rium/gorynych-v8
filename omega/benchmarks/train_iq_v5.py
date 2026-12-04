@@ -227,6 +227,8 @@ def train_model(
         lr = peak_lr * (st / warm) if st < warm else peak_lr * (0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * (st - warm) / max(1, steps - warm))))
         loss = step_fn(mx.array(seqs[:, :-1]), mx.array(seqs[:, 1:]), mx.array(lr, dtype=mx.float32))
         mx.eval(loss, state)
+        if cfg.moe_balance and (st % 16 == 0):
+            model.update_moe_biases(mx.array(seqs[:1, :-1], dtype=mx.int32), gamma=0.01)
         lv = float(loss.item())
         ema = lv if ema is None else (0.95 * ema + 0.05 * lv)
 
@@ -272,7 +274,8 @@ def main():
     ap.add_argument("--lr", type=float, default=2.5e-3)
     ap.add_argument("--iq-limit", type=int, default=400)
     ap.add_argument("--tag-suffix", type=str, default="", help="Optional suffix for checkpoint filename")
-    ap.add_argument("--signed-keys", action="store_true", help="v6: Full signed S^{DK-1} orthogonal Padé keys (fixes 0.90 key collapse!)")
+    ap.add_argument("--signed-keys", action="store_true", help="v6: Full signed S^{DK-1} orthogonal Padé keys")
+    ap.add_argument("--gorynych", action="store_true", help="Gorynych v1 (v7): ALL 6 math upgrades (GQA+QK-Norm+ShortConv+Gate+SwiGLU+MoE-Bal+EmbedScale)")
     ap.add_argument("--retrieval-prob", type=float, default=0.0, help="Prob per seq of splicing 2 disjoint long-range recall pairs (> W_swa)")
     ap.add_argument("--niah", action="store_true", help="Run zero-shot Needle-in-a-Haystack 512..8K after IQ suite")
     ap.add_argument("--models", type=str, default="v5,v5loop", help="Comma-separated: v5, v5loop")
@@ -283,17 +286,21 @@ def main():
     V = enc.n_vocab
     selected = set(args.models.split(","))
     suf = f"_{args.tag_suffix}" if args.tag_suffix else ""
-    ver = "v6" if args.signed_keys else "v5"
+    ver = "gorynych_v1" if args.gorynych else ("v6" if args.signed_keys else "v5")
 
     if "v5" in selected:
-        cfg_v5 = OmegaConfig(
-            vocab_size=V, d_model=512, n_layers=8, n_heads=8,
-            key_expand=2, swa_every=4, swa_window=args.swa_window,
-            shared_ffn_dim=1024, gated_decay=True, signed_keys=args.signed_keys, tie_embeddings=True,
-        )
+        if args.gorynych:
+            cfg_v5 = OmegaConfig.gorynych_45m(vocab_size=V)
+            cfg_v5.swa_window = args.swa_window
+        else:
+            cfg_v5 = OmegaConfig(
+                vocab_size=V, d_model=512, n_layers=8, n_heads=8,
+                key_expand=2, swa_every=4, swa_window=args.swa_window,
+                shared_ffn_dim=1024, gated_decay=True, signed_keys=args.signed_keys, tie_embeddings=True,
+            )
         rtag = f", ret={int(args.retrieval_prob*100)}%" if args.retrieval_prob > 0 else ""
-        lbl = f"HYDRA-{ver} 8L (46M, T={args.seq_len}, W={args.swa_window}{rtag})"
-        train_model(f"hydra_{ver}_46m{suf}", lbl, cfg_v5, tr, va, enc, args.steps, args.batch, args.seq_len, args.lr, False, ckpt_dir, args.iq_limit, args.niah, args.retrieval_prob)
+        lbl = f"{ver.upper()} 8L (T={args.seq_len}, W={args.swa_window}{rtag})"
+        train_model(f"{ver}_46m{suf}", lbl, cfg_v5, tr, va, enc, args.steps, args.batch, args.seq_len, args.lr, False, ckpt_dir, args.iq_limit, args.niah, args.retrieval_prob)
 
     if "v5loop" in selected:
         # Prelude 2L -> Core 4L (3x KeyExp2 + 1x SWA) x K=2 -> Coda 2L = 12 effective layers, EXACT SAME 46M params!

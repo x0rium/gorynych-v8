@@ -186,3 +186,19 @@ Trained on **`16.4M` tokens** (`4,000` steps × `B=8` × `T=512`, `FineWeb-Edu`,
 - **Zero-Shot `8K` Extrapolation (`FineWeb-Edu`):** `T=512: ppl 36.45` → `T=1K: 35.24` → `T=4K: 36.46` → **`T=8K: ppl 32.39`** (drops another `-2.85 ppl` at `8×` training length!).
 - **Streaming Decode & NIAH:** **`386–390 tok/s`** out of **`8.83 MB`** O(1) cache; **`100.0%` NIAH @ `512` (`+9.19 nats`)**, **`+12.09 nats` @ `2K (90%)` (`178,000×` lift)** and **`+10.11 nats` @ `4K (90%)`** inside `W_swa=512`.
 - **Headline:** After ONLY **`128M` tokens (`95 min` on a single Apple M5 Max — `312×` less data than GPT-2 124M, `2,340×` less than Pythia-160M!)**, `HYDRA-Ω v6 128M` **beats `GPT-2 124M` AND `Pythia-160M` on both `HellaSwag` (`34.4%` vs `31.1% / 30.2%`) and `ARC-Challenge` (`25.0%` vs `22.7% / 24.1%`)**, beats **`Pythia-70M` on `ARC-Easy` (`39.6%` vs `37.4%`)**, matches `Pythia-70M` on `PIQA` (`59.0%` vs `59.8%`), and slashed `LAMBADA` perplexity **`4.8×`** (`1058 → 220.5`) while using **`174×` less KV RAM @ 64K**.
+
+### Showdown 11: **«Горыныч v1» (`Gorynych` / v7)** — Controlled 1-by-1 Mathematical Ablation (`46M`, FineWeb-Edu `T=1024`)
+
+Internal X-ray of `128M v6` revealed MoE router collapse (`5–7/16` alive, `topE=50%`), `w_alpha.bias` weight decay, and `68%` cache spent on MHA SWA. Isolated 1-by-1 ablations on identical FineWeb-Edu batches separated pure winners from falsified ideas:
+
+| Variant (`D=512, 8L`, `T=1024`) | Params | O(1) RAM | `Val@1K` (`ppl`) | Train `tok/s` | Verdict |
+|---|---:|---:|---:|---:|---|
+| `0: Base v6` (`MHA W=512`, `SiLU`) | `46.13M` | `3.69 MB` | `5.4794` (`239.70`) | `52.1k` | Baseline |
+| **`3: + QK-Norm` (in SWA)** | `46.13M` | `3.69 MB` | **`5.4747` (`238.58`)** | `51.6k` | ✅ **Keep** (`-1.12 ppl` free!) |
+| **`4: + GQA 4:1` (`kv=2, W=1024`)** | **`45.34M`** | **`2.69 MB` (`-27%`!)** | **`5.4793` (`239.67`)** | **`52.6k`** | ✅ **Keep** (`2×` longer SWA, `-27%` RAM, faster!) |
+| **`1: + DeepSeek-V3 MoE-Bal`** | `46.13M` | `3.69 MB` | `5.4810` (`240.09`) | `51.0k` | ✅ **Keep** (`16/16` alive experts, `ent=0.97`!) |
+| `2: + SwiGLU` (param-matched) | `46.39M` | `3.69 MB` | `5.5100` (`247.14`) | `49.9k` | ❌ **Rejected** (`+0.031` nats worse; shrinks FFN parallel to Butterfly MoE) |
+| `C: + head_norm + output_gate` | `47.18M` | `2.69 MB` | `+0.100` nats worse | `48.9k` | ❌ **Rejected** at `HD=64` |
+| `Full v7 w/ embed_scale + ShortConv` | `47.22M` | `2.59 MB` | `+0.038` nats worse | `42.2k` | ❌ **Rejected** (`DilConv` Metal kernel beats unfused `ShortConv`; tied `embed_scale` adds `z_self` shock) |
+
+- **Canonical «Горыныч v1» (`GorynychConfig`):** `Fused Metal DilConv {0..32} + Signed Orthogonal Householder Padé-Delta + GQA 4:1 QK-Norm O(1) SWA (W=1024 @ 45M / W=2048 @ 125M) + DeepSeek-V3 Balanced Butterfly-2 Padé MoE || SiLU FFN + MuonAdamW (Zero WD on 1D/biases/norms/Padé)`. All 16 invariants pass (`Causal=0.00e+00`, `WY==Decode=2.0e-07`).

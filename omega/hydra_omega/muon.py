@@ -38,11 +38,31 @@ def _is_muon_param(path: str, param: mx.array) -> bool:
     """Route internal 2D projection matrices to Muon; embeddings, head, router, Padé, diagonals, 1D -> AdamW."""
     if param.ndim != 2:
         return False
-    excluded = ("tok_emb", "lm_head", "router", "w_beta", "w_alpha", "s1", "s2", "s3", "s4", "s5", "diags", "conv_w", "loop_gates")
+    excluded = (
+        "tok_emb", "lm_head", "router", "w_beta", "w_alpha",
+        "s1", "s2", "s3", "s4", "s5", "diags", "conv_w", "q_conv", "k_conv", "v_conv", "loop_gates", "routing_bias",
+    )
     for key in excluded:
         if key in path:
             return False
     return min(param.shape) >= 16
+
+
+def _no_weight_decay(path: str, param: mx.array) -> bool:
+    """Zero weight decay on 1D params, norms, biases (crucially w_alpha.bias!), Padé curves, conv taps & diagonals."""
+    if param.ndim < 2:
+        return True
+    no_wd_keys = (
+        "bias", "ln1", "ln2", "ln_f", "q_norm", "k_norm", "o_norm",
+        "pade", "gla_pade_c", "conv_w", "q_conv", "k_conv", "v_conv",
+        "s1", "s2", "s3", "s4", "s5", "decay_logits", "imp_res_logits", "loop_gates",
+    )
+    return any(k in path for k in no_wd_keys)
+
+
+def _is_butterfly_diag(path: str) -> bool:
+    parts = path.split(".")
+    return len(parts) > 0 and parts[-1] in ("s1", "s2", "s3", "s4", "s5")
 
 
 class MuonAdamW:
@@ -60,6 +80,7 @@ class MuonAdamW:
         betas: tuple[float, float] = (0.9, 0.999),
         eps: float = 1e-8,
         grad_clip: float = 1.0,
+        diag_lr_scale: float = 2.5,
     ):
         self.lr = lr
         self.weight_decay = weight_decay
@@ -67,9 +88,12 @@ class MuonAdamW:
         self.beta1, self.beta2 = betas
         self.eps = eps
         self.grad_clip = grad_clip
+        self.diag_lr_scale = diag_lr_scale
 
         flat_params = tree_flatten(model.trainable_parameters())
         self.use_muon: dict[str, bool] = {}
+        self.no_wd: dict[str, bool] = {}
+        self.lr_mult: dict[str, float] = {}
         self.m1: dict[str, mx.array] = {}
         self.m2: dict[str, mx.array] = {}
         self.master: dict[str, mx.array] = {}
@@ -78,6 +102,8 @@ class MuonAdamW:
         for path, p in flat_params:
             is_m = _is_muon_param(path, p)
             self.use_muon[path] = is_m
+            self.no_wd[path] = _no_weight_decay(path, p)
+            self.lr_mult[path] = self.diag_lr_scale if _is_butterfly_diag(path) else 1.0
             if p.dtype == mx.bfloat16:
                 self.master[path] = p.astype(mx.float32)
             if is_m:
@@ -147,13 +173,15 @@ class MuonAdamW:
                 self.m2[path] = m2
                 m1_hat = m1 / bc1
                 m2_hat = m2 / bc2
+                step_lr = cur_lr * self.lr_mult[path]
+                wd = 0.0 if self.no_wd[path] else self.weight_decay
                 if path in self.master:
                     p_f = self.master[path]
-                    p_f = p_f - cur_lr * (m1_hat / (mx.sqrt(m2_hat) + self.eps) + self.weight_decay * p_f)
+                    p_f = p_f - step_lr * (m1_hat / (mx.sqrt(m2_hat) + self.eps) + wd * p_f)
                     self.master[path] = p_f
                     p_new = p_f.astype(p.dtype)
                 else:
-                    p_new = p - cur_lr * (m1_hat / (mx.sqrt(m2_hat) + self.eps) + self.weight_decay * p)
+                    p_new = p - step_lr * (m1_hat / (mx.sqrt(m2_hat) + self.eps) + wd * p)
 
             updated.append((path, p_new))
 

@@ -37,34 +37,51 @@ class SWACache:
 
 
 class SlidingWindowAttention(nn.Module):
-    """Strict O(1) Causal Sliding Window Attention (fixed window W, exact Prefill == Decode).
+    """Strict O(1) Causal Sliding Window Attention with GQA & QK-Norm (exact Prefill == Decode).
 
     Because every query only attends to relative distances 0 .. W-1, RoPE NEVER sees
     out-of-distribution distances even when extrapolating 16x+ beyond training length!
+    With GQA 4:1 (e.g. 16 Q, 4 KV), SWA cache shrinks 4x -> W=2048 fits in the same L2 RAM as W=512!
     """
 
-    def __init__(self, d_model: int, n_heads: int, window: int = 512, res_scale: float = 1.0):
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        window: int = 512,
+        n_kv_heads: int = 0,
+        qk_norm: bool = False,
+        res_scale: float = 1.0,
+    ):
         super().__init__()
         self.d_model = d_model
         self.n_heads = n_heads
+        self.n_kv_heads = n_kv_heads if n_kv_heads > 0 else n_heads
+        assert n_heads % self.n_kv_heads == 0, f"n_heads ({n_heads}) must be divisible by n_kv_heads ({self.n_kv_heads})"
         self.head_dim = d_model // n_heads
+        self.kv_dim = self.n_kv_heads * self.head_dim
         self.window = window
+        self.qk_norm = qk_norm
         self.scale = 1.0 / math.sqrt(self.head_dim)
 
         s_d = 0.6 / math.sqrt(d_model)
         self.wq = nn.Linear(d_model, d_model, bias=False)
-        self.wk = nn.Linear(d_model, d_model, bias=False)
-        self.wv = nn.Linear(d_model, d_model, bias=False)
+        self.wk = nn.Linear(d_model, self.kv_dim, bias=False)
+        self.wv = nn.Linear(d_model, self.kv_dim, bias=False)
         self.wo = nn.Linear(d_model, d_model, bias=False)
-        for proj in (self.wq, self.wk, self.wv):
-            proj.weight = mx.random.uniform(-s_d, s_d, shape=(d_model, d_model))
+        self.wq.weight = mx.random.uniform(-s_d, s_d, shape=(d_model, d_model))
+        self.wk.weight = mx.random.uniform(-s_d, s_d, shape=(self.kv_dim, d_model))
+        self.wv.weight = mx.random.uniform(-s_d, s_d, shape=(self.kv_dim, d_model))
         self.wo.weight = mx.random.uniform(-s_d * res_scale, s_d * res_scale, shape=(d_model, d_model))
+        if qk_norm:
+            self.q_norm = nn.RMSNorm(self.head_dim, eps=1e-5)
+            self.k_norm = nn.RMSNorm(self.head_dim, eps=1e-5)
         self.rope = nn.RoPE(self.head_dim, traditional=False)
 
     def init_cache(self, batch_size: int, dtype=mx.float32) -> SWACache:
         return SWACache(
-            k=mx.zeros((batch_size, self.n_heads, 0, self.head_dim), dtype=dtype),
-            v=mx.zeros((batch_size, self.n_heads, 0, self.head_dim), dtype=dtype),
+            k=mx.zeros((batch_size, self.n_kv_heads, 0, self.head_dim), dtype=dtype),
+            v=mx.zeros((batch_size, self.n_kv_heads, 0, self.head_dim), dtype=dtype),
             pos=0,
         )
 
@@ -75,11 +92,15 @@ class SlidingWindowAttention(nn.Module):
         loop_idx: int = 0,
     ) -> tuple[mx.array, mx.array, SWACache | None]:
         B, T, D = xn1.shape
-        H, HD, W = self.n_heads, self.head_dim, self.window
+        H, H_kv, HD, W = self.n_heads, self.n_kv_heads, self.head_dim, self.window
 
         q = self.wq(xn1).reshape(B, T, H, HD).transpose(0, 2, 1, 3)
-        k = self.wk(xn1).reshape(B, T, H, HD).transpose(0, 2, 1, 3)
-        v = self.wv(xn1).reshape(B, T, H, HD).transpose(0, 2, 1, 3)
+        k = self.wk(xn1).reshape(B, T, H_kv, HD).transpose(0, 2, 1, 3)
+        v = self.wv(xn1).reshape(B, T, H_kv, HD).transpose(0, 2, 1, 3)
+
+        if self.qk_norm:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
 
         offset = cache.pos if cache is not None else 0
         q = self.rope(q, offset=offset)
@@ -160,8 +181,10 @@ class HouseholderPadeMemory(nn.Module):
         key_expand: int = 1,
         chunk_size: int = 32,
         householder: bool = True,
+        beta_bias: float = -0.5,
         gla_pade: bool = True,
         signed_keys: bool = False,
+        qkv_shortconv: bool = False,
         multiscale_decay: bool = True,
         gated_decay: bool = False,
         head_norm: bool = False,
@@ -182,19 +205,31 @@ class HouseholderPadeMemory(nn.Module):
         self.beta_scale = 2.0 if householder else 1.0
         self.gla_pade = gla_pade
         self.signed_keys = signed_keys
+        self.qkv_shortconv = qkv_shortconv
         self.gated_decay = gated_decay
         self.head_norm = head_norm
         self.output_gate = output_gate
         self.conv_taps = conv_taps
-        self.ring_size = max(conv_taps) + 1
+        self.ring_size = 3 if qkv_shortconv else (max(conv_taps) + 1)
         self.n_pade_banks = n_pade_banks
 
-        # Multi-tap causal DilConv weights: [n_taps, D]
-        conv_rows = []
-        for k in range(len(conv_taps)):
-            sc = 0.30 / math.sqrt(k + 1)
-            conv_rows.append(mx.random.uniform(-sc, sc, shape=(d_model,)))
-        self.conv_w = mx.stack(conv_rows, axis=0)
+        if qkv_shortconv:
+            # v7 (Gorynych): Dedicated 4-tap causal ShortConv on Q, K, V after projections
+            # Enables learned high-pass key de-anisotropy (u - u = 0) & 1-layer induction heads!
+            def _init_sc(dim: int) -> mx.array:
+                t0 = mx.ones((1, dim), dtype=mx.float32)
+                t123 = mx.random.uniform(-0.05, 0.05, shape=(3, dim))
+                return mx.concatenate([t0, t123], axis=0)
+            self.q_conv = _init_sc(self.qk_total_dim)
+            self.k_conv = _init_sc(self.qk_total_dim)
+            self.v_conv = _init_sc(d_model)
+        else:
+            # Multi-tap causal DilConv weights: [n_taps, D]
+            conv_rows = []
+            for k in range(len(conv_taps)):
+                sc = 0.30 / math.sqrt(k + 1)
+                conv_rows.append(mx.random.uniform(-sc, sc, shape=(d_model,)))
+            self.conv_w = mx.stack(conv_rows, axis=0)
 
         # Isometric Q, K (D -> H*DK), V, O (D -> D) projections (updated by Muon!)
         s_d = 0.6 / math.sqrt(d_model)
@@ -229,7 +264,7 @@ class HouseholderPadeMemory(nn.Module):
         # Data-dependent write / reflection gate beta_{t,h}
         self.w_beta = nn.Linear(d_model, n_heads, bias=True)
         self.w_beta.weight = mx.random.uniform(-0.25 / math.sqrt(d_model), 0.25 / math.sqrt(d_model), shape=(n_heads, d_model))
-        self.w_beta.bias = mx.full((n_heads,), -0.5 if householder else -1.0, dtype=mx.float32)
+        self.w_beta.bias = mx.full((n_heads,), beta_bias if householder else -1.0, dtype=mx.float32)
 
         # Optional v4 per-head RMSNorm & SiLU output gate
         if head_norm:
@@ -440,11 +475,38 @@ class HouseholderPadeMemory(nn.Module):
         return c_out, S_new
 
     def init_cache(self, batch_size: int, dtype=mx.float32) -> LayerCache:
+        ring_w = (2 * self.qk_total_dim + self.d_model) if self.qkv_shortconv else self.d_model
         return LayerCache(
-            ring=mx.zeros((batch_size, self.ring_size, self.d_model), dtype=dtype),
+            ring=mx.zeros((batch_size, self.ring_size, ring_w), dtype=dtype),
             S=mx.zeros((batch_size, self.n_heads, self.key_dim, self.head_dim), dtype=mx.float32),
             pos=0,
         )
+
+    def _apply_qkv_shortconv(
+        self,
+        q_lin: mx.array,
+        k_lin: mx.array,
+        v_lin: mx.array,
+        cache: LayerCache | None = None,
+    ) -> tuple[mx.array, mx.array, mx.array, mx.array | None]:
+        """Exact causal 4-tap depthwise ShortConv on [Q, K, V] with bit-exact O(1) streaming ring."""
+        T = q_lin.shape[1]
+        qk = self.qk_total_dim
+        qkv = mx.concatenate([q_lin, k_lin, v_lin], axis=-1)
+        w = mx.concatenate([self.q_conv, self.k_conv, self.v_conv], axis=-1).astype(qkv.dtype)
+        if cache is None:
+            hist = mx.pad(qkv, [(0, 0), (3, 0), (0, 0)])
+            new_ring = None
+        else:
+            hist = mx.concatenate([cache.ring.astype(qkv.dtype), qkv], axis=1)
+            new_ring = hist[:, -3:, :]
+        out = (
+            hist[:, 3 : 3 + T] * w[0]
+            + hist[:, 2 : 2 + T] * w[1]
+            + hist[:, 1 : 1 + T] * w[2]
+            + hist[:, 0:T] * w[3]
+        )
+        return out[..., :qk], out[..., qk : 2 * qk], out[..., 2 * qk :], new_ring
 
     def __call__(
         self,
@@ -456,12 +518,19 @@ class HouseholderPadeMemory(nn.Module):
         B, T, D = xn1.shape
         H, DK, DV = self.n_heads, self.key_dim, self.head_dim
 
-        xc, conv_delta, new_ring = self._apply_dilconv(xn1, cache)
-
-        # Direct separate Q, K (D->H*DK), V (D->D) projections
-        q = self.wq(xc).reshape(B, T, H, DK).transpose(0, 2, 1, 3)  # [B, H, T, DK]
-        k = self.wk(xc).reshape(B, T, H, DK).transpose(0, 2, 1, 3)
-        v = self.wv(xc).reshape(B, T, H, DV).transpose(0, 2, 1, 3)  # [B, H, T, DV]
+        if self.qkv_shortconv:
+            xc = xn1
+            conv_delta = mx.zeros_like(xn1)
+            q_lin, k_lin, v_lin = self.wq(xc), self.wk(xc), self.wv(xc)
+            q_c, k_c, v_c, new_ring = self._apply_qkv_shortconv(q_lin, k_lin, v_lin, cache)
+            q = q_c.reshape(B, T, H, DK).transpose(0, 2, 1, 3)
+            k = k_c.reshape(B, T, H, DK).transpose(0, 2, 1, 3)
+            v = v_c.reshape(B, T, H, DV).transpose(0, 2, 1, 3)
+        else:
+            xc, conv_delta, new_ring = self._apply_dilconv(xn1, cache)
+            q = self.wq(xc).reshape(B, T, H, DK).transpose(0, 2, 1, 3)
+            k = self.wk(xc).reshape(B, T, H, DK).transpose(0, 2, 1, 3)
+            v = self.wv(xc).reshape(B, T, H, DV).transpose(0, 2, 1, 3)
         o_gate = self.w_gate(xc) if self.output_gate else None
         beta = (self.beta_scale * mx.sigmoid(self.w_beta(xc))).transpose(0, 2, 1)  # [B, H, T]
         log_alpha = (

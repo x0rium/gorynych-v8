@@ -237,6 +237,22 @@ def main():
     )
     test_causality_and_prefill_decode_equivalence(cfg_v6, "HYDRA-v6 Signed Keys+#1+#3", seq_len=64)
 
+    # Gorynych v1 (HYDRA-v7): ALL 6 upgrades together!
+    # (GQA 2:1 + QK-Norm SWA W=32<75 + QKV ShortConv(k=4) + Signed Keys + head_norm + output_gate + SwiGLU + embed_scale + DeepSeek-V3 MoE bias)
+    cfg_v7 = OmegaConfig(
+        vocab_size=256, d_model=256, n_layers=4, n_heads=4, key_expand=2,
+        swa_every=2, swa_window=32, swa_kv_heads=2, qk_norm=True,
+        n_experts=8, moe_balance=True, shared_ffn_dim=256, use_swiglu=True,
+        gated_decay=True, signed_keys=True, qkv_shortconv=True,
+        head_norm=True, output_gate=True, beta_bias=-1.2, embed_scale=True, tie_embeddings=True,
+    )
+    test_causality_and_prefill_decode_equivalence(cfg_v7, "Gorynych v1 (v7 Full)", seq_len=75)
+    m_g = HydraOmega(cfg_v7)
+    mx.eval(m_g.parameters())
+    m_g.update_moe_biases(mx.random.randint(0, 256, (1, 64), dtype=mx.int32), gamma=0.05)
+    assert float(mx.max(mx.abs(m_g.layers[0].moe.routing_bias)).item()) > 0.0
+    print("[TEST] Gorynych v1 DeepSeek-V3 MoE Bias Update: OK")
+
     # Mixed-precision BF16 + full-step @mx.compile + all fused Metal kernels
     test_bf16_compiled_training()
 
