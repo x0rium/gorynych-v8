@@ -16,6 +16,7 @@
 #include "hydra_model.h"
 #include "llama_model.h"
 
+#include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
 #include <math.h>
 #include <stdio.h>
@@ -128,6 +129,145 @@ static void adamw_step(
     }
 }
 
+/* ---- Muon Optimizer: 5-step Quintic Newton-Schulz Orthogonalization via Apple AMX ----
+ * Applies Nesterov momentum (beta=0.95) + 5-step polar orthogonalization (Keller Jordan 2024)
+ * with Kimi K2 RMS-matching scale 0.2 * sqrt(max(R, C)) + decoupled weight decay.
+ */
+static void muon_update_matrix(
+    float *W, const float *G, float *M, int R, int C,
+    float lr, float wd, float clip,
+    float *X, float *A, float *B, float *Tbuf
+) {
+    const size_t N = (size_t)R * (size_t)C;
+    const float beta = 0.95f;
+    double norm2 = 0.0;
+    for (size_t i = 0; i < N; i++) {
+        float g = G[i] * clip;
+        float m = beta * M[i] + g;
+        M[i] = m;
+        float u = g + beta * m; /* Nesterov momentum */
+        X[i] = u;
+        norm2 += (double)u * (double)u;
+    }
+    float inv_norm = 1.0f / ((float)sqrt(norm2) + 1e-7f);
+    for (size_t i = 0; i < N; i++) X[i] *= inv_norm;
+
+    const float a = 3.4445f, b = -4.7750f, c = 2.0315f;
+    if (R <= C) {
+        /* Gram matrix A = X @ X^T is [R, R] */
+        for (int it = 0; it < 5; it++) {
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, R, R, C, 1.0f, X, C, X, C, 0.0f, A, R);
+            memcpy(B, A, (size_t)R * R * sizeof(float));
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, R, R, R, c, A, R, A, R, b, B, R);
+            memcpy(Tbuf, X, N * sizeof(float));
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, R, C, R, 1.0f, B, R, X, C, a, Tbuf, C);
+            memcpy(X, Tbuf, N * sizeof(float));
+        }
+    } else {
+        /* Gram matrix A = X^T @ X is [C, C] */
+        for (int it = 0; it < 5; it++) {
+            cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans, C, C, R, 1.0f, X, C, X, C, 0.0f, A, C);
+            memcpy(B, A, (size_t)C * C * sizeof(float));
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, C, C, C, c, A, C, A, C, b, B, C);
+            memcpy(Tbuf, X, N * sizeof(float));
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, R, C, C, 1.0f, X, C, B, C, a, Tbuf, C);
+            memcpy(X, Tbuf, N * sizeof(float));
+        }
+    }
+
+    int mx_dim = R > C ? R : C;
+    float eff_lr = lr * 0.2f * sqrtf((float)mx_dim);
+    float decay_mul = 1.0f - lr * wd;
+    for (size_t i = 0; i < N; i++) {
+        W[i] = W[i] * decay_mul - eff_lr * X[i];
+    }
+}
+
+static void adamw_range(
+    float *w, const float *grad, float *m1, float *m2, size_t off, size_t len,
+    float lr, float wd, float clip, float inv_bc1, float inv_bc2
+) {
+    const float beta1 = 0.9f, beta2 = 0.999f, eps = 1e-8f;
+    for (size_t i = off; i < off + len; i++) {
+        float g = grad[i] * clip;
+        m1[i] = beta1 * m1[i] + (1.0f - beta1) * g;
+        m2[i] = beta2 * m2[i] + (1.0f - beta2) * g * g;
+        float mh = m1[i] * inv_bc1;
+        float vh = m2[i] * inv_bc2;
+        w[i] -= lr * (mh / (sqrtf(vh) + eps) + wd * w[i]);
+    }
+}
+
+static void hydra_muon_adamw_step(
+    HydraModel *m, const float *grad_sum, float *m1, float *m2,
+    float lr, float wd, int step, float *out_gnorm
+) {
+    const size_t P = m->total_params;
+    double norm2 = 0.0;
+    for (size_t i = 0; i < P; i++) norm2 += (double)grad_sum[i] * (double)grad_sum[i];
+    float gnorm = (float)sqrt(norm2);
+    if (out_gnorm) *out_gnorm = gnorm;
+    float clip = (gnorm > 1.0f) ? (1.0f / gnorm) : 1.0f;
+
+    float inv_bc1 = 1.0f / (1.0f - powf(0.9f, (float)step));
+    float inv_bc2 = 1.0f / (1.0f - powf(0.999f, (float)step));
+    const HydraConfig c = m->cfg;
+    const HydraLayerLayout ly = m->layer_lay;
+    const int D = c.d_model, E = c.n_experts, EH = c.exp_h, GH = c.gpu_h;
+    const int IN_E = (c.kan_mode == HYDRA_KAN_CHEBY3) ? (3 * D) : D;
+
+    /* 1. Embeddings, loop gates, final norm, LM head -> AdamW */
+    adamw_range(m->w, grad_sum, m1, m2, m->off_tok_emb, (size_t)c.vocab_size * D, lr, wd, clip, inv_bc1, inv_bc2);
+    adamw_range(m->w, grad_sum, m1, m2, m->off_pos_emb, (size_t)c.seq_len * D,    lr, wd, clip, inv_bc1, inv_bc2);
+    size_t n_gates = (size_t)(c.n_loops > 1 ? (c.n_loops - 1) : 0);
+    if (n_gates > 0) adamw_range(m->w, grad_sum, m1, m2, m->off_loop_gates, n_gates * D, lr, wd, clip, inv_bc1, inv_bc2);
+    adamw_range(m->w, grad_sum, m1, m2, m->off_lnf,  (size_t)D,                   lr, wd, clip, inv_bc1, inv_bc2);
+    adamw_range(m->w, grad_sum, m1, m2, m->off_head, (size_t)c.vocab_size * D,    lr, wd, clip, inv_bc1, inv_bc2);
+
+    /* 2. All L layers in parallel: 1D/router -> AdamW, 2D hidden matrices -> Muon (AMX Newton-Schulz)! */
+    dispatch_apply((size_t)c.n_layers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t l) {
+        size_t base = m->off_layers + l * ly.total;
+        /* 1D & router params -> AdamW */
+        adamw_range(m->w, grad_sum, m1, m2, base + ly.ln1,    (size_t)D,               lr, wd, clip, inv_bc1, inv_bc2);
+        adamw_range(m->w, grad_sum, m1, m2, base + ly.conv,   (size_t)HYDRA_N_TAPS * D,lr, wd, clip, inv_bc1, inv_bc2);
+        adamw_range(m->w, grad_sum, m1, m2, base + ly.decay,  (size_t)c.n_heads,       lr, wd, clip, inv_bc1, inv_bc2);
+        adamw_range(m->w, grad_sum, m1, m2, base + ly.ln2,    (size_t)D,               lr, wd, clip, inv_bc1, inv_bc2);
+        adamw_range(m->w, grad_sum, m1, m2, base + ly.router, (size_t)E * D,           lr, wd, clip, inv_bc1, inv_bc2);
+        if (c.kan_mode == HYDRA_KAN_GR_PADE) {
+            adamw_range(m->w, grad_sum, m1, m2, base + ly.kan,
+                        (size_t)E * HYDRA_KAN_GROUPS * HYDRA_PADE_COEFFS, lr, wd, clip, inv_bc1, inv_bc2);
+        }
+
+        /* Scratch buffers for Newton-Schulz (max matrix size: GH*D = 512*256 = 131072, max gram: D*D = 65536) */
+        size_t max_mat = (size_t)GH * D;
+        if ((size_t)EH * IN_E > max_mat) max_mat = (size_t)EH * IN_E;
+        size_t max_g = (size_t)D * D;
+        float *X = (float *)malloc((2 * max_mat + 2 * max_g) * sizeof(float));
+        float *Tbuf = X + max_mat;
+        float *A = Tbuf + max_mat;
+        float *B = A + max_g;
+
+        /* 2D Attention / GLA projections -> Muon */
+        muon_update_matrix(m->w + base + ly.wq, grad_sum + base + ly.wq, m1 + base + ly.wq, D, D, lr, wd, clip, X, A, B, Tbuf);
+        muon_update_matrix(m->w + base + ly.wk, grad_sum + base + ly.wk, m1 + base + ly.wk, D, D, lr, wd, clip, X, A, B, Tbuf);
+        muon_update_matrix(m->w + base + ly.wv, grad_sum + base + ly.wv, m1 + base + ly.wv, D, D, lr, wd, clip, X, A, B, Tbuf);
+        muon_update_matrix(m->w + base + ly.wo, grad_sum + base + ly.wo, m1 + base + ly.wo, D, D, lr, wd, clip, X, A, B, Tbuf);
+
+        /* 2D GPU Shared Dense FFN -> Muon */
+        muon_update_matrix(m->w + base + ly.gw1, grad_sum + base + ly.gw1, m1 + base + ly.gw1, GH, D, lr, wd, clip, X, A, B, Tbuf);
+        muon_update_matrix(m->w + base + ly.gw2, grad_sum + base + ly.gw2, m1 + base + ly.gw2, D, GH, lr, wd, clip, X, A, B, Tbuf);
+
+        /* 2D CPU L2 Micro-Experts (each expert independently orthogonalized!) -> Muon */
+        for (int e = 0; e < E; e++) {
+            size_t o1 = base + ly.ew1 + (size_t)e * EH * IN_E;
+            size_t o2 = base + ly.ew2 + (size_t)e * D * EH;
+            muon_update_matrix(m->w + o1, grad_sum + o1, m1 + o1, EH, IN_E, lr, wd, clip, X, A, B, Tbuf);
+            muon_update_matrix(m->w + o2, grad_sum + o2, m1 + o2, D,  EH,   lr, wd, clip, X, A, B, Tbuf);
+        }
+        free(X);
+    });
+}
+
 static float schedule_lr(float peak_lr, int step, int steps, int warmup) {
     if (step <= warmup) return peak_lr * ((float)step / (float)warmup);
     float prog = (float)(step - warmup) / (float)(steps - warmup > 0 ? (steps - warmup) : 1);
@@ -214,7 +354,7 @@ static TrainResult train_llama(
 }
 
 static TrainResult train_hydra(
-    HydraModel *m, const char *label, const uint8_t *train, size_t train_len,
+    HydraModel *m, const char *label, int use_muon, const uint8_t *train, size_t train_len,
     const uint8_t *val, size_t val_len,
     int steps, int batch, float peak_lr, float wd, uint32_t seed
 ) {
@@ -233,8 +373,9 @@ static TrainResult train_hydra(
     float *m1 = (float *)calloc(P, sizeof(float));
     float *m2 = (float *)calloc(P, sizeof(float));
 
-    printf("\n--- Training %s (%.2fM physical, L=%d -> %d eff layers) ---\n",
-           label, (double)P / 1e6, m->cfg.n_layers, hydra_effective_layers(m->cfg));
+    printf("\n--- Training %s (%.2fM physical, L=%d -> %d eff, opt=%s) ---\n",
+           label, (double)P / 1e6, m->cfg.n_layers, hydra_effective_layers(m->cfg),
+           use_muon ? "Muon+AdamW" : "AdamW");
     float init_val = eval_hydra(m, acts, batch, val, val_len, 32);
     float best_val = init_val, last_val = init_val, ema = init_val;
     printf("step   0/%d | val=%.4f (bpb=%.3f, ppl=%6.2f)\n", steps, init_val, init_val / logf(2.0f), expf(init_val));
@@ -270,7 +411,8 @@ static TrainResult train_hydra(
         }
         float lr = schedule_lr(peak_lr, step, steps, warmup);
         float gnorm = 0.0f;
-        adamw_step(m->w, gsum, m1, m2, P, lr, wd, step, &gnorm);
+        if (use_muon) hydra_muon_adamw_step(m, gsum, m1, m2, lr, wd, step, &gnorm);
+        else          adamw_step(m->w, gsum, m1, m2, P, lr, wd, step, &gnorm);
 
         if (step % log_every == 0 || step == steps) {
             double now = now_sec();
@@ -362,6 +504,7 @@ int main(int argc, char **argv) {
     int run_looped = 0;
     int run_hybrid = 0;
     int run_kan = 0;
+    int run_muon = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--self-test-only") == 0) self_test_only = 1;
@@ -369,6 +512,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--looped") == 0) run_looped = 1;
         else if (strcmp(argv[i], "--hybrid") == 0) run_hybrid = 1;
         else if (strcmp(argv[i], "--kan") == 0) run_kan = 1;
+        else if (strcmp(argv[i], "--muon") == 0) run_muon = 1;
         else if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc) steps = atoi(argv[++i]);
         else if (strcmp(argv[i], "--batch") == 0 && i + 1 < argc) batch = atoi(argv[++i]);
         else if (strcmp(argv[i], "--lr") == 0 && i + 1 < argc) lr = (float)atof(argv[++i]);
@@ -476,20 +620,28 @@ int main(int argc, char **argv) {
 
     TrainResult results[7];
     int n_res = 0;
-    if (!run_kan) {
+    if (!run_kan && !run_muon) {
         results[n_res++] = train_llama(lm, data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
     }
-    results[n_res++] = train_hydra(hm, "HYDRA-UMA v2 (4.42M, ReLU^2)", data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
+    results[n_res++] = train_hydra(hm, "HYDRA-UMA v2 (ReLU^2, AdamW)", 0, data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
+    if (run_muon) {
+        HydraModel *hm_muon = hydra_model_create(hcfg, seed);
+        HydraModel *hk_muon = hydra_model_create(hgrk, seed);
+        results[n_res++] = train_hydra(hm_muon, "HYDRA-UMA v2 (ReLU^2, Muon+AdamW)", 1, data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
+        results[n_res++] = train_hydra(hk_muon, "HYDRA-GR-KAN (Pade, Muon+AdamW)",   1, data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
+        hydra_model_free(hm_muon);
+        hydra_model_free(hk_muon);
+    }
     if (run_hybrid) {
-        results[n_res++] = train_hydra(hh, "HYDRA-Hybrid 3:1 (4.42M, 3H+1A)", data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
+        results[n_res++] = train_hydra(hh, "HYDRA-Hybrid 3:1 (4.42M, 3H+1A)", 0, data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
     }
     if (run_kan) {
-        results[n_res++] = train_hydra(hk_gr, "HYDRA-GR-KAN (4.42M, Pade MoE)", data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
-        results[n_res++] = train_hydra(hk_ch, "HYDRA-ChebyKAN (4.42M, deg-3)", data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
+        results[n_res++] = train_hydra(hk_gr, "HYDRA-GR-KAN (4.42M, Pade MoE)", 0, data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
+        results[n_res++] = train_hydra(hk_ch, "HYDRA-ChebyKAN (4.42M, deg-3)",  0, data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
     }
     if (run_looped) {
-        results[n_res++] = train_hydra(hl_half, "HYDRA-Looped-2.3M (2Lx2 -> 4eff)", data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
-        results[n_res++] = train_hydra(hl_ink,  "HYDRA-Inkling-4.4M (1+2x3+1->8eff)", data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
+        results[n_res++] = train_hydra(hl_half, "HYDRA-Looped-2.3M (2Lx2 -> 4eff)", 0, data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
+        results[n_res++] = train_hydra(hl_ink,  "HYDRA-Inkling-4.4M (1+2x3+1->8eff)", 0, data, train_len, data + train_len, val_len, steps, batch, lr, wd, seed);
     }
 
     printf("\n===========================================================================================\n");
@@ -509,7 +661,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < n_res; i++) {
         double d_ppl = 100.0 * (exp((double)results[i].best_val_loss) - ppl_base) / ppl_base;
         printf("  vs %-10s | %-32s: %+.4f nats (%+.3f bpb, %+.1f%% ppl)\n",
-               run_kan ? "ReLU^2" : "Llama-3",
+               (run_kan || run_muon) ? "AdamW" : "Llama-3",
                results[i].name,
                results[i].best_val_loss - results[0].best_val_loss,
                (results[i].best_val_loss - results[0].best_val_loss) / logf(2.0f),
