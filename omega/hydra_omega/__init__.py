@@ -18,6 +18,7 @@ from .model import Gorynych, GorynychBlock, HydraOmega, HydraOmegaBlock
 from .muon import MuonAdamW, newton_schulz_5
 from .pade import PADE_ARCHETYPES, pade_positive_kernel, pade_rational
 from .ple import PLECache, PatternLookupEmbedding
+from .sparse_moe import FineGrainedSparseMoE
 from .ttt import count_ttt_params, restore_ttt_params, snapshot_ttt_params, ttt_adapt
 
 __all__ = [
@@ -36,6 +37,7 @@ __all__ = [
     "load_gorynych_adapters",
     "PLECache",
     "PatternLookupEmbedding",
+    "FineGrainedSparseMoE",
     "OmegaConfig",
     "HydraOmega",
     "HydraOmegaBlock",

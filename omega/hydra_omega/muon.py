@@ -15,37 +15,38 @@ from mlx.utils import tree_flatten, tree_unflatten
 def newton_schulz_5(G: mx.array, eps: float = 1e-7) -> mx.array:
     """5-step quintic polar orthogonalization (Keller Jordan / Kimi K2 coefficients).
 
-    Runs natively in bfloat16 when G is bfloat16 (2x faster on Apple Metal GPU;
-    these quintic coefficients were specifically tuned for bfloat16 stability).
+    Supports both 2D [R, C] matrices and batched 3D [E, R, C] MoE expert weight banks!
+    Runs natively in bfloat16 when G is bfloat16 (2x faster on Apple Metal GPU).
     """
     a, b, c = 3.4445, -4.7750, 2.0315
     work_dtype = mx.bfloat16 if G.dtype == mx.bfloat16 else mx.float32
-    norm = mx.sqrt(mx.sum(G.astype(mx.float32) * G.astype(mx.float32))) + eps
-    X = (G.astype(mx.float32) / norm).astype(work_dtype)
-    transposed = X.shape[0] > X.shape[1]
+    gf = G.astype(mx.float32)
+    norm = mx.sqrt(mx.sum(gf * gf, axis=(-2, -1), keepdims=True)) + eps
+    X = (gf / norm).astype(work_dtype)
+    transposed = X.shape[-2] > X.shape[-1]
     if transposed:
-        X = X.T
+        X = mx.swapaxes(X, -1, -2)
     for _ in range(5):
-        A = X @ X.T
+        A = X @ mx.swapaxes(X, -1, -2)
         B = b * A + c * (A @ A)
         X = a * X + B @ X
     if transposed:
-        X = X.T
+        X = mx.swapaxes(X, -1, -2)
     return X.astype(G.dtype)
 
 
 def _is_muon_param(path: str, param: mx.array) -> bool:
-    """Route internal 2D projection matrices to Muon; embeddings, head, router, Padé, diagonals, 1D -> AdamW."""
-    if param.ndim != 2:
+    """Route internal 2D & batched 3D expert matrices to Muon; embeddings, head, router, Padé, diagonals, 1D -> AdamW."""
+    if param.ndim not in (2, 3):
         return False
     excluded = (
-        "tok_emb", "lm_head", "router", "w_beta", "w_alpha", "ple.table",
+        "tok_emb", "lm_head", "router", "w_beta", "w_alpha", "ple.table", "pade",
         "s1", "s2", "s3", "s4", "s5", "diags", "conv_w", "q_conv", "k_conv", "v_conv", "loop_gates", "routing_bias",
     )
     for key in excluded:
         if key in path:
             return False
-    return min(param.shape) >= 16
+    return min(param.shape[-2], param.shape[-1]) >= 16
 
 
 def _no_weight_decay(path: str, param: mx.array) -> bool:
@@ -158,7 +159,7 @@ class MuonAdamW:
                 self.m1[path] = m
                 u = gc + self.muon_momentum * m  # Nesterov momentum
                 orth = newton_schulz_5(u).astype(mx.float32)
-                eff_lr = cur_lr * (0.2 * math.sqrt(max(p.shape)))
+                eff_lr = cur_lr * (0.2 * math.sqrt(max(p.shape[-2], p.shape[-1])))
                 if path in self.master:
                     p_f = self.master[path] * wd_scale - eff_lr * orth
                     self.master[path] = p_f

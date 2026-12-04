@@ -9,6 +9,7 @@ from .config import OmegaConfig
 from .fwht import Butterfly2PadeMoE
 from .memory import HouseholderPadeMemory, LayerCache, SWACache, SlidingWindowAttention
 from .ple import PLECache, PatternLookupEmbedding
+from .sparse_moe import FineGrainedSparseMoE
 
 
 class SharedDenseFFN(nn.Module):
@@ -86,21 +87,51 @@ class HydraOmegaBlock(nn.Module):
                 n_pade_banks=n_pade_banks,
             )
         self.ln2 = nn.RMSNorm(cfg.d_model, eps=1e-5)
-        self.moe = Butterfly2PadeMoE(
-            d_model=cfg.d_model,
-            n_experts=cfg.n_experts,
-            top_k=cfg.top_k,
-            n_groups=cfg.pade_groups,
-            diverse_init=cfg.diverse_pade_init,
-            res_scale=res_scale,
-            n_pade_banks=n_pade_banks,
-            moe_balance=cfg.moe_balance,
-        )
-        self.shared_ffn = (
-            SharedDenseFFN(cfg.d_model, cfg.shared_ffn_dim, res_scale=res_scale, use_swiglu=cfg.use_swiglu)
-            if cfg.shared_ffn_dim > 0
-            else None
-        )
+        if cfg.sparse_moe:
+            self.moe = FineGrainedSparseMoE(
+                d_model=cfg.d_model,
+                n_experts=cfg.n_experts,
+                top_k=cfg.top_k,
+                expert_dim=cfg.sparse_expert_dim,
+                shared_dim=cfg.sparse_shared_dim,
+                use_pade_glu=cfg.sparse_pade_glu,
+                pade_groups=cfg.pade_groups,
+                diverse_pade_init=cfg.diverse_pade_init,
+                moe_balance=cfg.moe_balance,
+                res_scale=res_scale,
+            )
+            self.butterfly = (
+                Butterfly2PadeMoE(
+                    d_model=cfg.d_model,
+                    n_experts=cfg.n_experts,
+                    top_k=cfg.top_k,
+                    n_groups=cfg.pade_groups,
+                    diverse_init=cfg.diverse_pade_init,
+                    res_scale=res_scale * 0.5,
+                    n_pade_banks=n_pade_banks,
+                    moe_balance=cfg.moe_balance,
+                )
+                if cfg.keep_butterfly_moe
+                else None
+            )
+            self.shared_ffn = None
+        else:
+            self.moe = Butterfly2PadeMoE(
+                d_model=cfg.d_model,
+                n_experts=cfg.n_experts,
+                top_k=cfg.top_k,
+                n_groups=cfg.pade_groups,
+                diverse_init=cfg.diverse_pade_init,
+                res_scale=res_scale,
+                n_pade_banks=n_pade_banks,
+                moe_balance=cfg.moe_balance,
+            )
+            self.butterfly = None
+            self.shared_ffn = (
+                SharedDenseFFN(cfg.d_model, cfg.shared_ffn_dim, res_scale=res_scale, use_swiglu=cfg.use_swiglu)
+                if cfg.shared_ffn_dim > 0
+                else None
+            )
         self.implicit_pade_res = cfg.implicit_pade_res
         if cfg.implicit_pade_res:
             self.imp_res_logits = mx.full((cfg.d_model,), -2.0, dtype=mx.float32)
@@ -114,6 +145,8 @@ class HydraOmegaBlock(nn.Module):
 
         xm = self.ln2(mid)
         out = mid + self.moe(xm, loop_idx=loop_idx)
+        if self.butterfly is not None:
+            out = out + self.butterfly(xm, loop_idx=loop_idx)
         if self.shared_ffn is not None:
             out = out + self.shared_ffn(xm)
 
@@ -355,6 +388,8 @@ class HydraOmega(nn.Module):
             delta = mx.where(load > target, -gamma, mx.where(load < target, gamma, 0.0))
             blk.moe.routing_bias = mx.clip(blk.moe.routing_bias + delta, -4.0, 4.0)
             x = mid + blk.moe(xm)
+            if blk.butterfly is not None:
+                x = x + blk.butterfly(xm)
             if blk.shared_ffn is not None:
                 x = x + blk.shared_ffn(xm)
         mx.eval([blk.moe.routing_bias for blk in self.layers])

@@ -25,6 +25,11 @@ class OmegaConfig:
     moe_balance: bool = False     # v7: DeepSeek-V3 Aux-Loss-Free routing bias balancing (16/16 alive experts!)
     shared_ffn_dim: int = 512     # Compact dense shared FFN anchor
     use_swiglu: bool = False      # v7: Param-matched SwiGLU in SharedDenseFFN
+    sparse_moe: bool = False      # v8: Fine-Grained Sparse (Padé-)SwiGLU MoE (DeepSeek-V3 style via gather_mm!)
+    sparse_expert_dim: int = 256  # Per-expert hidden dim in FineGrainedSparseMoE
+    sparse_shared_dim: int = 256  # Always-active shared expert dim in FineGrainedSparseMoE
+    sparse_pade_glu: bool = True  # Per-expert learnable Padé(3,2) activation in FineGrainedSparseMoE (vs fixed SiLU)
+    keep_butterfly_moe: bool = False  # Keep parallel Butterfly-2 Padé MoE alongside FineGrainedSparseMoE
     pade_groups: int = 4          # Distinct Padé rational curves per expert
     chunk_size: int = 32          # WY-chunkwise parallel block size (power of 2: 32 or 64)
     householder: bool = True      # True -> beta in (0, 2) full O(d); False -> beta in (0, 1)
