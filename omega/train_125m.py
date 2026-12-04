@@ -191,15 +191,21 @@ def main():
     for _ in range(2):
         sd = np.stack([np.asarray(tr[i * args.seq_len : i * args.seq_len + args.seq_len + 1], dtype=np.int32) for i in range(args.batch)], axis=0)
         mx.eval(step_fn(mx.array(sd[:, :-1]), mx.array(sd[:, 1:]), zlr), state)
-    opt._step[0] = mx.array(float(start_step), dtype=mx.float32)
+    opt._step[0] = mx.array(0.0, dtype=mx.float32)
     mx.synchronize()
 
     # Fast-forward window pointer on resume
     ptr = (start_step * args.batch) % len(win_order)
     t0 = time.perf_counter()
     ema = None
-    log_every = max(250, total_steps // 12)
-    iq_milestones = {total_steps // 3, (2 * total_steps) // 3}
+    rem_steps = max(1, total_steps - start_step)
+    log_every = max(250, rem_steps // 12)
+    if start_step > 0:
+        iq_milestones = {start_step + rem_steps // 2}
+        re_warm = min(250, max(50, rem_steps // 20))
+    else:
+        iq_milestones = {total_steps // 3, (2 * total_steps) // 3}
+        re_warm = warm
     iq_history = []
 
     for st in range(start_step + 1, total_steps + 1):
@@ -211,10 +217,11 @@ def main():
             idxs.append(int(win_order[ptr]) * args.seq_len)
             ptr += 1
         seqs = np.stack([np.asarray(tr[o : o + args.seq_len + 1], dtype=np.int32) for o in idxs], axis=0)
-        if st < warm:
-            lr = args.lr * (st / warm)
+        rel = st - start_step
+        if rel <= re_warm:
+            lr = args.lr * (rel / re_warm)
         else:
-            prog = (st - warm) / max(1, total_steps - warm)
+            prog = (rel - re_warm) / max(1, rem_steps - re_warm)
             lr = args.lr * (args.min_lr_ratio + (1.0 - args.min_lr_ratio) * 0.5 * (1.0 + math.cos(math.pi * prog)))
 
         loss = step_fn(mx.array(seqs[:, :-1]), mx.array(seqs[:, 1:]), mx.array(lr, dtype=mx.float32))
