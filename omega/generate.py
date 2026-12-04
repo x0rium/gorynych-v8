@@ -10,7 +10,7 @@ import mlx.core as mx
 import tiktoken
 
 from hydra_omega import HydraOmega, OmegaConfig
-from hydra_omega.memory import LayerCache
+from hydra_omega.memory import LayerCache, SWACache
 
 
 def sample_top_p(logits: mx.array, temperature: float = 0.8, top_p: float = 0.9, seen_ids: list[int] | None = None, rep_penalty: float = 1.08) -> int:
@@ -59,16 +59,20 @@ def stream_generate(
     cache = model.init_cache(batch_size=1, n_loops=n_loops)
     x = mx.array([prompt_ids], dtype=mx.int32)
     logits, cache = model(x, cache, n_loops=n_loops)
-    rings = [c.ring for c in cache]
-    states = [c.S for c in cache]
     next_logits = logits[0, -1, :]
-    mx.eval(next_logits, rings, states)
+    mx.eval(next_logits, [c.k if isinstance(c, SWACache) else c.ring for c in cache], [c.v if isinstance(c, SWACache) else c.S for c in cache])
 
-    @mx.compile
-    def decode_step(tok_in, rs, ss):
-        cin = [LayerCache(ring=r, S=s, pos=len(prompt_ids)) for r, s in zip(rs, ss)]
-        lg, cout = model(tok_in, cin, n_loops=n_loops)
-        return lg[0, -1, :], [c.ring for c in cout], [c.S for c in cout]
+    # Only @mx.compile when no SWA cache is still growing (< window); SWA rolling step runs directly in Metal SDPA!
+    has_swa = any(isinstance(c, SWACache) for c in cache)
+    if not has_swa:
+        rings = [c.ring for c in cache]
+        states = [c.S for c in cache]
+
+        @mx.compile
+        def decode_step(tok_in, rs, ss):
+            cin = [LayerCache(ring=r, S=s, pos=len(prompt_ids)) for r, s in zip(rs, ss)]
+            lg, cout = model(tok_in, cin, n_loops=n_loops)
+            return lg[0, -1, :], [c.ring for c in cout], [c.S for c in cout]
 
     if print_stream:
         sys.stdout.write(prompt)
@@ -84,8 +88,13 @@ def stream_generate(
         if print_stream:
             sys.stdout.write(enc.decode([tok]))
             sys.stdout.flush()
-        next_logits, rings, states = decode_step(mx.array([[tok]], dtype=mx.int32), rings, states)
-        mx.eval(next_logits, rings, states)
+        if not has_swa:
+            next_logits, rings, states = decode_step(mx.array([[tok]], dtype=mx.int32), rings, states)
+            mx.eval(next_logits, rings, states)
+        else:
+            lg, cache = model(mx.array([[tok]], dtype=mx.int32), cache, n_loops=n_loops)
+            next_logits = lg[0, -1, :]
+            mx.eval(next_logits, [c.k if isinstance(c, SWACache) else c.ring for c in cache], [c.v if isinstance(c, SWACache) else c.S for c in cache])
 
     dt = max(1e-6, time.perf_counter() - t0)
     tps = len(generated) / dt

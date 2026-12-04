@@ -33,8 +33,11 @@ omega/
 ├── bench_long_run.py      # Full 25M-token single-pass BPE showdown + 8K extrapolation + live gen + TTT
 ├── bench_looped.py        # Ouro/Huginn Looped Sandwich + Loop-Specific Padé + Multi-Hop reasoning arena
 ├── bench_cache_upgrades.py # L2-budget cache showdown: #1 KeyExpand, #3 O(1) SWA 6:2, #1+#3 vs Llama-3
+├── fetch_iq_data.py       # Downloads standard IQ eval parquets + FineWeb-Edu shard (55M BPE tokens)
+├── eval_iq.py             # Standard lm-eval acc_norm zero-shot IQ suite (HellaSwag/ARC/PIQA/LAMBADA) + NIAH
+├── train_iq_v5.py         # FineWeb-Edu trainer & IQ evaluator for HYDRA-v5 vs HYDRA-v5-Loop+
 ├── train_stories.py       # 41M-token TinyStories prose trainer + adequacy & character-memory gallery
-└── generate.py            # Compiled O(1)-RAM streaming generator (top-p, rep_penalty, tok/s telemetry)
+└── generate.py            # Compiled O(1)-RAM streaming generator (LayerCache + SWACache, top-p, tok/s)
 ```
 
 ## Quickstart
@@ -145,3 +148,19 @@ Trained **strictly at `T = 512`** (`6,100` steps × `B = 8` × `T = 512` = `24.9
 - `Llama-3 4L` (`3.28M`): `15.6% @ 256` → `12.5% @ 512` → `8.4% @ 1024`
 - `HYDRA-v4 4L` / `#1` alone / `#3` alone: `14.6%–15.7% @ 256` → `15.5%–16.2% @ 1024`
 - **`#1 + #3` (`KeyExpand 2× + SWA 3:1`, `2.62M`):** **`33.9% @ 256` → `32.5% @ 512` → `31.9% @ 1024`** (**superlinear `2.1×` jump over either alone, `3.8×` over `Llama-3` at `4×` length!**)
+
+### Showdown 9: **`HYDRA-Ω v5` vs `v5-Loop+`** on FineWeb-Edu & Standard Zero-Shot IQ Suite (`train_iq_v5.py`, `eval_iq.py`)
+
+Trained on **`16.4M` tokens** (`4,000` steps × `B=8` × `T=512`, `FineWeb-Edu`, `Muon + BF16 + @mx.compile`) — **`2,400×–18,300×` fewer tokens** than published `Pythia`/`GPT-2` baselines — evaluated with standard `lm-eval-harness` `acc_norm` (`400 Qs/task`):
+
+| Model | Params | Tokens Seen | O(1) RAM @ 64K | HellaSwag | ARC-Easy | ARC-Chal | PIQA | LAMBADA | Train `tok/s` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Random Chance | — | `0` | — | `25.0%` | `25.0%` | `25.0%` | `50.0%` | `0.0%` | — |
+| `Pythia-70M` (published) | `70M` | `300B` | `~512 MB` | `27.3%` | `37.4%` | `21.1%` | `59.8%` | `18.6%` | — |
+| `GPT-2 124M` (published) | `124M` | `40B` | `~1,536 MB` | `31.1%` | `43.8%` | `22.7%` | `62.9%` | `32.6%` | — |
+| `Pythia-160M` (published) | `160M` | `300B` | `~1,536 MB` | `30.2%` | `43.2%` | `24.1%` | `61.6%` | `32.8%` | — |
+| **`HYDRA-Ω v5 8L (#1+#3)`** 🏆 | **`46.13M`** | **`16.4M`** (`5.1m`) | **`3.69 MB`** | **`32.5%`** | `34.8%` | `20.7%` | **`56.8%`** | `5.5%` (`ppl 1117`) | **`53.0k`** |
+| `HYDRA-Ω v5-Loop+ (K=2, 12L)` | `46.13M` | `16.4M` (`8.7m`) | `5.54 MB` | `31.0%` | **`35.0%`** | **`21.0%`** | `53.0%` | **`6.8%`** (`ppl 962`) | `31.6k` |
+
+- **`HYDRA-Ω v5 8L` beats `v5-Loop+`** overall once SWA is present (`1.68×` faster training, `33%` less RAM, better HellaSwag/PIQA, identical `Val@512 = 4.322` and `4K` extrapolation `ppl 74.5`); `v5-Loop+` only edges ahead on `LAMBADA` (`-14%` ppl) and `ARC` (`+0.2–0.3%`).
+- **Needle-in-a-Haystack (`512 → 8K`, 4-way passkey retrieval):** `HYDRA-Ω v5` scores **`100.0%` (`+7.28 nats` lift)** at `L=512` and `100%` at `90%` depth up to `L=2048` (inside `W_swa=512`), dropping to `+0.74 / +0.06 nats` at `4K / 8K` because `T_train == W_swa == 512` let SWA solve 100% of training-time copy-retrieval without pressuring the recurrent layers (**"SWA Shortcut Effect"** — fix: train with `T_train ≥ 2×–4× W_swa`, e.g. `W_swa=256 @ T=1024` or `W_swa=512 @ T=2048`).
