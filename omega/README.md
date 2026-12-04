@@ -215,3 +215,18 @@ Adding **Context-Gated Multi-Hash `PLE`** ([`ple.py`](hydra_omega/ple.py): `262K
 
 - **`PLE` at Layer 2** delivered a clean **`-0.0285` nats (`-2.09 ppl` @ 1K, `-4.53 ppl` @ 2K)**, lifted **`HellaSwag +2.5%` (`30.5% → 33.0%`)**, and set new all-time records at `1K`, `2K`, `4K`, and `8K` (`ppl 66.04`) for only **`-1.8%` training overhead**!
 - **Pre-RoPE Semantic `BSA`** shattered the `W=512` NIAH ceiling **zero-shot** (never trained past `T=1,024`!): `1K @ 10%` (`~920` tok): `+0.01 → +2.06 nats`; `2K @ 50%` (`~1,024` tok): `0.00 → +2.57 nats`; `2K @ 10%` (`~1,840` tok): `-0.01 → +1.53 nats`; `4K`: `+2.49 nats` avg (`+7.31` @ `90%`); **`8K` (`14×` beyond `W=512`!): `+0.305 nats` (`+0.25` @ `10%` [~7.4K dist] / `+0.63` @ `90%`, `15×` jump over Post-RoPE indexing!)**. All 17 mathematical invariants pass (`Causal=0.00e+00`, `WY==Decode=5.19e-07`, `NonZeroG=84/84`).
+
+### Showdown 13: Surgical **`Qwen3.5-0.8B → Горыныч v2`** Weight Transplant ([`gorynych_qwen.py`](hydra_omega/gorynych_qwen.py), [`transplant_qwen35.py`](transplant_qwen35.py))
+
+Maps `Qwen3.5-0.8B` (`D=1024`, `24L = 18× Gated DeltaNet [16H, DK=128, DV=128] + 6× GQA 4:1 [8Q, 2KV, HD=256, partial_rotary=0.25, RoPE θ=10M]`, exact same script ready for `Qwen3.5-2B [D=2048]` and `Qwen3.5-9B [D=4096]`) **1-to-1 into our custom Apple Metal engine** (`wy_chunk_scan_fast` + `single_step_delta_fast` + **Pre-RoPE Semantic BSA** + zero-init **Butterfly-2 Padé MoE** + zero-init **Layer-2 PLE**):
+
+- **Step-0 Parity (`Prefill WY-Scan` == `Metal StepDelta Decode`):** `max_diff = 0.2578`, `mean_diff = 0.03330` (BF16 across 24 layers) — immediate fluent Russian & English at **`191–197 tok/s`** BF16!
+- **BPE-Closed RU+EN+Code Vocabulary Pruning:** `248,320 → 147,099` tokens (**exact round-trip verified** on Cyrillic/ASCII/Code) — cuts **`103.7M` params (`207.3 MB` BF16)** (`752M → 648.3M`) with zero fine-tuning and boosts decode speed (`+9.2%` with MoE+PLE enabled: `166.4 → 181.7 tok/s`; `193.5 tok/s` base).
+- **Russian Needle-in-a-Haystack (`10%` depth — up to `29,492` tokens back!):**
+
+| Context `L` | Distance to Needle | `Pre-RoPE BSA (W=1K+32b = 1,536 active)` | `Exact Full (GQA 4:1, 6 layers)` |
+|---:|---:|---|---|
+| `4,096` | `3,687` (`> 3.5× W`) | **`HIT`** (`749281`) · `15.7k` pre / `166.7` dec | **`HIT`** (`749281`) · `15.7k` pre / `177.8` dec |
+| `8,192` | `7,373` (`> 7× W`) | **`HIT`** (`749281`) · `16.0k` pre / `160.7` dec | **`HIT`** (`749281`) · `15.7k` pre / `167.5` dec |
+| `16,384` | `14,746` (`> 14× W`) | **`HIT`** (`749281`) · `14.1k` pre / `143.2` dec | **`HIT`** (`749281`) · `14.1k` pre / `149.9` dec |
+| **`32,768`** | **`29,492` (`> 28× W`!)** | **`HIT`** (`749281`, **4.7% of KV!**) · `11.6k` pre / `107.5` dec | **`HIT`** (`749281`) · `11.7k` pre / `129.0` dec |
