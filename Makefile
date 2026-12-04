@@ -5,9 +5,9 @@ LDFLAGS := -lm
 BUILD   := build
 DATA    := data
 
-.PHONY: all data verify bench reasoning overwrite metal clean
+.PHONY: all data verify bench reasoning overwrite metal engine self-test clean
 
-all: data verify bench reasoning overwrite
+all: data verify bench reasoning overwrite engine
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -63,6 +63,17 @@ overwrite: $(BUILD)/reason_transformer $(BUILD)/reason_v2 $(BUILD)/reason_v3 dat
 
 metal: $(BUILD)/metal_uma_bench
 	./$(BUILD)/metal_uma_bench
+
+$(BUILD)/hydra-train: engine/hydra_train.c engine/hydra_model.c engine/hydra_model.h | $(BUILD)
+	$(CC) $(CFLAGS) -Iengine -DACCELERATE_NEW_LAPACK engine/hydra_train.c engine/hydra_model.c -framework Accelerate $(LDFLAGS) -o $@
+
+$(BUILD)/hydra-gen: engine/hydra_gen.c engine/hydra_model.c engine/hydra_model.h | $(BUILD)
+	$(CC) $(CFLAGS) -Iengine -DACCELERATE_NEW_LAPACK engine/hydra_gen.c engine/hydra_model.c -framework Accelerate $(LDFLAGS) -o $@
+
+engine: $(BUILD)/hydra-train $(BUILD)/hydra-gen
+
+self-test: $(BUILD)/hydra-train
+	./$(BUILD)/hydra-train --self-test-only
 
 clean:
 	rm -rf $(BUILD)

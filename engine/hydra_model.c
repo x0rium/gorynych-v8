@@ -1,0 +1,1126 @@
+#include "hydra_model.h"
+#include <Accelerate/Accelerate.h>
+#include <arm_neon.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const int TAPS[HYDRA_N_TAPS] = {0, 1, 2, 4, 8, 16, 32};
+
+static inline float sigm_(float x) { return 1.0f / (1.0f + expf(-x)); }
+static inline float softsign_(float x) { return x / (1.0f + fabsf(x)); }
+static inline float softsign_g_(float x) { float d = 1.0f + fabsf(x); return 1.0f / (d * d); }
+static inline float silu_(float x) { return x * sigm_(x); }
+static inline float silu_g_(float x) { float s = sigm_(x); return s * (1.0f + x * (1.0f - s)); }
+static inline float phi_(float x) { return x >= 0.0f ? (x + 1.0f) : expf(x); }
+static inline float phi_g_(float x) { return x >= 0.0f ? 1.0f : expf(x); }
+
+static uint32_t lcg_u32(uint32_t *s) {
+    *s = (*s) * 1664525u + 1013904223u;
+    return *s;
+}
+
+static float rand_unif(uint32_t *s) {
+    return ((float)(lcg_u32(s) >> 8) / (float)(1u << 24)) * 2.0f - 1.0f;
+}
+
+/* ---- Apple AMX BLAS Helpers ----
+ * Y[M, N] = X[M, K] * W[N, K]^T   (row-major, optional accumulate beta)
+ */
+static inline void matmul_nt(
+    int M, int N, int K,
+    const float *X, const float *W, float *Y, float beta
+) {
+    cblas_sgemm(
+        CblasRowMajor, CblasNoTrans, CblasTrans,
+        M, N, K, 1.0f, X, K, W, K, beta, Y, N
+    );
+}
+
+/* dX[M, K] += dY[M, N] * W[N, K] */
+static inline void matmul_nn(
+    int M, int K, int N,
+    const float *dY, const float *W, float *dX, float beta
+) {
+    cblas_sgemm(
+        CblasRowMajor, CblasNoTrans, CblasNoTrans,
+        M, K, N, 1.0f, dY, N, W, K, beta, dX, K
+    );
+}
+
+/* dW[N, K] += dY[M, N]^T * X[M, K] */
+static inline void matmul_tn(
+    int N, int K, int M,
+    const float *dY, const float *X, float *dW, float beta
+) {
+    cblas_sgemm(
+        CblasRowMajor, CblasTrans, CblasNoTrans,
+        N, K, M, 1.0f, dY, N, X, K, beta, dW, K
+    );
+}
+
+/* ---- ARM64 NEON dot products for ultra-fast batch=1 CPU decode ---- */
+static inline float dot_f32_neon(const float *a, const float *b, int n) {
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + i), vld1q_f32(b + i));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
+    }
+    float sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+    for (; i < n; i++) sum += a[i] * b[i];
+    return sum;
+}
+
+static inline float dot_i8_f32_neon(const int8_t *q, float scale, const float *x, int n) {
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        int8x8_t q8 = vld1_s8(q + i);
+        int16x8_t q16 = vmovl_s8(q8);
+        float32x4_t f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(q16)));
+        float32x4_t f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(q16)));
+        acc0 = vfmaq_f32(acc0, f0, vld1q_f32(x + i));
+        acc1 = vfmaq_f32(acc1, f1, vld1q_f32(x + i + 4));
+    }
+    float sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+    for (; i < n; i++) sum += (float)q[i] * x[i];
+    return sum * scale;
+}
+
+static void rmsnorm_fwd_seq(const float *x, const float *g, float *y, float *inv, int T, int D) {
+    for (int t = 0; t < T; t++) {
+        const float *xt = x + (size_t)t * D;
+        float *yt = y + (size_t)t * D;
+        float ss = dot_f32_neon(xt, xt, D);
+        float iv = 1.0f / sqrtf(ss / (float)D + 1e-5f);
+        if (inv) inv[t] = iv;
+        for (int d = 0; d < D; d++) yt[d] = xt[d] * iv * g[d];
+    }
+}
+
+static void rmsnorm_bwd_seq(
+    const float *x, const float *g, const float *inv,
+    const float *dy, float *dx, float *dg, int T, int D
+) {
+    for (int t = 0; t < T; t++) {
+        const float *xt = x + (size_t)t * D;
+        const float *dyt = dy + (size_t)t * D;
+        float *dxt = dx + (size_t)t * D;
+        float iv = inv[t];
+        float dot_xg = 0.0f;
+        for (int d = 0; d < D; d++) {
+            dg[d] += dyt[d] * xt[d] * iv;
+            dot_xg += dyt[d] * g[d] * xt[d];
+        }
+        float c = (iv * iv * iv) * dot_xg / (float)D;
+        for (int d = 0; d < D; d++) dxt[d] += dyt[d] * g[d] * iv - xt[d] * c;
+    }
+}
+
+/* ---- Layout & Creation ---- */
+HydraConfig hydra_default_config(void) {
+    HydraConfig c;
+    c.vocab_size = 256;
+    c.seq_len    = 256;
+    c.n_layers   = 4;
+    c.d_model    = 256;
+    c.n_heads    = 8;  /* head_dim = 32 -> S_t = 32 KB/layer O(1) */
+    c.n_experts  = 16;
+    c.exp_h      = 64; /* Top-2 active = 128 hidden */
+    c.gpu_h      = 512;
+    return c;
+}
+
+static HydraLayerLayout compute_layer_layout(HydraConfig c) {
+    HydraLayerLayout l;
+    size_t D = (size_t)c.d_model;
+    size_t DD = D * D;
+    size_t E = (size_t)c.n_experts;
+    size_t EH = (size_t)c.exp_h;
+    size_t GH = (size_t)c.gpu_h;
+    size_t off = 0;
+    l.ln1    = off; off += D;
+    l.conv   = off; off += HYDRA_N_TAPS * D;
+    l.wq     = off; off += DD;
+    l.wk     = off; off += DD;
+    l.wv     = off; off += DD;
+    l.wo     = off; off += DD;
+    l.decay  = off; off += (size_t)c.n_heads;
+    l.ln2    = off; off += D;
+    l.router = off; off += E * D;
+    l.ew1    = off; off += E * EH * D;
+    l.ew2    = off; off += E * D * EH;
+    l.gw1    = off; off += GH * D;
+    l.gw2    = off; off += D * GH;
+    l.total  = off;
+    return l;
+}
+
+HydraModel *hydra_model_create(HydraConfig cfg, uint32_t seed) {
+    HydraModel *m = (HydraModel *)calloc(1, sizeof(HydraModel));
+    m->cfg = cfg;
+    m->layer_lay = compute_layer_layout(cfg);
+
+    size_t V = (size_t)cfg.vocab_size;
+    size_t T = (size_t)cfg.seq_len;
+    size_t D = (size_t)cfg.d_model;
+    size_t L = (size_t)cfg.n_layers;
+
+    size_t off = 0;
+    m->off_tok_emb = off; off += V * D;
+    m->off_pos_emb = off; off += T * D;
+    m->off_layers  = off; off += L * m->layer_lay.total;
+    m->off_lnf     = off; off += D;
+    m->off_head    = off; off += V * D;
+    m->total_params = off;
+
+    m->w = (float *)calloc(off, sizeof(float));
+
+    uint32_t st = seed;
+    for (size_t i = 0; i < V * D; i++) m->w[m->off_tok_emb + i] = rand_unif(&st) * 0.04f;
+    for (size_t i = 0; i < T * D; i++) m->w[m->off_pos_emb + i] = rand_unif(&st) * 0.02f;
+
+    float s_d = 1.0f / sqrtf((float)D);
+    float s_res = 1.0f / sqrtf((float)(2 * cfg.n_layers));
+    HydraLayerLayout ly = m->layer_lay;
+    for (int l = 0; l < cfg.n_layers; l++) {
+        float *lw = m->w + m->off_layers + (size_t)l * ly.total;
+        for (int d = 0; d < cfg.d_model; d++) {
+            lw[ly.ln1 + d] = 1.0f;
+            lw[ly.ln2 + d] = 1.0f;
+        }
+        for (int k = 0; k < HYDRA_N_TAPS; k++) {
+            float sc = 0.30f / sqrtf((float)(k + 1));
+            for (int d = 0; d < cfg.d_model; d++) {
+                lw[ly.conv + (size_t)k * D + d] = rand_unif(&st) * sc;
+            }
+        }
+        for (size_t i = 0; i < 4 * D * D; i++) lw[ly.wq + i] = rand_unif(&st) * s_d * 0.6f;
+        for (size_t i = 0; i < D * D; i++) lw[ly.wo + i] *= s_res;
+
+        /* Multi-scale decay logits spanning sigmoid ~ 0.50 .. 0.97 */
+        for (int h = 0; h < cfg.n_heads; h++) {
+            float frac = cfg.n_heads > 1 ? ((float)h / (float)(cfg.n_heads - 1)) : 0.5f;
+            lw[ly.decay + h] = frac * 3.5f;
+        }
+        for (size_t i = 0; i < (size_t)cfg.n_experts * D; i++) lw[ly.router + i] = rand_unif(&st) * s_d * 0.4f;
+        for (size_t i = 0; i < (size_t)cfg.n_experts * cfg.exp_h * D; i++) lw[ly.ew1 + i] = rand_unif(&st) * s_d;
+        float s_e2 = (1.0f / sqrtf((float)(cfg.exp_h * 4))) * s_res;
+        for (size_t i = 0; i < (size_t)cfg.n_experts * D * cfg.exp_h; i++) lw[ly.ew2 + i] = rand_unif(&st) * s_e2;
+
+        for (size_t i = 0; i < (size_t)cfg.gpu_h * D; i++) lw[ly.gw1 + i] = rand_unif(&st) * s_d;
+        float s_g2 = (1.0f / sqrtf((float)(cfg.gpu_h * 4))) * s_res;
+        for (size_t i = 0; i < D * (size_t)cfg.gpu_h; i++) lw[ly.gw2 + i] = rand_unif(&st) * s_g2;
+    }
+
+    for (size_t d = 0; d < D; d++) m->w[m->off_lnf + d] = 1.0f;
+    for (size_t i = 0; i < V * D; i++) m->w[m->off_head + i] = rand_unif(&st) * 0.04f;
+    return m;
+}
+
+static void free_int8_experts(HydraInt8Experts *q) {
+    if (!q) return;
+    free(q->ew1_q); free(q->ew1_s);
+    free(q->ew2_q); free(q->ew2_s);
+    free(q);
+}
+
+void hydra_model_free(HydraModel *m) {
+    if (!m) return;
+    free_int8_experts(m->q8);
+    free(m->w);
+    free(m);
+}
+
+int hydra_model_save(const HydraModel *m, const char *path) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return 0;
+    uint32_t magic = HYDRA_MAGIC;
+    uint32_t ver = 2;
+    fwrite(&magic, sizeof(uint32_t), 1, fp);
+    fwrite(&ver, sizeof(uint32_t), 1, fp);
+    fwrite(&m->cfg, sizeof(HydraConfig), 1, fp);
+    size_t written = fwrite(m->w, sizeof(float), m->total_params, fp);
+    fclose(fp);
+    return written == m->total_params;
+}
+
+HydraModel *hydra_model_load(const char *path) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    uint32_t magic = 0, ver = 0;
+    HydraConfig cfg;
+    if (fread(&magic, sizeof(uint32_t), 1, fp) != 1 ||
+        fread(&ver, sizeof(uint32_t), 1, fp) != 1 ||
+        fread(&cfg, sizeof(HydraConfig), 1, fp) != 1 ||
+        magic != HYDRA_MAGIC || ver != 2) {
+        fclose(fp);
+        return NULL;
+    }
+    HydraModel *m = hydra_model_create(cfg, 1u);
+    if (fread(m->w, sizeof(float), m->total_params, fp) != m->total_params) {
+        hydra_model_free(m);
+        fclose(fp);
+        return NULL;
+    }
+    fclose(fp);
+    return m;
+}
+
+/* ---- INT8 Symmetric Per-Row Quantizer for CPU L2-Resident Micro-Experts ---- */
+static void quantize_rows_i8(const float *src, int8_t *dst_q, float *dst_s, size_t n_rows, size_t cols) {
+    for (size_t r = 0; r < n_rows; r++) {
+        const float *row = src + r * cols;
+        int8_t *qrow = dst_q + r * cols;
+        float amax = 0.0f;
+        for (size_t c = 0; c < cols; c++) {
+            float a = fabsf(row[c]);
+            if (a > amax) amax = a;
+        }
+        float scale = amax > 1e-8f ? (amax / 127.0f) : 1.0f;
+        float inv_s = 1.0f / scale;
+        dst_s[r] = scale;
+        for (size_t c = 0; c < cols; c++) {
+            int q = (int)lrintf(row[c] * inv_s);
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            qrow[c] = (int8_t)q;
+        }
+    }
+}
+
+void hydra_model_quantize_experts_int8(HydraModel *m) {
+    free_int8_experts(m->q8);
+    HydraInt8Experts *q = (HydraInt8Experts *)calloc(1, sizeof(HydraInt8Experts));
+    size_t L  = (size_t)m->cfg.n_layers;
+    size_t E  = (size_t)m->cfg.n_experts;
+    size_t EH = (size_t)m->cfg.exp_h;
+    size_t D  = (size_t)m->cfg.d_model;
+
+    size_t n1_rows = L * E * EH;
+    size_t n2_rows = L * E * D;
+    q->ew1_q = (int8_t *)malloc(n1_rows * D);
+    q->ew1_s = (float  *)malloc(n1_rows * sizeof(float));
+    q->ew2_q = (int8_t *)malloc(n2_rows * EH);
+    q->ew2_s = (float  *)malloc(n2_rows * sizeof(float));
+    q->total_bytes = n1_rows * D + n1_rows * sizeof(float) + n2_rows * EH + n2_rows * sizeof(float);
+
+    HydraLayerLayout ly = m->layer_lay;
+    for (size_t l = 0; l < L; l++) {
+        const float *lw = m->w + m->off_layers + l * ly.total;
+        quantize_rows_i8(lw + ly.ew1, q->ew1_q + l * E * EH * D, q->ew1_s + l * E * EH, E * EH, D);
+        quantize_rows_i8(lw + ly.ew2, q->ew2_q + l * E * D * EH, q->ew2_s + l * E * D, E * D, EH);
+    }
+    m->q8 = q;
+}
+
+/* ---- Activations Allocation ---- */
+HydraActs *hydra_acts_create(HydraConfig cfg) {
+    HydraActs *a = (HydraActs *)calloc(1, sizeof(HydraActs));
+    a->cfg = cfg;
+    size_t L  = (size_t)cfg.n_layers;
+    size_t T  = (size_t)cfg.seq_len;
+    size_t D  = (size_t)cfg.d_model;
+    size_t H  = (size_t)cfg.n_heads;
+    size_t HD = D / H;
+    size_t EH = (size_t)cfg.exp_h;
+    size_t GH = (size_t)cfg.gpu_h;
+    size_t V  = (size_t)cfg.vocab_size;
+
+    a->x_in    = (float *)calloc((L + 1) * T * D, sizeof(float));
+    a->xn1     = (float *)calloc(L * T * D, sizeof(float));
+    a->inv1    = (float *)calloc(L * T, sizeof(float));
+    a->cpre    = (float *)calloc(L * T * D, sizeof(float));
+    a->xc      = (float *)calloc(L * T * D, sizeof(float));
+    a->Q       = (float *)calloc(L * T * D, sizeof(float));
+    a->K       = (float *)calloc(L * T * D, sizeof(float));
+    a->V       = (float *)calloc(L * T * D, sizeof(float));
+    a->S_hist  = (float *)calloc(L * H * T * HD * HD, sizeof(float));
+    a->Z_hist  = (float *)calloc(L * H * T * HD, sizeof(float));
+    a->D_hist  = (float *)calloc(L * H * T, sizeof(float));
+    a->C       = (float *)calloc(L * T * D, sizeof(float));
+    a->mid     = (float *)calloc(L * T * D, sizeof(float));
+    a->xm      = (float *)calloc(L * T * D, sizeof(float));
+    a->inv2    = (float *)calloc(L * T, sizeof(float));
+    a->top_idx = (int   *)calloc(L * T * 2, sizeof(int));
+    a->top_w   = (float *)calloc(L * T * 2, sizeof(float));
+    a->moe_pre = (float *)calloc(L * T * 2 * EH, sizeof(float));
+    a->gpu_pre = (float *)calloc(L * T * GH, sizeof(float));
+    a->gpu_act = (float *)calloc(L * T * GH, sizeof(float));
+    a->lnf_out = (float *)calloc(T * D, sizeof(float));
+    a->lnf_inv = (float *)calloc(T, sizeof(float));
+    a->logits  = (float *)calloc(T * V, sizeof(float));
+
+    /* Scratch buffers for backward pass (d_x, d_mix, d_xm, dC, dQ, dK, dV, d_xc, d_xn1, d_gh, d_logits) */
+    size_t max_buf = 9 * T * D + T * GH + T * V + T * (size_t)cfg.n_experts;
+    a->bwd_tmp = (float *)calloc(max_buf, sizeof(float));
+    a->bwd_tmp_floats = max_buf;
+    return a;
+}
+
+void hydra_acts_free(HydraActs *a) {
+    if (!a) return;
+    free(a->x_in); free(a->xn1); free(a->inv1); free(a->cpre); free(a->xc);
+    free(a->Q); free(a->K); free(a->V); free(a->S_hist); free(a->Z_hist); free(a->D_hist);
+    free(a->C); free(a->mid); free(a->xm); free(a->inv2);
+    free(a->top_idx); free(a->top_w); free(a->moe_pre);
+    free(a->gpu_pre); free(a->gpu_act);
+    free(a->lnf_out); free(a->lnf_inv); free(a->logits);
+    free(a->bwd_tmp);
+    free(a);
+}
+
+/* ---- Forward & Exact Analytical Backward (Apple AMX cblas_sgemm accelerated!) ---- */
+static double hydra_forward_backward_f64(
+    const HydraModel *m,
+    HydraActs *a,
+    const uint8_t *tokens,
+    float *grad_out,
+    float grad_scale
+) {
+    const HydraConfig c = m->cfg;
+    const HydraLayerLayout ly = m->layer_lay;
+    const int T = c.seq_len, D = c.d_model, H = c.n_heads, HD = D / H, HD2 = HD * HD;
+    const int E = c.n_experts, EH = c.exp_h, GH = c.gpu_h, V = c.vocab_size, L = c.n_layers;
+    const float inv_hd = 1.0f / sqrtf((float)HD);
+
+    /* 1. Token + Position Embeddings */
+    const float *tok_emb = m->w + m->off_tok_emb;
+    const float *pos_emb = m->w + m->off_pos_emb;
+    for (int t = 0; t < T; t++) {
+        int tok = tokens[t] % V;
+        const float *te = tok_emb + (size_t)tok * D;
+        const float *pe = pos_emb + (size_t)t * D;
+        float *dst = a->x_in + (size_t)t * D;
+        for (int d = 0; d < D; d++) dst[d] = te[d] + pe[d];
+    }
+
+    float *router_scores = a->bwd_tmp; /* [T, E] temporary during forward */
+
+    /* 2. Forward through all L HYDRA-UMA v2 layers */
+    for (int l = 0; l < L; l++) {
+        const float *lw = m->w + m->off_layers + (size_t)l * ly.total;
+        const float *x_in = a->x_in + (size_t)l * T * D;
+        float *x_next = a->x_in + (size_t)(l + 1) * T * D;
+        float *xn1    = a->xn1  + (size_t)l * T * D;
+        float *inv1   = a->inv1 + (size_t)l * T;
+        float *cpre   = a->cpre + (size_t)l * T * D;
+        float *xc     = a->xc   + (size_t)l * T * D;
+        float *Q      = a->Q    + (size_t)l * T * D;
+        float *K      = a->K    + (size_t)l * T * D;
+        float *Vbuf   = a->V    + (size_t)l * T * D;
+        float *Sh_l   = a->S_hist + (size_t)l * H * T * HD2;
+        float *Zh_l   = a->Z_hist + (size_t)l * H * T * HD;
+        float *Dh_l   = a->D_hist + (size_t)l * H * T;
+        float *Cbuf   = a->C    + (size_t)l * T * D;
+        float *mid    = a->mid  + (size_t)l * T * D;
+        float *xm     = a->xm   + (size_t)l * T * D;
+        float *inv2   = a->inv2 + (size_t)l * T;
+        int   *tidx   = a->top_idx + (size_t)l * T * 2;
+        float *tw     = a->top_w   + (size_t)l * T * 2;
+        float *mpre   = a->moe_pre + (size_t)l * T * 2 * EH;
+        float *gpre   = a->gpu_pre + (size_t)l * T * GH;
+        float *gact   = a->gpu_act + (size_t)l * T * GH;
+
+        /* Pre-RMSNorm + DilConv */
+        rmsnorm_fwd_seq(x_in, lw + ly.ln1, xn1, inv1, T, D);
+        const float *cw = lw + ly.conv;
+        for (int t = 0; t < T; t++) {
+            const float *xnt = xn1 + (size_t)t * D;
+            float *cpt = cpre + (size_t)t * D;
+            float *xct = xc   + (size_t)t * D;
+            for (int d = 0; d < D; d++) {
+                float acc = 0.0f;
+                for (int k = 0; k < HYDRA_N_TAPS; k++) {
+                    int s = t - TAPS[k];
+                    if (s >= 0) acc += cw[(size_t)k * D + d] * xn1[(size_t)s * D + d];
+                }
+                cpt[d] = acc;
+                xct[d] = xnt[d] + softsign_(acc);
+            }
+        }
+
+        /* AMX BLAS Q, K, V projections */
+        matmul_nt(T, D, D, xc, lw + ly.wq, Q, 0.0f);
+        matmul_nt(T, D, D, xc, lw + ly.wk, K, 0.0f);
+        matmul_nt(T, D, D, xc, lw + ly.wv, Vbuf, 0.0f);
+
+        /* O(1) Normalized Multi-Scale GLA Recurrence */
+        const float *dec = lw + ly.decay;
+        for (int h = 0; h < H; h++) {
+            int ho = h * HD;
+            float ah = sigm_(dec[h]);
+            float S[64 * 64]; /* HD <= 64 */
+            float Z[64];
+            memset(S, 0, (size_t)HD2 * sizeof(float));
+            memset(Z, 0, (size_t)HD * sizeof(float));
+            float *Sh_base = Sh_l + (size_t)h * T * HD2;
+            float *Zh_base = Zh_l + (size_t)h * T * HD;
+            float *Dh_base = Dh_l + (size_t)h * T;
+
+            for (int t = 0; t < T; t++) {
+                const float *qt = Q + (size_t)t * D + ho;
+                const float *kt = K + (size_t)t * D + ho;
+                const float *vt = Vbuf + (size_t)t * D + ho;
+                float fq[64], fk[64];
+                for (int d = 0; d < HD; d++) {
+                    fq[d] = phi_(qt[d]) * inv_hd;
+                    fk[d] = phi_(kt[d]) * inv_hd;
+                }
+                for (int i = 0; i < HD; i++) {
+                    float ki = fk[i];
+                    Z[i] = ah * Z[i] + ki;
+                    float *Si = S + i * HD;
+                    for (int j = 0; j < HD; j++) Si[j] = ah * Si[j] + ki * vt[j];
+                }
+                memcpy(Sh_base + (size_t)t * HD2, S, (size_t)HD2 * sizeof(float));
+                memcpy(Zh_base + (size_t)t * HD, Z, (size_t)HD * sizeof(float));
+                float denom = 1e-4f + dot_f32_neon(fq, Z, HD);
+                Dh_base[t] = denom;
+                float inv_den = 1.0f / denom;
+                float *ct = Cbuf + (size_t)t * D + ho;
+                for (int j = 0; j < HD; j++) {
+                    float acc = 0.0f;
+                    for (int i = 0; i < HD; i++) acc += fq[i] * S[i * HD + j];
+                    ct[j] = acc * inv_den;
+                }
+            }
+        }
+
+        /* Wo projection -> x_next starts with x_in + (xc - xn1) + gla_out (= mid!) */
+        matmul_nt(T, D, D, Cbuf, lw + ly.wo, mid, 0.0f);
+        for (size_t i = 0; i < (size_t)T * D; i++) {
+            mid[i] = x_in[i] + (xc[i] - xn1[i]) + mid[i];
+        }
+        memcpy(x_next, mid, (size_t)T * D * sizeof(float));
+
+        /* Post-Mixer RMSNorm2 -> Parallel [CPU L2 Top-2 MoE || GPU Shared Dense FFN] */
+        rmsnorm_fwd_seq(mid, lw + ly.ln2, xm, inv2, T, D);
+
+        /* Branch B (GPU Shared Dense SiLU FFN via AMX BLAS) -> accumulates directly into x_next! */
+        matmul_nt(T, GH, D, xm, lw + ly.gw1, gpre, 0.0f);
+        for (size_t i = 0; i < (size_t)T * GH; i++) gact[i] = silu_(gpre[i]);
+        matmul_nt(T, D, GH, gact, lw + ly.gw2, x_next, 1.0f);
+
+        /* Branch A (CPU L2 Top-2-of-16 ReLU^2 Micro-MoE) -> accumulates into x_next! */
+        matmul_nt(T, E, D, xm, lw + ly.router, router_scores, 0.0f);
+        const float *ew1 = lw + ly.ew1;
+        const float *ew2 = lw + ly.ew2;
+        for (int t = 0; t < T; t++) {
+            const float *rs = router_scores + (size_t)t * E;
+            int e0 = 0, e1 = 1;
+            float s0 = -1e30f, s1 = -1e30f;
+            for (int e = 0; e < E; e++) {
+                if (rs[e] > s0) { s1 = s0; e1 = e0; s0 = rs[e]; e0 = e; }
+                else if (rs[e] > s1) { s1 = rs[e]; e1 = e; }
+            }
+            float mx = s0 > s1 ? s0 : s1;
+            float w0 = expf(s0 - mx), w1 = expf(s1 - mx);
+            float inv_w = 1.0f / (w0 + w1);
+            w0 *= inv_w; w1 *= inv_w;
+            tidx[t * 2 + 0] = e0; tidx[t * 2 + 1] = e1;
+            tw[t * 2 + 0]   = w0; tw[t * 2 + 1]   = w1;
+
+            const float *xmt = xm + (size_t)t * D;
+            float *xnt_out = x_next + (size_t)t * D;
+            int exps[2] = {e0, e1};
+            float ews[2] = {w0, w1};
+            for (int k = 0; k < 2; k++) {
+                int e = exps[k];
+                float ew = ews[k];
+                const float *w1e = ew1 + (size_t)e * EH * D;
+                const float *w2e = ew2 + (size_t)e * D * EH;
+                float *pre = mpre + (size_t)(t * 2 + k) * EH;
+                float act[128];
+                for (int h = 0; h < EH; h++) {
+                    float s = dot_f32_neon(w1e + (size_t)h * D, xmt, D);
+                    pre[h] = s;
+                    act[h] = s > 0.0f ? (s * s) : 0.0f;
+                }
+                for (int d = 0; d < D; d++) {
+                    const float *wd = w2e + (size_t)d * EH;
+                    float s = 0.0f;
+                    for (int h = 0; h < EH; h++) {
+                        if (act[h] > 0.0f) s += wd[h] * act[h];
+                    }
+                    xnt_out[d] += ew * s;
+                }
+            }
+        }
+    }
+
+    /* 3. Final RMSNorm + AMX BLAS LM Head + Cross-Entropy Loss */
+    const float *x_final = a->x_in + (size_t)L * T * D;
+    rmsnorm_fwd_seq(x_final, m->w + m->off_lnf, a->lnf_out, a->lnf_inv, T, D);
+    matmul_nt(T, V, D, a->lnf_out, m->w + m->off_head, a->logits, 0.0f);
+
+    double loss = 0.0;
+    float *d_logits = a->bwd_tmp;
+    for (int t = 0; t < T; t++) {
+        float *lt = a->logits + (size_t)t * V;
+        float mx = -1e30f;
+        for (int v = 0; v < V; v++) if (lt[v] > mx) mx = lt[v];
+        double sum = 0.0;
+        for (int v = 0; v < V; v++) { lt[v] = expf(lt[v] - mx); sum += (double)lt[v]; }
+        double inv_s = 1.0 / sum;
+        int tgt = tokens[t + 1] % V;
+        double p_tgt = (double)lt[tgt] * inv_s;
+        loss -= log(p_tgt > 1e-12 ? p_tgt : 1e-12);
+        if (grad_out) {
+            float *dlt = d_logits + (size_t)t * V;
+            float sc = grad_scale / (float)T;
+            for (int v = 0; v < V; v++) {
+                dlt[v] = ((float)((double)lt[v] * inv_s) - (v == tgt ? 1.0f : 0.0f)) * sc;
+            }
+        }
+    }
+    loss /= (double)T;
+    if (!grad_out) return loss;
+
+    /* 4. Backward through LM Head & Final RMSNorm */
+    float *d_lnf_out = d_logits + (size_t)T * V;
+    float *d_x       = d_lnf_out + (size_t)T * D;
+    float *d_xm      = d_x       + (size_t)T * D;
+    float *dC        = d_xm      + (size_t)T * D;
+    float *dQ        = dC        + (size_t)T * D;
+    float *dK        = dQ        + (size_t)T * D;
+    float *dV        = dK        + (size_t)T * D;
+    float *d_xc      = dV        + (size_t)T * D;
+    float *d_xn1     = d_xc      + (size_t)T * D;
+    float *d_gh      = d_xn1     + (size_t)T * D;
+
+    matmul_tn(V, D, T, d_logits, a->lnf_out, grad_out + m->off_head, 1.0f);
+    matmul_nn(T, D, V, d_logits, m->w + m->off_head, d_lnf_out, 0.0f);
+
+    memset(d_x, 0, (size_t)T * D * sizeof(float));
+    rmsnorm_bwd_seq(x_final, m->w + m->off_lnf, a->lnf_inv, d_lnf_out, d_x, grad_out + m->off_lnf, T, D);
+
+    /* 5. Backward through all L layers */
+    for (int l = L - 1; l >= 0; l--) {
+        const float *lw  = m->w + m->off_layers + (size_t)l * ly.total;
+        float       *dlw = grad_out + m->off_layers + (size_t)l * ly.total;
+
+        const float *x_in = a->x_in + (size_t)l * T * D;
+        const float *xn1  = a->xn1  + (size_t)l * T * D;
+        const float *inv1 = a->inv1 + (size_t)l * T;
+        const float *cpre = a->cpre + (size_t)l * T * D;
+        const float *xc   = a->xc   + (size_t)l * T * D;
+        const float *Q    = a->Q    + (size_t)l * T * D;
+        const float *K    = a->K    + (size_t)l * T * D;
+        const float *Vbuf = a->V    + (size_t)l * T * D;
+        const float *Sh_l = a->S_hist + (size_t)l * H * T * HD2;
+        const float *Zh_l = a->Z_hist + (size_t)l * H * T * HD;
+        const float *Dh_l = a->D_hist + (size_t)l * H * T;
+        const float *Cbuf = a->C    + (size_t)l * T * D;
+        const float *mid  = a->mid  + (size_t)l * T * D;
+        const float *xm   = a->xm   + (size_t)l * T * D;
+        const float *inv2 = a->inv2 + (size_t)l * T;
+        const int   *tidx = a->top_idx + (size_t)l * T * 2;
+        const float *tw   = a->top_w   + (size_t)l * T * 2;
+        const float *mpre = a->moe_pre + (size_t)l * T * 2 * EH;
+        const float *gpre = a->gpu_pre + (size_t)l * T * GH;
+        const float *gact = a->gpu_act + (size_t)l * T * GH;
+
+        /* GPU Shared Dense FFN backward via AMX BLAS -> d_xm */
+        matmul_tn(D, GH, T, d_x, gact, dlw + ly.gw2, 1.0f);
+        matmul_nn(T, GH, D, d_x, lw + ly.gw2, d_gh, 0.0f);
+        for (size_t i = 0; i < (size_t)T * GH; i++) d_gh[i] *= silu_g_(gpre[i]);
+        matmul_tn(GH, D, T, d_gh, xm, dlw + ly.gw1, 1.0f);
+        matmul_nn(T, D, GH, d_gh, lw + ly.gw1, d_xm, 0.0f);
+
+        /* CPU Top-2 MoE backward -> accumulates into SAME d_xm */
+        const float *rtr = lw + ly.router, *ew1 = lw + ly.ew1, *ew2 = lw + ly.ew2;
+        float *drtr = dlw + ly.router, *dew1 = dlw + ly.ew1, *dew2 = dlw + ly.ew2;
+        for (int t = 0; t < T; t++) {
+            const float *dot = d_x + (size_t)t * D;
+            const float *xmt = xm + (size_t)t * D;
+            float *dxmt = d_xm + (size_t)t * D;
+            int exps[2] = {tidx[t * 2 + 0], tidx[t * 2 + 1]};
+            float ews[2] = {tw[t * 2 + 0], tw[t * 2 + 1]};
+            float d_ew[2] = {0.0f, 0.0f};
+
+            for (int k = 0; k < 2; k++) {
+                int e = exps[k];
+                float ew = ews[k];
+                const float *w1e = ew1 + (size_t)e * EH * D;
+                const float *w2e = ew2 + (size_t)e * D * EH;
+                float *dw1e = dew1 + (size_t)e * EH * D;
+                float *dw2e = dew2 + (size_t)e * D * EH;
+                const float *pre = mpre + (size_t)(t * 2 + k) * EH;
+                float act[128], d_act[128];
+                for (int h = 0; h < EH; h++) {
+                    act[h] = pre[h] > 0.0f ? (pre[h] * pre[h]) : 0.0f;
+                    d_act[h] = 0.0f;
+                }
+                for (int d = 0; d < D; d++) {
+                    float g = dot[d];
+                    const float *wd = w2e + (size_t)d * EH;
+                    float *dwd = dw2e + (size_t)d * EH;
+                    float y_ed = 0.0f;
+                    for (int h = 0; h < EH; h++) {
+                        if (act[h] > 0.0f) {
+                            y_ed += wd[h] * act[h];
+                            dwd[h] += (ew * g) * act[h];
+                            d_act[h] += (ew * g) * wd[h];
+                        }
+                    }
+                    d_ew[k] += g * y_ed;
+                }
+                for (int h = 0; h < EH; h++) {
+                    if (pre[h] > 0.0f) {
+                        float dp = d_act[h] * (2.0f * pre[h]);
+                        const float *wh = w1e + (size_t)h * D;
+                        float *dwh = dw1e + (size_t)h * D;
+                        for (int d = 0; d < D; d++) {
+                            dwh[d] += dp * xmt[d];
+                            dxmt[d] += dp * wh[d];
+                        }
+                    }
+                }
+            }
+            float dot_w = ews[0] * d_ew[0] + ews[1] * d_ew[1];
+            for (int k = 0; k < 2; k++) {
+                float dsc = ews[k] * (d_ew[k] - dot_w);
+                const float *re = rtr + (size_t)exps[k] * D;
+                float *dre = drtr + (size_t)exps[k] * D;
+                for (int d = 0; d < D; d++) {
+                    dre[d] += dsc * xmt[d];
+                    dxmt[d] += dsc * re[d];
+                }
+            }
+        }
+
+        /* RMSNorm2 backward: d_mid accumulates directly into d_x (since x_next = mid + ffn!) */
+        rmsnorm_bwd_seq(mid, lw + ly.ln2, inv2, d_xm, d_x, dlw + ly.ln2, T, D);
+
+        /* Now d_x holds d_mid! mid = x_in + (xc - xn1) + gla_out */
+        matmul_tn(D, D, T, d_x, Cbuf, dlw + ly.wo, 1.0f);
+        matmul_nn(T, D, D, d_x, lw + ly.wo, dC, 0.0f);
+
+        /* BPTT through Normalized Multi-Scale GLA */
+        memset(dQ, 0, (size_t)T * D * sizeof(float));
+        memset(dK, 0, (size_t)T * D * sizeof(float));
+        memset(dV, 0, (size_t)T * D * sizeof(float));
+        const float *dec = lw + ly.decay;
+        float *ddec = dlw + ly.decay;
+        for (int h = 0; h < H; h++) {
+            int ho = h * HD;
+            float ah = sigm_(dec[h]);
+            const float *Sh_base = Sh_l + (size_t)h * T * HD2;
+            const float *Zh_base = Zh_l + (size_t)h * T * HD;
+            const float *Dh_base = Dh_l + (size_t)h * T;
+            float dS[64 * 64], dZ[64];
+            memset(dS, 0, (size_t)HD2 * sizeof(float));
+            memset(dZ, 0, (size_t)HD * sizeof(float));
+            float d_ah = 0.0f;
+
+            for (int t = T - 1; t >= 0; t--) {
+                const float *qt  = Q    + (size_t)t * D + ho;
+                const float *kt  = K    + (size_t)t * D + ho;
+                const float *vt  = Vbuf + (size_t)t * D + ho;
+                const float *ct  = Cbuf + (size_t)t * D + ho;
+                const float *dct = dC   + (size_t)t * D + ho;
+                const float *St  = Sh_base + (size_t)t * HD2;
+                const float *Zt  = Zh_base + (size_t)t * HD;
+                float inv_den = 1.0f / Dh_base[t];
+                float *dqt = dQ + (size_t)t * D + ho;
+                float *dkt = dK + (size_t)t * D + ho;
+                float *dvt = dV + (size_t)t * D + ho;
+
+                float fq[64], fk[64], d_num[64];
+                for (int d = 0; d < HD; d++) {
+                    fq[d] = phi_(qt[d]) * inv_hd;
+                    fk[d] = phi_(kt[d]) * inv_hd;
+                }
+                float d_denom = 0.0f;
+                for (int j = 0; j < HD; j++) {
+                    d_num[j] = dct[j] * inv_den;
+                    d_denom -= dct[j] * ct[j] * inv_den;
+                }
+                for (int i = 0; i < HD; i++) {
+                    float dfq = d_denom * Zt[i];
+                    dZ[i] += d_denom * fq[i];
+                    const float *Si = St + i * HD;
+                    float *dSi = dS + i * HD;
+                    for (int j = 0; j < HD; j++) {
+                        dfq += d_num[j] * Si[j];
+                        dSi[j] += fq[i] * d_num[j];
+                    }
+                    dqt[i] += dfq * phi_g_(qt[i]) * inv_hd;
+                }
+                const float *Sp = (t > 0) ? (Sh_base + (size_t)(t - 1) * HD2) : NULL;
+                const float *Zp = (t > 0) ? (Zh_base + (size_t)(t - 1) * HD) : NULL;
+                for (int i = 0; i < HD; i++) {
+                    float dfk = dZ[i];
+                    if (Zp) d_ah += dZ[i] * Zp[i];
+                    dZ[i] *= ah;
+                    float ki = fk[i];
+                    float *dSi = dS + i * HD;
+                    const float *Spi = Sp ? (Sp + i * HD) : NULL;
+                    for (int j = 0; j < HD; j++) {
+                        float g = dSi[j];
+                        dfk += g * vt[j];
+                        dvt[j] += g * ki;
+                        if (Spi) d_ah += g * Spi[j];
+                        dSi[j] = g * ah;
+                    }
+                    dkt[i] += dfk * phi_g_(kt[i]) * inv_hd;
+                }
+            }
+            ddec[h] += d_ah * ah * (1.0f - ah);
+        }
+
+        /* Q, K, V projections backward via AMX BLAS -> d_xc */
+        matmul_tn(D, D, T, dQ, xc, dlw + ly.wq, 1.0f);
+        matmul_tn(D, D, T, dK, xc, dlw + ly.wk, 1.0f);
+        matmul_tn(D, D, T, dV, xc, dlw + ly.wv, 1.0f);
+        matmul_nn(T, D, D, dQ, lw + ly.wq, d_xc, 0.0f);
+        matmul_nn(T, D, D, dK, lw + ly.wk, d_xc, 1.0f);
+        matmul_nn(T, D, D, dV, lw + ly.wv, d_xc, 1.0f);
+
+        /* DilConv backward (with direct skip from d_x!) -> d_xn1 -> RMSNorm1 -> d_x */
+        memset(d_xn1, 0, (size_t)T * D * sizeof(float));
+        const float *cw = lw + ly.conv;
+        float *dcw = dlw + ly.conv;
+        for (int t = 0; t < T; t++) {
+            const float *dxct = d_xc + (size_t)t * D;
+            const float *dmix = d_x  + (size_t)t * D;
+            const float *cpt  = cpre + (size_t)t * D;
+            for (int d = 0; d < D; d++) {
+                d_xn1[(size_t)t * D + d] += dxct[d];
+                float dcp = (dxct[d] + dmix[d]) * softsign_g_(cpt[d]);
+                for (int k = 0; k < HYDRA_N_TAPS; k++) {
+                    int s = t - TAPS[k];
+                    if (s >= 0) {
+                        dcw[(size_t)k * D + d] += dcp * xn1[(size_t)s * D + d];
+                        d_xn1[(size_t)s * D + d] += dcp * cw[(size_t)k * D + d];
+                    }
+                }
+            }
+        }
+        rmsnorm_bwd_seq(x_in, lw + ly.ln1, inv1, d_xn1, d_x, dlw + ly.ln1, T, D);
+    }
+
+    /* 6. Embeddings backward */
+    float *dtok = grad_out + m->off_tok_emb;
+    float *dpos = grad_out + m->off_pos_emb;
+    for (int t = 0; t < T; t++) {
+        int tok = tokens[t] % V;
+        float *dte = dtok + (size_t)tok * D;
+        float *dpe = dpos + (size_t)t * D;
+        const float *dxt = d_x + (size_t)t * D;
+        for (int d = 0; d < D; d++) { dte[d] += dxt[d]; dpe[d] += dxt[d]; }
+    }
+    return loss;
+}
+
+float hydra_forward_backward(
+    const HydraModel *m,
+    HydraActs *a,
+    const uint8_t *tokens,
+    float *grad_out,
+    float grad_scale
+) {
+    return (float)hydra_forward_backward_f64(m, a, tokens, grad_out, grad_scale);
+}
+
+/* ---- O(1) Autoregressive Single-Token Decode (FP32 or INT8 L2-Resident NEON Experts!) ---- */
+HydraDecodeState *hydra_decode_state_create(const HydraModel *m) {
+    HydraDecodeState *st = (HydraDecodeState *)calloc(1, sizeof(HydraDecodeState));
+    st->n_layers = m->cfg.n_layers;
+    st->d_model  = m->cfg.d_model;
+    st->n_heads  = m->cfg.n_heads;
+    st->head_dim = m->cfg.d_model / m->cfg.n_heads;
+    st->layer_state_floats = (size_t)HYDRA_RING_SZ * st->d_model
+                           + (size_t)st->n_heads * st->head_dim * st->head_dim
+                           + (size_t)st->n_heads * st->head_dim;
+    st->buf = (float *)calloc((size_t)st->n_layers * st->layer_state_floats, sizeof(float));
+    return st;
+}
+
+void hydra_decode_state_reset(HydraDecodeState *st) {
+    memset(st->buf, 0, (size_t)st->n_layers * st->layer_state_floats * sizeof(float));
+}
+
+void hydra_decode_state_free(HydraDecodeState *st) {
+    if (!st) return;
+    free(st->buf);
+    free(st);
+}
+
+void hydra_decode_step(
+    const HydraModel *m,
+    HydraDecodeState *st,
+    uint8_t token,
+    int pos,
+    int use_int8_experts,
+    float *logits_out
+) {
+    const HydraConfig c = m->cfg;
+    const HydraLayerLayout ly = m->layer_lay;
+    const int D = c.d_model, H = c.n_heads, HD = D / H, HD2 = HD * HD;
+    const int E = c.n_experts, EH = c.exp_h, GH = c.gpu_h, V = c.vocab_size, L = c.n_layers;
+    const float inv_hd = 1.0f / sqrtf((float)HD);
+
+    float x[512], xn1[512], xc[512], q[512], kv[512], vv[512], ctx[512], mid[512], xm[512], ga[1024];
+    int tok = token % V;
+    int p_clamped = pos < c.seq_len ? pos : (c.seq_len - 1);
+    const float *te = m->w + m->off_tok_emb + (size_t)tok * D;
+    const float *pe = m->w + m->off_pos_emb + (size_t)p_clamped * D;
+    for (int d = 0; d < D; d++) x[d] = te[d] + pe[d];
+
+    int use_q8 = use_int8_experts && (m->q8 != NULL);
+
+    for (int l = 0; l < L; l++) {
+        const float *lw = m->w + m->off_layers + (size_t)l * ly.total;
+        float *lstate = st->buf + (size_t)l * st->layer_state_floats;
+        float *ring  = lstate;
+        float *S_all = ring + (size_t)HYDRA_RING_SZ * D;
+        float *Z_all = S_all + (size_t)H * HD2;
+
+        rmsnorm_fwd_seq(x, lw + ly.ln1, xn1, NULL, 1, D);
+
+        int cur = pos % HYDRA_RING_SZ;
+        memcpy(ring + (size_t)cur * D, xn1, (size_t)D * sizeof(float));
+        const float *cw = lw + ly.conv;
+        for (int d = 0; d < D; d++) {
+            float acc = 0.0f;
+            for (int k = 0; k < HYDRA_N_TAPS; k++) {
+                if (pos >= TAPS[k]) {
+                    int slot = (pos - TAPS[k]) % HYDRA_RING_SZ;
+                    acc += cw[(size_t)k * D + d] * ring[(size_t)slot * D + d];
+                }
+            }
+            xc[d] = xn1[d] + softsign_(acc);
+        }
+
+        const float *wq = lw + ly.wq, *wk = lw + ly.wk, *wv = lw + ly.wv, *wo = lw + ly.wo;
+        for (int o = 0; o < D; o++) {
+            q[o]  = dot_f32_neon(wq + (size_t)o * D, xc, D);
+            kv[o] = dot_f32_neon(wk + (size_t)o * D, xc, D);
+            vv[o] = dot_f32_neon(wv + (size_t)o * D, xc, D);
+        }
+
+        const float *dec = lw + ly.decay;
+        for (int h = 0; h < H; h++) {
+            int ho = h * HD;
+            float ah = sigm_(dec[h]);
+            float *S = S_all + (size_t)h * HD2;
+            float *Z = Z_all + (size_t)h * HD;
+            float fq[64], fk[64];
+            for (int d = 0; d < HD; d++) {
+                fq[d] = phi_(q[ho + d]) * inv_hd;
+                fk[d] = phi_(kv[ho + d]) * inv_hd;
+            }
+            for (int i = 0; i < HD; i++) {
+                float ki = fk[i];
+                Z[i] = ah * Z[i] + ki;
+                float *Si = S + i * HD;
+                for (int j = 0; j < HD; j++) Si[j] = ah * Si[j] + ki * vv[ho + j];
+            }
+            float inv_den = 1.0f / (1e-4f + dot_f32_neon(fq, Z, HD));
+            for (int j = 0; j < HD; j++) {
+                float acc = 0.0f;
+                for (int i = 0; i < HD; i++) acc += fq[i] * S[i * HD + j];
+                ctx[ho + j] = acc * inv_den;
+            }
+        }
+
+        for (int o = 0; o < D; o++) {
+            float gla_o = dot_f32_neon(wo + (size_t)o * D, ctx, D);
+            mid[o] = x[o] + (xc[o] - xn1[o]) + gla_o;
+            x[o] = mid[o];
+        }
+
+        rmsnorm_fwd_seq(mid, lw + ly.ln2, xm, NULL, 1, D);
+
+        /* Branch A (CPU L2): Top-2-of-16 ReLU^2 Micro-MoE (FP32 or INT8 NEON!) */
+        const float *rtr = lw + ly.router;
+        int e0 = 0, e1 = 1;
+        float s0 = -1e30f, s1 = -1e30f;
+        for (int e = 0; e < E; e++) {
+            float sc = dot_f32_neon(rtr + (size_t)e * D, xm, D);
+            if (sc > s0) { s1 = s0; e1 = e0; s0 = sc; e0 = e; }
+            else if (sc > s1) { s1 = sc; e1 = e; }
+        }
+        float mx = s0 > s1 ? s0 : s1;
+        float w0 = expf(s0 - mx), w1 = expf(s1 - mx);
+        float inv_w = 1.0f / (w0 + w1);
+        w0 *= inv_w; w1 *= inv_w;
+        int exps[2] = {e0, e1};
+        float ews[2] = {w0, w1};
+
+        if (use_q8) {
+            const int8_t *q1_l = m->q8->ew1_q + (size_t)l * E * EH * D;
+            const float  *s1_l = m->q8->ew1_s + (size_t)l * E * EH;
+            const int8_t *q2_l = m->q8->ew2_q + (size_t)l * E * D * EH;
+            const float  *s2_l = m->q8->ew2_s + (size_t)l * E * D;
+            for (int k = 0; k < 2; k++) {
+                int e = exps[k];
+                float ew = ews[k];
+                const int8_t *q1e = q1_l + (size_t)e * EH * D;
+                const float  *s1e = s1_l + (size_t)e * EH;
+                const int8_t *q2e = q2_l + (size_t)e * D * EH;
+                const float  *s2e = s2_l + (size_t)e * D;
+                float act[128];
+                for (int h = 0; h < EH; h++) {
+                    float s = dot_i8_f32_neon(q1e + (size_t)h * D, s1e[h], xm, D);
+                    act[h] = s > 0.0f ? (s * s) : 0.0f;
+                }
+                for (int d = 0; d < D; d++) {
+                    float s = dot_i8_f32_neon(q2e + (size_t)d * EH, s2e[d], act, EH);
+                    x[d] += ew * s;
+                }
+            }
+        } else {
+            const float *ew1 = lw + ly.ew1, *ew2 = lw + ly.ew2;
+            for (int k = 0; k < 2; k++) {
+                int e = exps[k];
+                float ew = ews[k];
+                const float *w1e = ew1 + (size_t)e * EH * D;
+                const float *w2e = ew2 + (size_t)e * D * EH;
+                float act[128];
+                for (int h = 0; h < EH; h++) {
+                    float s = dot_f32_neon(w1e + (size_t)h * D, xm, D);
+                    act[h] = s > 0.0f ? (s * s) : 0.0f;
+                }
+                for (int d = 0; d < D; d++) {
+                    const float *wd = w2e + (size_t)d * EH;
+                    float s = 0.0f;
+                    for (int h = 0; h < EH; h++) if (act[h] > 0.0f) s += wd[h] * act[h];
+                    x[d] += ew * s;
+                }
+            }
+        }
+
+        /* Branch B (Shared Dense SiLU FFN) */
+        const float *gw1 = lw + ly.gw1, *gw2 = lw + ly.gw2;
+        for (int h = 0; h < GH; h++) ga[h] = silu_(dot_f32_neon(gw1 + (size_t)h * D, xm, D));
+        for (int d = 0; d < D; d++) x[d] += dot_f32_neon(gw2 + (size_t)d * GH, ga, GH);
+    }
+
+    rmsnorm_fwd_seq(x, m->w + m->off_lnf, xn1, NULL, 1, D);
+    const float *head = m->w + m->off_head;
+    for (int v = 0; v < V; v++) logits_out[v] = dot_f32_neon(head + (size_t)v * D, xn1, D);
+}
+
+/* ---- Built-in Verification Gates (Causality + Prefill == Decode + Gradient Check) ---- */
+int hydra_run_self_tests(const HydraModel *m) {
+    const HydraConfig c = m->cfg;
+    const HydraLayerLayout ly = m->layer_lay;
+    const int T = c.seq_len, V = c.vocab_size;
+    HydraActs *a = hydra_acts_create(c);
+    uint8_t *toks = (uint8_t *)malloc((size_t)(T + 1));
+    uint32_t rng = 123456u;
+    for (int i = 0; i <= T; i++) toks[i] = (uint8_t)(32 + (lcg_u32(&rng) % 90));
+
+    /* Gate A: Prefill == Autoregressive Step-by-Step Decode Equivalence across ALL layers! */
+    float *probs_prefill = (float *)malloc((size_t)T * V * sizeof(float));
+    hydra_forward_backward(m, a, toks, NULL, 0.0f);
+    for (int t = 0; t < T; t++) {
+        float *lt = a->logits + (size_t)t * V;
+        float sum = 0.0f;
+        for (int v = 0; v < V; v++) sum += lt[v];
+        for (int v = 0; v < V; v++) probs_prefill[(size_t)t * V + v] = lt[v] / sum;
+    }
+
+    /* Gate B: Strict Causality (perturbing token at T/2 must NOT change probabilities for t < T/2) */
+    uint8_t *toks_pert = (uint8_t *)malloc((size_t)(T + 1));
+    memcpy(toks_pert, toks, (size_t)(T + 1));
+    toks_pert[T / 2] = (uint8_t)((toks[T / 2] + 17) % V);
+    hydra_forward_backward(m, a, toks_pert, NULL, 0.0f);
+    float max_causal_leak = 0.0f;
+    for (int t = 0; t < T / 2; t++) {
+        float *lt = a->logits + (size_t)t * V;
+        float sum = 0.0f;
+        for (int v = 0; v < V; v++) sum += lt[v];
+        for (int v = 0; v < V; v++) {
+            float diff = fabsf((lt[v] / sum) - probs_prefill[(size_t)t * V + v]);
+            if (diff > max_causal_leak) max_causal_leak = diff;
+        }
+    }
+    free(toks_pert);
+
+    HydraDecodeState *st = hydra_decode_state_create(m);
+    float *step_logits = (float *)malloc((size_t)V * sizeof(float));
+    float max_prob_diff = 0.0f;
+    for (int t = 0; t < T; t++) {
+        hydra_decode_step(m, st, toks[t], t, 0, step_logits);
+        float mx = -1e30f;
+        for (int v = 0; v < V; v++) if (step_logits[v] > mx) mx = step_logits[v];
+        float sum = 0.0f;
+        for (int v = 0; v < V; v++) { step_logits[v] = expf(step_logits[v] - mx); sum += step_logits[v]; }
+        for (int v = 0; v < V; v++) {
+            float diff = fabsf((step_logits[v] / sum) - probs_prefill[(size_t)t * V + v]);
+            if (diff > max_prob_diff) max_prob_diff = diff;
+        }
+    }
+
+    /* Gate C: Analytical vs Numerical Gradient Check covering EVERY component type */
+    float *grad = (float *)calloc(m->total_params, sizeof(float));
+    hydra_forward_backward_f64(m, a, toks, grad, 1.0f);
+    size_t l0 = m->off_layers;
+    size_t l_last = m->off_layers + (size_t)(c.n_layers - 1) * ly.total;
+    int active_e = a->top_idx[0];
+    size_t probe_idx[] = {
+        m->off_tok_emb + (size_t)(toks[0] % V) * c.d_model + 3,
+        m->off_pos_emb + 5 * (size_t)c.d_model + 7,
+        l0 + ly.ln1 + 4,
+        l0 + ly.conv + 2 * (size_t)c.d_model + 5,
+        l0 + ly.wq + 3 * (size_t)c.d_model + 9,
+        l0 + ly.wk + 4 * (size_t)c.d_model + 2,
+        l0 + ly.wv + 1 * (size_t)c.d_model + 6,
+        l0 + ly.wo + 5 * (size_t)c.d_model + 1,
+        l0 + ly.decay + 0,
+        l0 + ly.ln2 + 8,
+        l0 + ly.router + (size_t)active_e * c.d_model + 3,
+        l0 + ly.ew1 + (size_t)active_e * c.exp_h * c.d_model + 11,
+        l0 + ly.ew2 + (size_t)active_e * c.d_model * c.exp_h + 13,
+        l0 + ly.gw1 + 7 * (size_t)c.d_model + 4,
+        l0 + ly.gw2 + 2 * (size_t)c.gpu_h + 9,
+        l_last + ly.decay + (size_t)(c.n_heads - 1),
+        m->off_lnf + 6,
+        m->off_head + 10 * (size_t)c.d_model + 2
+    };
+    const char *probe_names[] = {
+        "tok_emb", "pos_emb", "ln1", "conv", "wq", "wk", "wv", "wo",
+        "decay0", "ln2", "router", "ew1", "ew2", "gw1", "gw2", "decay_last", "lnf", "head"
+    };
+    int n_probes = (int)(sizeof(probe_idx) / sizeof(probe_idx[0]));
+    float eps = 2e-4f;
+    float max_rel = 0.0f;
+    float *w_mut = m->w;
+    for (int k = 0; k < n_probes; k++) {
+        size_t idx = probe_idx[k];
+        if (idx >= m->total_params) continue;
+        float orig = w_mut[idx];
+        w_mut[idx] = orig + eps;
+        double lp = hydra_forward_backward_f64(m, a, toks, NULL, 0.0f);
+        w_mut[idx] = orig - eps;
+        double lm = hydra_forward_backward_f64(m, a, toks, NULL, 0.0f);
+        w_mut[idx] = orig;
+        float num = (float)((lp - lm) / (2.0 * (double)eps));
+        float ana = grad[idx];
+        float denom = fmaxf(1e-2f, fmaxf(fabsf(num), fabsf(ana)));
+        float rel = fabsf(num - ana) / denom;
+        if (rel > 0.05f) {
+            printf("  [GRAD MISMATCH] %-10s (idx=%7zu): num=%+.6f ana=%+.6f rel=%.4f\n",
+                   probe_names[k], idx, num, ana, rel);
+        }
+        if (rel > max_rel) max_rel = rel;
+    }
+
+    printf("[SELF-TEST] L=%d D=%d T=%d params=%.2fM | Causality=%.2e | Prefill==Decode=%.2e | GradCheck(%d probes)=%.4f\n",
+           c.n_layers, c.d_model, c.seq_len, (double)m->total_params / 1e6,
+           max_causal_leak, max_prob_diff, n_probes, max_rel);
+
+    int ok = (max_causal_leak < 1e-6f) && (max_prob_diff < 1e-4f) && (max_rel < 0.06f);
+    free(grad); free(step_logits); free(probs_prefill); free(toks);
+    hydra_decode_state_free(st);
+    hydra_acts_free(a);
+    return ok;
+}

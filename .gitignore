@@ -1,5 +1,7 @@
 build/
 data/
+models/
+*.hydra
 *.o
 *.bin
 .DS_Store

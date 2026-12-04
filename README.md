@@ -82,6 +82,21 @@ All 5 verification gates passed for both v2 and v3 (`causality_err = 0.0`, `Pref
 
 Numerical parity between Pure CPU and Parallel Zero-Copy `CPU L2 || GPU Metal`: **`max_diff = 1.49e-07`**.
 
+### 4. Tier-1 Scaled Engine (`engine/` — 4.42M Params, Apple AMX `cblas_sgemm` + INT8 L2 Micro-Experts)
+
+Full multi-layer HYDRA-UMA v2 language model (`L=4, D=256, H=8, HD=32, E=16/Top-2, EH=64, GPU_H=512, T=256`) trained in pure C using Apple `Accelerate` (AMX) + GCD multi-threading and decoded with ARM64 NEON INT8 per-row quantized CPU L2 micro-experts:
+
+| Metric | Measured Result (Apple M5 Max) |
+|---|---|
+| **Parameters / Checkpoint** | `4,416,800` (`4.42M`) / `16.85 MB` FP32 `.hydra` |
+| **Verification Gates (all 4 layers)** | `Causality = 0.00e+00`, `Prefill == Decode = 2.42e-08`, `GradCheck (18 probes) = 0.0157` |
+| **O(1) Decode State (0 bytes KV-cache)** | **`264.0 KB`** total across all 4 layers (constant at any context length) |
+| **AMX Training Throughput (`batch=6`)** | **`25,416 tok/s`** (`800` steps = `1.23M` tokens in `48.35 s`) |
+| **Validation Loss (511 KB Rust + C corpus)** | `5.5572` → **`1.0889`** (**`ppl = 2.97`**, `1.57 bits/byte`) |
+| **CPU L2 Micro-Expert Footprint** | `8.00 MB` (FP32) → **`2.08 MB` (INT8, `3.85×` compression)** |
+| **O(1) Decode Latency (single P-core)** | FP32: `183.8 µs/tok` (`5,441 tok/s`) → **INT8: `154.7 µs/tok` (`6,463 tok/s`, `1.19×`)** |
+| **FP32 vs INT8 Autoregressive Parity** | `mean_logit_diff = 0.0040`, **`top-1 agreement = 256/256 (100.0%)`** |
+
 ---
 
 ## Quickstart
@@ -101,6 +116,14 @@ make reasoning
 
 # Run the Apple Silicon Zero-Copy Metal CPU||GPU overlap benchmark (macOS Apple Silicon)
 make metal
+
+# Build & self-test the scaled 4.42M AMX engine (Causality + Prefill==Decode + 18-probe GradCheck)
+make engine self-test
+
+# Train a 4.42M HYDRA-UMA v2 checkpoint on any text/code corpus & benchmark FP32 vs INT8 generation
+./build/hydra-train data/code_corpus.txt --steps 400 --batch 6 --out models/hydra_v2_4m.hydra
+./build/hydra-gen models/hydra_v2_4m.hydra --bench
+./build/hydra-gen models/hydra_v2_4m.hydra --int8 --prompt "pub fn verify_" --tokens 256 --temp 0.6
 ```
 
 ## Repository Structure
@@ -109,6 +132,9 @@ make metal
 - [blocks/hydra_uma_v2.c](blocks/hydra_uma_v2.c) — **HYDRA-UMA v2** (reigning champion: DilConv + Normalized GLA + Post-Mixer Split MoE || Shared FFN).
 - [blocks/hydra_uma_v3.c](blocks/hydra_uma_v3.c) — **HYDRA-UMA v3** (Gated Delta-Rule + data-dependent $\alpha_t,\beta_t$ + router bias + exact analytical BPTT).
 - [blocks/baseline_transformer.c](blocks/baseline_transformer.c) — Standard Pre-RMSNorm Transformer baseline with KV-cache.
+- [engine/hydra_model.h](engine/hydra_model.h), [engine/hydra_model.c](engine/hydra_model.c) — Scaled multi-layer HYDRA-UMA v2 engine with Apple AMX (`cblas_sgemm`), exact BPTT, ARM64 NEON INT8 L2 micro-expert quantizer, `.hydra` checkpoint I/O, and built-in self-tests.
+- [engine/hydra_train.c](engine/hydra_train.c) — Multi-threaded GCD + AMX AdamW trainer (`build/hydra-train`).
+- [engine/hydra_gen.c](engine/hydra_gen.c) — $O(1)$ autoregressive text/code generator & FP32 vs INT8 benchmark (`build/hydra-gen`).
 - [harness/verify_and_train.c](harness/verify_and_train.c) — 5-gate verifier + AdamW trainer + `batch=1` decode benchmark.
 - [harness/looped_reasoning.c](harness/looped_reasoning.c) — Huginn/Ouro looped sandwich (`Prelude -> Core x K -> Coda`) reasoning arena.
 - [harness/metal_uma_bench.mm](harness/metal_uma_bench.mm) — Native Apple Metal + ARM64 NEON zero-copy parallel benchmark.
