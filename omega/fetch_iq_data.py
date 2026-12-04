@@ -1,5 +1,6 @@
 """Fetch a clean FineWeb-Edu shard + standard zero-shot IQ eval benchmarks (HellaSwag, ARC-Easy, PIQA, LAMBADA)."""
 
+import argparse
 import json
 from pathlib import Path
 import requests
@@ -41,6 +42,10 @@ def download_file(url: str, dst: Path, max_bytes: int | None = None):
 
 
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--shards", type=int, default=3, help="Number of 95MB Karpathy FineWeb-Edu shards (~55M tok each)")
+    args = ap.parse_args()
+
     print("=== 1. Standard Zero-Shot IQ Benchmarks (Parquet) ===", flush=True)
     eval_specs = [
         ("hellaswag_val.parquet", "Rowan/hellaswag", None, "validation"),
@@ -61,12 +66,13 @@ def main():
         except Exception as e:
             print(f"  [warn] Failed {ds}: {e}", flush=True)
 
-    print("\n=== 2. FineWeb-Edu High-IQ Training Shard (karpathy/fineweb-edu-100b-shuffle, 94.5 MB ~ 55M tok!) ===", flush=True)
-    fw_dst = FW_DIR / "fineweb_edu_000.parquet"
-    if fw_dst.exists() and fw_dst.stat().st_size < 90_000_000:
-        fw_dst.unlink()
+    print(f"\n=== 2. FineWeb-Edu High-IQ Training Shards ({args.shards} x ~95 MB ~ {args.shards*55}M tok!) ===", flush=True)
     urls = hf_parquet_urls("karpathy/fineweb-edu-100b-shuffle", "default", "train")
-    download_file(urls[0], fw_dst)
+    for idx in range(min(args.shards, len(urls))):
+        fw_dst = FW_DIR / f"fineweb_edu_{idx:03d}.parquet"
+        if fw_dst.exists() and fw_dst.stat().st_size < 90_000_000:
+            fw_dst.unlink()
+        download_file(urls[idx], fw_dst)
 
 
 if __name__ == "__main__":
