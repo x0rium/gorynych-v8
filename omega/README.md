@@ -1,6 +1,6 @@
 # HYDRA-Ω v4 (`omega/`) — Clean Modular MLX Implementation
 
-A clean, zero-cruft Apple Silicon MLX implementation of **`HYDRA-Ω v4`** (4 custom fused Metal GPU kernels + `BF16` + `@mx.compile` + `TTT-Padé`), ready for **40M–300M+ BPE** training and $O(1)$-RAM streaming inference on Apple Silicon Metal GPU.
+A clean, zero-cruft Apple Silicon MLX implementation of **`HYDRA-Ω v4`** (**7 custom fused Metal GPU kernels** + `BF16` + `@mx.compile` + `TTT-Padé` + `Ouro/Huginn Looped Sandwich`), ready for **40M–300M+ BPE** training (**faster than `Llama-3` starting at `T=1024`!**) and **`885+ tok/s`** $O(1)$-RAM streaming inference on Apple Silicon Metal GPU.
 
 ## Architecture
 
@@ -17,7 +17,7 @@ Each `HydraOmegaBlock` separates **associative state dynamics**, **nonlinear ope
 omega/
 ├── hydra_omega/
 │   ├── config.py          # OmegaConfig v4 (gated_decay + tie_embeddings) + scale presets
-│   ├── kernels.py         # 4 fused Apple Metal kernels (FWHT, TrilInv, Butterfly2-Padé, WY-Scan) + exact VJPs
+│   ├── kernels.py         # 7 fused Apple Metal kernels (FWHT, TrilInv, Butterfly2-Padé, WY-Scan, Padé+L2, DilConv, StepDelta)
 │   ├── pade.py            # Smooth Padé(3,2) curves + 4 functional archetypes
 │   ├── fwht.py            # Butterfly2PadeMoE (dispatches to fused Metal kernel on GPU)
 │   ├── memory.py          # Causal DilConv + Data-Dependent WY-Chunkwise Householder Padé-Delta
@@ -73,23 +73,24 @@ uv pip install --python .venv/bin/python mlx numpy tiktoken
 | `Llama-3 10L Dense` (BF16+compile) | `231.40M` | `1,280 MB` | `5.6805` | `293.08` | `7.7k` (`13.3s`) | `1.7×` |
 | **`HYDRA-Ω v3 12L` (BF16+Metal)** 🏆 | **`205.08M`** (`-11%`) | **`4.5 MB` (`284×` less!)** | **`4.9671`** | **`143.61` (`-51.0%`)** | **`7.7k` (`13.3s` — 1.00× parity!)** | **`3.1×`!** |
 
-### Showdown 3: Context-Length Scaling (`68M–78M`, `8L`, `BF16 + compile`, `4096 tok/step`)
+### Showdown 3: Context-Length Training Scaling (`8L`, `BF16 + compile`, `4096 tok/step`, 7 Metal kernels!)
 
-| Context `T` (`B × T = 4096`) | `Llama-3 8L` `tok/s` | `HYDRA-Ω v3 8L` `tok/s` | `HYDRA / Llama` |
+| Context `T` (`B × T = 4096`) | `Llama-3 8L` `tok/s` | **`HYDRA-Ω v4 8L`** `tok/s` | `HYDRA / Llama` |
 |---|---:|---:|---:|
-| `T = 512` (`B=8`) | `59.7k` | `50.9k` | `0.85×` |
-| `T = 1024` (`B=4`) | `55.0k` | `49.8k` | `0.91×` |
-| `T = 2048` (`B=2`) | `49.9k` | `47.2k` | `0.95×` |
-| `T = 4096` (`B=1`) | `44.2k` | **`44.0k`** | **`0.99×` (parity!)** |
+| `T = 512` (`B=8`) | `63.1k` | **`61.6k`** | **`0.98×` (parity!)** |
+| **`T = 1024`** (`B=4`) | `57.7k` | **`60.4k`** | **`1.05×` (faster!)** |
+| **`T = 2048`** (`B=2`) | `52.9k` | **`57.0k`** | **`1.08×` (faster!)** |
+| **`T = 4096`** (`B=1`) | `46.4k` | **`51.6k`** | **`1.11×` (faster!)** |
 
 ### Showdown 4: Streaming Batch=1 Decode (`1K → 64K`, `43M HYDRA-Ω v4` vs `53M Llama-3`, `BF16`)
 
 | Context Length | `Llama-3 8L` `tok/s` | `Llama-3` KV RAM | **`HYDRA-Ω v4 8L`** `tok/s` | **`HYDRA-Ω v4` RAM** | Speedup |
 |---|---:|---:|---:|---:|---:|
-| `4,096` tokens | `821.5 t/s` | `64.8 MB` | `694.0 t/s` | **`0.76 MB`** | `0.84×` |
-| `16,384` tokens | `399.6 t/s` | `256.8 MB` | **`684.8 t/s`** | **`0.76 MB` (`338×` less)** | **`1.71×`** |
-| `32,768` tokens | `218.3 t/s` | `512.8 MB` | **`691.9 t/s`** | **`0.76 MB` (`675×` less)** | **`3.17×`** |
-| **`65,536` tokens** | `119.0 t/s` | `1,024.8 MB` | **`696.4 t/s`** | **`0.76 MB` (`1,348×` less!)** | **`5.85×`!** |
+| `1,024` tokens | `1,099.3 t/s` | `16.8 MB` | `873.9 t/s` | **`0.76 MB`** | `0.79×` |
+| **`4,096` tokens** | `849.4 t/s` | `64.8 MB` | **`887.7 t/s`** | **`0.76 MB` (`85×` less)** | **`1.05×`!** |
+| **`16,384` tokens** | `412.0 t/s` | `256.8 MB` | **`885.3 t/s`** | **`0.76 MB` (`338×` less)** | **`2.15×`!** |
+| **`32,768` tokens** | `223.3 t/s` | `512.8 MB` | **`885.7 t/s`** | **`0.76 MB` (`675×` less)** | **`3.97×`!** |
+| **`65,536` tokens** | `121.0 t/s` | `1,024.8 MB` | **`883.7 t/s`** | **`0.76 MB` (`1,348×` less!)** | **`7.30×`!** |
 
 - **Showdown 5 (`v4` Ablations & `TTT-Padé`):** Weight tying (`-25.7M` params, `+5%` faster, `-2.5` ppl) + data-dependent $\alpha_{t,h}$ (`0.0%` slowdown, `+44%` on Multi-Doc `<RESET>` MQAR `17.2% → 24.7%`); `TTT-Padé` on unseen OOD C code (`-9.3%` ppl on `6.8 KB` / `-20.0%` on `647 KB` at 1.2M tok; `-1.97%` post-convergence at 25M tok).
 

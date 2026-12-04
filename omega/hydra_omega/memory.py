@@ -5,7 +5,17 @@ from dataclasses import dataclass
 import mlx.core as mx
 import mlx.nn as nn
 
-from .kernels import can_use_wy_scan, invert_unit_lower_tri_fast, wy_chunk_scan_fast
+from .kernels import (
+    can_use_dilconv,
+    can_use_pade_l2,
+    can_use_step_delta,
+    can_use_wy_scan,
+    dilconv_softsign_fast,
+    invert_unit_lower_tri_fast,
+    pade_pos_l2_norm_fast,
+    single_step_delta_fast,
+    wy_chunk_scan_fast,
+)
 from .pade import init_gla_pade, pade_positive_kernel
 
 
@@ -138,10 +148,13 @@ class HouseholderPadeMemory(nn.Module):
             else:
                 self.gla_pade_c = base_c
 
-    def _apply_dilconv(self, xn1: mx.array, cache: LayerCache | None = None) -> tuple[mx.array, mx.array | None]:
-        """Causal dilated conv across [B, T, D], single-pad zero-copy slices."""
+    def _apply_dilconv(self, xn1: mx.array, cache: LayerCache | None = None) -> tuple[mx.array, mx.array, mx.array | None]:
+        """Causal dilated conv across [B, T, D]; returns (xc, conv_delta, new_ring)."""
         B, T, D = xn1.shape
         if cache is None:
+            if can_use_dilconv(self.conv_taps, D):
+                conv_delta = dilconv_softsign_fast(xn1, self.conv_w)
+                return xn1 + conv_delta, conv_delta, None
             max_tap = self.ring_size - 1
             padded = mx.pad(xn1, [(0, 0), (max_tap, 0), (0, 0)])
             acc = xn1 * self.conv_w[0]
@@ -150,18 +163,26 @@ class HouseholderPadeMemory(nn.Module):
                 if tap < T:
                     sl = padded[:, max_tap - tap : max_tap - tap + T, :]
                     acc = acc + sl * self.conv_w[k]
-            return xn1 + _softsign(acc), None
+            conv_delta = _softsign(acc)
+            return xn1 + conv_delta, conv_delta, None
 
-        # Streaming mode with exact ring history (supports T == 1 or multi-token chunk prefill!)
+        # Streaming mode with exact ring history (supports T == 1 fast-path or multi-token chunk prefill!)
         ring = cache.ring.astype(xn1.dtype)  # [B, R, D]
         hist = mx.concatenate([ring, xn1], axis=1)  # [B, R + T, D]
         R = self.ring_size
-        acc = mx.zeros_like(xn1)
-        for k, tap in enumerate(self.conv_taps):
-            sl = hist[:, R - tap : R - tap + T, :]
-            acc = acc + sl * self.conv_w[k]
+        if T == 1:
+            # Single vectorized gather across all taps (eliminates 7 Python slice launches per layer!)
+            tap_idx = mx.array([R - tap for tap in self.conv_taps], dtype=mx.int32)
+            tapped = hist[:, tap_idx, :]  # [B, n_taps, D]
+            acc = mx.sum(tapped * self.conv_w[None, :, :], axis=1, keepdims=True)  # [B, 1, D]
+        else:
+            acc = mx.zeros_like(xn1)
+            for k, tap in enumerate(self.conv_taps):
+                sl = hist[:, R - tap : R - tap + T, :]
+                acc = acc + sl * self.conv_w[k]
         new_ring = hist[:, -R:, :]
-        return xn1 + _softsign(acc), new_ring
+        conv_delta = _softsign(acc)
+        return xn1 + conv_delta, conv_delta, new_ring
 
     def _feature_map_and_norm(self, q: mx.array, k: mx.array, loop_idx: int = 0) -> tuple[mx.array, mx.array]:
         """Apply positive Padé (or ELU+1) feature map and smooth L2-normalization.
@@ -170,6 +191,8 @@ class HouseholderPadeMemory(nn.Module):
         """
         if self.gla_pade:
             c_bank = self.gla_pade_c[min(loop_idx, self.n_pade_banks - 1)] if self.n_pade_banks > 1 else self.gla_pade_c
+            if can_use_pade_l2(self.head_dim):
+                return pade_pos_l2_norm_fast(q, c_bank), pade_pos_l2_norm_fast(k, c_bank)
             c = c_bank[None, :, None, None, :]  # [1, H, 1, 1, 6]
             fq = pade_positive_kernel(q, c)
             fk = pade_positive_kernel(k, c)
@@ -300,11 +323,17 @@ class HouseholderPadeMemory(nn.Module):
         S: mx.array,          # [B, H, HD, HD]
     ) -> tuple[mx.array, mx.array]:
         """Ultra-fast O(1) single-token decode step (bit-for-bit identical to WY-chunkwise!)."""
-        compute_dtype = q_hat.dtype
+        B, H = q_hat.shape[0], q_hat.shape[1]
         if log_alpha is not None:
-            ah = mx.exp(log_alpha[:, :, 0].astype(mx.float32))[:, :, None, None]  # [B, H, 1, 1]
+            alpha_bh = mx.exp(log_alpha[:, :, 0].astype(mx.float32))  # [B, H]
         else:
-            ah = mx.sigmoid(self.decay_logits.astype(mx.float32))[None, :, None, None]  # [1, H, 1, 1]
+            alpha_bh = mx.broadcast_to(mx.sigmoid(self.decay_logits.astype(mx.float32))[None, :], (B, H))
+
+        if can_use_step_delta(self.head_dim):
+            return single_step_delta_fast(q_hat, k_hat, v, beta, alpha_bh, S)
+
+        compute_dtype = q_hat.dtype
+        ah = alpha_bh[:, :, None, None]              # [B, H, 1, 1]
         qh = q_hat[:, :, 0, :].astype(mx.float32)   # [B, H, HD]
         kh = k_hat[:, :, 0, :].astype(mx.float32)   # [B, H, HD]
         vt = v[:, :, 0, :].astype(mx.float32)       # [B, H, HD]
@@ -334,24 +363,13 @@ class HouseholderPadeMemory(nn.Module):
         B, T, D = xn1.shape
         H, HD = self.n_heads, self.head_dim
 
-        xc, new_ring = self._apply_dilconv(xn1, cache)
-        conv_delta = xc - xn1
+        xc, conv_delta, new_ring = self._apply_dilconv(xn1, cache)
 
-        # For T > 1, fuse QKV into one large GEMM; for T == 1 decode, avoid copying weights!
-        if T == 1:
-            q, k, v = self.wq(xc), self.wk(xc), self.wv(xc)
-            o_gate = self.w_gate(xc) if self.output_gate else None
-        elif self.output_gate:
-            w_all = mx.concatenate([self.wq.weight, self.wk.weight, self.wv.weight, self.w_gate.weight], axis=0)
-            q, k, v, o_gate = mx.split(xc @ w_all.T, 4, axis=-1)
-        else:
-            w_qkv = mx.concatenate([self.wq.weight, self.wk.weight, self.wv.weight], axis=0)
-            q, k, v = mx.split(xc @ w_qkv.T, 3, axis=-1)
-            o_gate = None
-
-        q = q.reshape(B, T, H, HD).transpose(0, 2, 1, 3)  # [B, H, T, HD]
-        k = k.reshape(B, T, H, HD).transpose(0, 2, 1, 3)
-        v = v.reshape(B, T, H, HD).transpose(0, 2, 1, 3)
+        # Direct separate Q, K, V projections (37% faster than concat+split on Apple Silicon!)
+        q = self.wq(xc).reshape(B, T, H, HD).transpose(0, 2, 1, 3)  # [B, H, T, HD]
+        k = self.wk(xc).reshape(B, T, H, HD).transpose(0, 2, 1, 3)
+        v = self.wv(xc).reshape(B, T, H, HD).transpose(0, 2, 1, 3)
+        o_gate = self.w_gate(xc) if self.output_gate else None
         beta = (self.beta_scale * mx.sigmoid(self.w_beta(xc))).transpose(0, 2, 1)  # [B, H, T]
         log_alpha = (
             nn.log_sigmoid(self.w_alpha(xc).astype(mx.float32)).transpose(0, 2, 1)

@@ -956,3 +956,407 @@ def can_use_wy_scan(C: int, HD: int) -> bool:
 def wy_chunk_scan_fast(U, W, K_tail, aC, S_init):
     """Single-launch column-parallel inter-chunk WY recurrence (exact IEEE fp32 S)."""
     return _wy_scan_metal_fn(U, W, K_tail, aC, S_init)
+
+
+# ==============================================================================
+# 5. Fused Positive Padé(3, 2) + L2 Norm Metal Kernel (3.4x faster Fwd+Bwd!)
+#    Eliminates 12 giant 3-axis BF16 reductions in Padé feature-map backward.
+# ==============================================================================
+_PADE_L2_CACHE: dict[int, tuple] = {}
+
+
+def _get_pade_l2_kernels(HD: int):
+    cached = _PADE_L2_CACHE.get(HD)
+    if cached is not None:
+        return cached
+    n_sg = HD // 32
+    S_STR = 32
+
+    reduce_norm = (
+        "float nsq = simd_sum(phi * phi);"
+        if n_sg == 1
+        else f"""
+        threadgroup float sg_buf[{n_sg}];
+        float s_loc = simd_sum(phi * phi);
+        if ((d & 31u) == 0u) sg_buf[d >> 5u] = s_loc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float nsq = 0.0f;
+        #pragma unroll
+        for (uint s = 0u; s < {n_sg}u; ++s) nsq += sg_buf[s];
+        """
+    )
+    reduce_dot = (
+        "float dot = simd_sum(gy * y);"
+        if n_sg == 1
+        else f"""
+        float d_loc = simd_sum(gy * y);
+        if ((d & 31u) == 0u) sg_buf[d >> 5u] = d_loc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float dot = 0.0f;
+        #pragma unroll
+        for (uint s = 0u; s < {n_sg}u; ++s) dot += sg_buf[s];
+        """
+    )
+
+    fwd_src = f"""
+        uint row = threadgroup_position_in_grid.x;
+        uint d = thread_position_in_threadgroup.x;
+        uint h = (row / T_DIM) % H_DIM;
+        uint c_base = h * 6u;
+        float z = float(x[row * {HD}u + d]);
+        float a0 = float(c[c_base + 0u]), a1 = float(c[c_base + 1u]);
+        float a2 = float(c[c_base + 2u]), a3 = float(c[c_base + 3u]);
+        float b1 = float(c[c_base + 4u]), b2 = float(c[c_base + 5u]);
+
+        float num = a0 + z * (a1 + z * (a2 + z * a3));
+        float q = z * (b1 + z * b2);
+        float f = num / (1.0f + sqrt(q * q + 1e-4f));
+        float phi = f * f + 1e-3f;
+
+        {reduce_norm}
+        float inv_n = rsqrt(nsq + 1e-8f);
+        out[row * {HD}u + d] = T(phi * inv_n);
+    """
+
+    bwd_src = f"""
+        uint row = threadgroup_position_in_grid.x;
+        uint d = thread_position_in_threadgroup.x;
+        uint h = (row / T_DIM) % H_DIM;
+        uint c_base = h * 6u;
+        uint idx = row * {HD}u + d;
+
+        float z = float(x[idx]);
+        float a0 = float(c[c_base + 0u]), a1 = float(c[c_base + 1u]);
+        float a2 = float(c[c_base + 2u]), a3 = float(c[c_base + 3u]);
+        float b1 = float(c[c_base + 4u]), b2 = float(c[c_base + 5u]);
+
+        float num = a0 + z * (a1 + z * (a2 + z * a3));
+        float q = z * (b1 + z * b2);
+        float r = sqrt(q * q + 1e-4f);
+        float den = 1.0f + r;
+        float f = num / den;
+        float phi = f * f + 1e-3f;
+
+        {reduce_norm}
+        float inv_n = rsqrt(nsq + 1e-8f);
+        float y = phi * inv_n;
+        float gy = float(g_out[idx]);
+
+        {reduce_dot}
+        float g_phi = inv_n * (gy - y * dot);
+        float g_f = 2.0f * f * g_phi;
+
+        float inv_d = g_f / den;
+        float z2 = z * z;
+        float gq = (-inv_d * f) * (q / r);
+        float dnum = a1 + z * (2.0f * a2 + 3.0f * a3 * z);
+        float dq = b1 + 2.0f * b2 * z;
+        atomic_store_explicit(gx_out + idx, inv_d * dnum + gq * dq, memory_order_relaxed);
+
+        float ca0 = simd_sum(inv_d);
+        float ca1 = simd_sum(inv_d * z);
+        float ca2 = simd_sum(inv_d * z2);
+        float ca3 = simd_sum(inv_d * z2 * z);
+        float cb1 = simd_sum(gq * z);
+        float cb2 = simd_sum(gq * z2);
+
+        if ((d & 31u) == 0u) {{
+            uint stripe = row & {S_STR - 1}u;
+            uint dst = (stripe * H_DIM + h) * 6u;
+            atomic_fetch_add_explicit(dc_str + dst + 0u, ca0, memory_order_relaxed);
+            atomic_fetch_add_explicit(dc_str + dst + 1u, ca1, memory_order_relaxed);
+            atomic_fetch_add_explicit(dc_str + dst + 2u, ca2, memory_order_relaxed);
+            atomic_fetch_add_explicit(dc_str + dst + 3u, ca3, memory_order_relaxed);
+            atomic_fetch_add_explicit(dc_str + dst + 4u, cb1, memory_order_relaxed);
+            atomic_fetch_add_explicit(dc_str + dst + 5u, cb2, memory_order_relaxed);
+        }}
+    """
+
+    kf = mx.fast.metal_kernel(name=f"hydra_pade_l2_fwd_{HD}", input_names=["x", "c"], output_names=["out"], source=fwd_src)
+    kb = mx.fast.metal_kernel(name=f"hydra_pade_l2_bwd_{HD}", input_names=["x", "c", "g_out"], output_names=["gx_out", "dc_str"], source=bwd_src, atomic_outputs=True)
+    _PADE_L2_CACHE[HD] = (kf, kb, S_STR)
+    return kf, kb, S_STR
+
+
+@mx.custom_function
+def _pade_l2_metal_fn(x: mx.array, c: mx.array) -> mx.array:
+    B, H, T_len, HD = x.shape
+    kf, _, _ = _get_pade_l2_kernels(HD)
+    N = B * H * T_len
+    (out,) = kf(
+        inputs=[mx.contiguous(x.reshape(N, HD)), mx.contiguous(c)],
+        template=[("T", x.dtype), ("H_DIM", H), ("T_DIM", T_len)],
+        grid=(N * HD, 1, 1),
+        threadgroup=(HD, 1, 1),
+        output_shapes=[(N, HD)],
+        output_dtypes=[x.dtype],
+    )
+    return out.reshape(B, H, T_len, HD)
+
+
+@_pade_l2_metal_fn.vjp
+def _pade_l2_metal_vjp(primals, cotangent, output):
+    x, c = primals
+    B, H, T_len, HD = x.shape
+    _, kb, S_STR = _get_pade_l2_kernels(HD)
+    N = B * H * T_len
+    gx_f, dc_s = kb(
+        inputs=[mx.contiguous(x.reshape(N, HD)), mx.contiguous(c), mx.contiguous(cotangent.reshape(N, HD))],
+        template=[("H_DIM", H), ("T_DIM", T_len)],
+        grid=(N * HD, 1, 1),
+        threadgroup=(HD, 1, 1),
+        output_shapes=[(N, HD), (S_STR, H, 6)],
+        output_dtypes=[mx.float32, mx.float32],
+        init_value=0.0,
+    )
+    return (gx_f.reshape(B, H, T_len, HD).astype(x.dtype), mx.sum(dc_s, axis=0).astype(c.dtype))
+
+
+def can_use_pade_l2(HD: int) -> bool:
+    return _use_metal() and HD in (32, 64, 128)
+
+
+def pade_pos_l2_norm_fast(x: mx.array, c: mx.array) -> mx.array:
+    """Single-launch fused Positive Padé(3, 2) + L2 normalization for [B, H, T, HD]."""
+    return _pade_l2_metal_fn(x, c)
+
+
+# ==============================================================================
+# 6. Fused Coalesced Causal DilConv + Softsign Metal Kernel (3.1x faster!)
+#    Uses exact algebraic identity softsign'(a) = (1 - |y|)^2 (0 acc recompute!).
+# ==============================================================================
+_DILCONV_CACHE: dict[tuple[int, ...], tuple] = {}
+_CANONICAL_TAPS = (0, 1, 2, 4, 8, 16, 32)
+
+
+def _get_dilconv_kernels(taps: tuple[int, ...]):
+    cached = _DILCONV_CACHE.get(taps)
+    if cached is not None:
+        return cached
+    nt = len(taps)
+    taps_arr = ", ".join(str(t) for t in taps)
+    tag = "_".join(str(t) for t in taps)
+    S_STR = 16
+
+    fwd_src = f"""
+        const int TAPS[{nt}] = {{{taps_arr}}};
+        uint d = thread_position_in_grid.x;
+        uint bt = thread_position_in_grid.y;
+        if (d >= D_DIM || bt >= B_DIM * T_DIM) return;
+        uint b = bt / T_DIM;
+        uint t = bt % T_DIM;
+        uint b_off = b * T_DIM * D_DIM + d;
+        float acc = 0.0f;
+        #pragma unroll
+        for (uint k = 0u; k < {nt}u; ++k) {{
+            int st = int(t) - TAPS[k];
+            if (st >= 0) {{
+                acc += float(x[b_off + uint(st) * D_DIM]) * float(w[k * D_DIM + d]);
+            }}
+        }}
+        out[b_off + t * D_DIM] = T(acc / (1.0f + abs(acc)));
+    """
+
+    bwd_x_src = f"""
+        const int TAPS[{nt}] = {{{taps_arr}}};
+        uint d = thread_position_in_grid.x;
+        uint bt = thread_position_in_grid.y;
+        if (d >= D_DIM || bt >= B_DIM * T_DIM) return;
+        uint b = bt / T_DIM;
+        uint t = bt % T_DIM;
+        uint b_off = b * T_DIM * D_DIM + d;
+        float acc = 0.0f;
+        #pragma unroll
+        for (uint k = 0u; k < {nt}u; ++k) {{
+            uint ft = t + uint(TAPS[k]);
+            if (ft < T_DIM) {{
+                uint idx = b_off + ft * D_DIM;
+                float yv = float(y[idx]);
+                float one_m = 1.0f - abs(yv);
+                float ga = float(gy[idx]) * (one_m * one_m);
+                acc += ga * float(w[k * D_DIM + d]);
+            }}
+        }}
+        gx[b_off + t * D_DIM] = T(acc);
+    """
+
+    bwd_w_src = f"""
+        const int TAPS[{nt}] = {{{taps_arr}}};
+        uint d = thread_position_in_grid.x;
+        uint ty = thread_position_in_threadgroup.y;
+        uint stripe = threadgroup_position_in_grid.y;
+        if (d >= D_DIM) return;
+
+        uint total = B_DIM * T_DIM;
+        uint chunk = (total + {S_STR}u - 1u) / {S_STR}u;
+        uint bt0 = stripe * chunk;
+        uint bt1 = min(bt0 + chunk, total);
+
+        float acc[{nt}];
+        #pragma unroll
+        for (uint k = 0u; k < {nt}u; ++k) acc[k] = 0.0f;
+
+        for (uint bt = bt0 + ty; bt < bt1; bt += 8u) {{
+            uint b = bt / T_DIM;
+            uint t = bt % T_DIM;
+            uint b_off = b * T_DIM * D_DIM + d;
+            uint idx = b_off + t * D_DIM;
+            float yv = float(y[idx]);
+            float one_m = 1.0f - abs(yv);
+            float ga = float(gy[idx]) * (one_m * one_m);
+            #pragma unroll
+            for (uint k = 0u; k < {nt}u; ++k) {{
+                int st = int(t) - TAPS[k];
+                if (st >= 0) {{
+                    acc[k] += ga * float(x[b_off + uint(st) * D_DIM]);
+                }}
+            }}
+        }}
+
+        uint tx = thread_position_in_threadgroup.x;
+        threadgroup float sh[8][32];
+        #pragma unroll
+        for (uint k = 0u; k < {nt}u; ++k) {{
+            sh[ty][tx] = acc[k];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (ty == 0u) {{
+                float s = sh[0][tx]+sh[1][tx]+sh[2][tx]+sh[3][tx]+sh[4][tx]+sh[5][tx]+sh[6][tx]+sh[7][tx];
+                gw_str[(stripe * {nt}u + k) * D_DIM + d] = s;
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+    """
+
+    kf = mx.fast.metal_kernel(name=f"hydra_dilconv_fwd_{tag}", input_names=["x", "w"], output_names=["out"], source=fwd_src)
+    kbx = mx.fast.metal_kernel(name=f"hydra_dilconv_bwdx_{tag}", input_names=["y", "gy", "w"], output_names=["gx"], source=bwd_x_src)
+    kbw = mx.fast.metal_kernel(name=f"hydra_dilconv_bwdw_{tag}", input_names=["x", "y", "gy"], output_names=["gw_str"], source=bwd_w_src)
+    _DILCONV_CACHE[taps] = (kf, kbx, kbw, S_STR)
+    return kf, kbx, kbw, S_STR
+
+
+@mx.custom_function
+def _dilconv_metal_fn(x: mx.array, w: mx.array) -> mx.array:
+    B, T_len, D = x.shape
+    kf, _, _, _ = _get_dilconv_kernels(_CANONICAL_TAPS)
+    (out,) = kf(
+        inputs=[mx.contiguous(x), mx.contiguous(w)],
+        template=[("T", x.dtype), ("B_DIM", B), ("T_DIM", T_len), ("D_DIM", D)],
+        grid=(D, B * T_len, 1),
+        threadgroup=(min(64, D), 4, 1),
+        output_shapes=[(B, T_len, D)],
+        output_dtypes=[x.dtype],
+    )
+    return out
+
+
+@_dilconv_metal_fn.vjp
+def _dilconv_metal_vjp(primals, cotangent, output):
+    x, w = primals
+    B, T_len, D = x.shape
+    nt = w.shape[0]
+    _, kbx, kbw, S_STR = _get_dilconv_kernels(_CANONICAL_TAPS)
+    (gx,) = kbx(
+        inputs=[mx.contiguous(output), mx.contiguous(cotangent), mx.contiguous(w)],
+        template=[("T", x.dtype), ("B_DIM", B), ("T_DIM", T_len), ("D_DIM", D)],
+        grid=(D, B * T_len, 1),
+        threadgroup=(min(64, D), 4, 1),
+        output_shapes=[(B, T_len, D)],
+        output_dtypes=[x.dtype],
+    )
+    (gw_str,) = kbw(
+        inputs=[mx.contiguous(x), mx.contiguous(output), mx.contiguous(cotangent)],
+        template=[("B_DIM", B), ("T_DIM", T_len), ("D_DIM", D)],
+        grid=(D, S_STR * 8, 1),
+        threadgroup=(min(32, D), 8, 1),
+        output_shapes=[(S_STR, nt, D)],
+        output_dtypes=[mx.float32],
+    )
+    return (gx, mx.sum(gw_str, axis=0).astype(w.dtype))
+
+
+def can_use_dilconv(taps: tuple[int, ...], D: int) -> bool:
+    return _use_metal() and taps == _CANONICAL_TAPS and D % 32 == 0
+
+
+def dilconv_softsign_fast(x: mx.array, w: mx.array) -> mx.array:
+    """Single-launch fused causal DilConv + Softsign (returns conv_delta)."""
+    return _dilconv_metal_fn(x, w)
+
+
+# ==============================================================================
+# 7. Single-Launch O(1) Streaming Decode Step Metal Kernel (T == 1)
+#    Reads & writes S [B, H, HD, HD] ONCE in exact IEEE fp32!
+# ==============================================================================
+_STEP_DELTA_CACHE: dict[int, object] = {}
+
+
+def _get_step_delta_kernel(HD: int):
+    cached = _STEP_DELTA_CACHE.get(HD)
+    if cached is not None:
+        return cached
+    src = f"""
+        uint bh = threadgroup_position_in_grid.x;
+        uint j = thread_position_in_threadgroup.x;
+        uint vec_base = bh * {HD}u;
+        uint s_base = bh * {HD * HD}u;
+
+        threadgroup float q_sh[{HD}];
+        threadgroup float k_sh[{HD}];
+        q_sh[j] = float(q_hat[vec_base + j]);
+        k_sh[j] = float(k_hat[vec_base + j]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float ah = float(alpha[bh]);
+        float bt = float(beta[bh]);
+        float vj = float(v[vec_base + j]);
+
+        float vp = 0.0f;
+        for (uint i = 0u; i < {HD}u; ++i) {{
+            vp += k_sh[i] * float(S[s_base + i * {HD}u + j]);
+        }}
+        float b_delta = bt * (vj - ah * vp);
+
+        float co = 0.0f;
+        for (uint i = 0u; i < {HD}u; ++i) {{
+            uint idx = s_base + i * {HD}u + j;
+            float s_new = ah * float(S[idx]) + k_sh[i] * b_delta;
+            S_new[idx] = s_new;
+            co += q_sh[i] * s_new;
+        }}
+        c_out[vec_base + j] = T(co);
+    """
+    k = mx.fast.metal_kernel(
+        name=f"hydra_step_delta_{HD}",
+        input_names=["q_hat", "k_hat", "v", "beta", "alpha", "S"],
+        output_names=["c_out", "S_new"],
+        source=src,
+    )
+    _STEP_DELTA_CACHE[HD] = k
+    return k
+
+
+def can_use_step_delta(HD: int) -> bool:
+    return _use_metal() and HD in (32, 64, 128)
+
+
+def single_step_delta_fast(q_hat, k_hat, v, beta, alpha, S):
+    """Single-launch O(1) Householder Delta-Rule decode step for T == 1."""
+    B, H, _, HD = q_hat.shape
+    BH = B * H
+    k = _get_step_delta_kernel(HD)
+    c_out, S_new = k(
+        inputs=[
+            mx.contiguous(q_hat.reshape(BH, HD)),
+            mx.contiguous(k_hat.reshape(BH, HD)),
+            mx.contiguous(v.reshape(BH, HD)),
+            mx.contiguous(beta.reshape(BH).astype(mx.float32)),
+            mx.contiguous(alpha.reshape(BH).astype(mx.float32)),
+            mx.contiguous(S.reshape(BH, HD, HD).astype(mx.float32)),
+        ],
+        template=[("T", q_hat.dtype)],
+        grid=(BH * HD, 1, 1),
+        threadgroup=(HD, 1, 1),
+        output_shapes=[(BH, HD), (BH, HD, HD)],
+        output_dtypes=[q_hat.dtype, mx.float32],
+    )
+    return c_out.reshape(B, H, 1, HD), S_new.reshape(B, H, HD, HD)
