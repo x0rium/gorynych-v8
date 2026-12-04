@@ -1,5 +1,6 @@
 """Gorynych (HYDRA-Omega v7) — Clean Modular Post-Transformer LLM on Apple Silicon MLX."""
 
+from .bsa_kernels import PagedINT8BSACache, bsa_int8_flash_decode_fast, bsa_mean_score_fast
 from .config import GorynychConfig, OmegaConfig
 from .fwht import Butterfly2PadeMoE, fwht
 from .gorynych_qwen import (
@@ -23,6 +24,9 @@ __all__ = [
     "GorynychConfig",
     "Gorynych",
     "GorynychBlock",
+    "PagedINT8BSACache",
+    "bsa_mean_score_fast",
+    "bsa_int8_flash_decode_fast",
     "GorynychQwenConfig",
     "GorynychQwen",
     "load_qwen35_into_gorynych",

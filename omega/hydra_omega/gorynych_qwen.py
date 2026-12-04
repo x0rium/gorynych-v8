@@ -20,6 +20,12 @@ from pathlib import Path
 import mlx.core as mx
 import mlx.nn as nn
 
+from .bsa_kernels import (
+    PagedINT8BSACache,
+    bsa_int8_flash_decode_fast,
+    bsa_mean_score_fast,
+    dequantize_int8_per_token,
+)
 from .fwht import Butterfly2PadeMoE
 from .kernels import (
     can_use_step_delta,
@@ -52,12 +58,17 @@ class GorynychQwenConfig:
     attn_head_dim: int = 256
     partial_rotary_factor: float = 0.25
     rope_theta: float = 10_000_000.0
+    rope_yarn_factor: float = 1.0         # >1.0 enables exact YaRN extension (e.g. 4.0 -> 1M context!)
+    rope_orig_max_pos: int = 262144
     rms_norm_eps: float = 1e-6
     tie_word_embeddings: bool = True
-    # Gorynych v2 native upgrades
+    # Gorynych v2/v3 native upgrades
     bsa_window: int = 1024
     bsa_block_size: int = 16
     bsa_top_blocks: int = 0       # 0 -> exact full attention; >0 -> O(1)-compute Pre-RoPE BSA!
+    bsa_int8_paged: bool = False  # True -> 400K-1M Paged INT8 KV + Bounding-Box Flash-BSA + O(L) Prefill!
+    bsa_nope_only: bool = True    # Score strictly on rotation-invariant NoPE dims [rotary_dim..HD]
+    bsa_prefill_top_blocks: int = 64
     enable_butterfly_moe: bool = False
     n_experts: int = 16
     top_k: int = 2
@@ -285,6 +296,9 @@ class GorynychGatedAttention(nn.Module):
         self.bsa_window = cfg.bsa_window
         self.bsa_block_size = cfg.bsa_block_size
         self.bsa_top_blocks = cfg.bsa_top_blocks
+        self.bsa_int8_paged = cfg.bsa_int8_paged and cfg.bsa_top_blocks > 0
+        self.bsa_dim_start = self.rotary_dim if (cfg.bsa_nope_only and self.rotary_dim < self.head_dim) else 0
+        self.bsa_prefill_top_blocks = cfg.bsa_prefill_top_blocks
 
         # Qwen3.5 q_proj packs [Q, Gate] interleaved per head: [B, T, H, 2 * HD]
         self.q_proj = nn.Linear(D, self.n_heads * self.head_dim * 2, bias=False)
@@ -293,9 +307,27 @@ class GorynychGatedAttention(nn.Module):
         self.o_proj = nn.Linear(self.n_heads * self.head_dim, D, bias=False)
         self.q_norm = nn.RMSNorm(self.head_dim, eps=cfg.rms_norm_eps)
         self.k_norm = nn.RMSNorm(self.head_dim, eps=cfg.rms_norm_eps)
-        self.rope = nn.RoPE(self.rotary_dim, traditional=False, base=cfg.rope_theta)
+        if cfg.rope_yarn_factor > 1.0:
+            exponents = mx.arange(0, self.rotary_dim, 2, dtype=mx.float32) / self.rotary_dim
+            base_freqs = cfg.rope_theta ** exponents
+            inv_freq = 1.0 / base_freqs
+            rotations = cfg.rope_orig_max_pos / (2.0 * math.pi * base_freqs)
+            gamma = mx.clip((rotations - 1.0) / (32.0 - 1.0), 0.0, 1.0)
+            inv_yarn = (1.0 - gamma) * (inv_freq / cfg.rope_yarn_factor) + gamma * inv_freq
+            self.rope = nn.RoPE(self.rotary_dim, traditional=False, base=None, freqs=(1.0 / inv_yarn).astype(mx.float32))
+            # Note: with Partial-RoPE (75% NoPE dims!), keep attention scale untouched so NoPE logits stay calibrated!
+        else:
+            self.rope = nn.RoPE(self.rotary_dim, traditional=False, base=cfg.rope_theta)
 
-    def init_cache(self, batch_size: int, dtype=mx.bfloat16) -> SWACache:
+    def init_cache(self, batch_size: int, dtype=mx.bfloat16, max_seq_len: int = 8192):
+        if self.bsa_int8_paged:
+            return PagedINT8BSACache.allocate(
+                batch_size=batch_size,
+                n_kv_heads=self.n_kv_heads,
+                head_dim=self.head_dim,
+                block_size=self.bsa_block_size,
+                init_cap=max_seq_len,
+            )
         use_bsa = self.bsa_top_blocks > 0
         return SWACache(
             k=mx.zeros((batch_size, self.n_kv_heads, 0, self.head_dim), dtype=dtype),
@@ -304,6 +336,113 @@ class GorynychGatedAttention(nn.Module):
             k_sum=mx.zeros((batch_size, self.n_kv_heads, 0, self.head_dim), dtype=dtype) if use_bsa else None,
             k_sem_tail=mx.zeros((batch_size, self.n_kv_heads, 0, self.head_dim), dtype=dtype) if use_bsa else None,
         )
+
+    def _select_top_blocks(self, scores: mx.array, k_blk: int) -> mx.array:
+        """Select Top-K blocks with causal +1 neighbor propagation (eliminates block-boundary needle splits!)."""
+        B, H_kv, n_blk = scores.shape
+        if k_blk <= 1:
+            return mx.zeros((B, H_kv, 1), dtype=mx.int32)
+        # Causal +1 neighbor score propagation: if block b matches keywords, block b+1 (answer continuation)
+        # inherits 0.999 * score[b] -> zero duplicate indices, zero boundary splits!
+        prev_sc = mx.concatenate([mx.full((B, H_kv, 1), -1e9, dtype=scores.dtype), scores[:, :, :-1]], axis=-1)
+        eff_scores = mx.maximum(scores, 0.999 * prev_sc)
+        # Always pin block 0 (attention sink) and pick Top-(k_blk-1) from blocks 1..n_blk-1
+        rem_scores = eff_scores[:, :, 1:]
+        k_rem = k_blk - 1
+        top_rem = mx.argpartition(-rem_scores, kth=k_rem - 1, axis=-1)[..., :k_rem].astype(mx.int32) + 1
+        sink = mx.zeros((B, H_kv, 1), dtype=mx.int32)
+        return mx.stop_gradient(mx.concatenate([sink, top_rem], axis=-1))
+
+    def _int8_bsa_decode(self, q_t: mx.array, q_sem_t: mx.array, cache: PagedINT8BSACache) -> mx.array:
+        B, H, _, HD = q_t.shape
+        W, B_blk, K_blk = self.bsa_window, self.bsa_block_size, self.bsa_top_blocks
+        l_tot = cache.pos
+        l_old = max(0, l_tot - W)
+        n_blk = l_old // B_blk
+        if n_blk <= K_blk:
+            # Everything fits inside (K_blk * B_blk + W): attend directly to all l_tot INT8 tokens!
+            empty_tb = mx.zeros((B, self.n_kv_heads, 0), dtype=mx.int32)
+            return bsa_int8_flash_decode_fast(
+                q_t, cache.k_q, cache.k_s, cache.v_q, cache.v_s,
+                empty_tb, win_start=0, win_len=l_tot, block_size=B_blk, scale=self.scale,
+            )
+        scores = bsa_mean_score_fast(
+            q_sem_t, cache.k_mean_q, cache.k_blk_s, n_blk=n_blk, dim_start=self.bsa_dim_start
+        )
+        top_blk = self._select_top_blocks(scores, K_blk)
+        return bsa_int8_flash_decode_fast(
+            q_t, cache.k_q, cache.k_s, cache.v_q, cache.v_s,
+            top_blk, win_start=l_tot - W, win_len=W, block_size=B_blk, scale=self.scale,
+        )
+
+    def _int8_bsa_prefill(self, q: mx.array, q_sem: mx.array, cache: PagedINT8BSACache, l_prev: int) -> mx.array:
+        """Strictly O(L) Chunked BSA Prefill directly over PagedINT8BSACache (zero full-cache copies!)."""
+        B, H, T, HD = q.shape
+        H_kv, W, B_blk = self.n_kv_heads, self.bsa_window, self.bsa_block_size
+        K_pre = max(self.bsa_top_blocks, self.bsa_prefill_top_blocks)
+        l_tot = cache.pos
+        l_old = max(0, l_prev - W)
+        n_blk = l_old // B_blk
+        dt = q.dtype
+
+        if n_blk <= K_pre:
+            # Short prefix (<= ~3K): exact causal attention over all l_tot INT8 tokens
+            k_all = dequantize_int8_per_token(cache.k_q[:, :, :l_tot, :], cache.k_s[:, :, :l_tot], dt)
+            v_all = dequantize_int8_per_token(cache.v_q[:, :, :l_tot, :], cache.v_s[:, :, :l_tot], dt)
+            if l_prev == 0:
+                return mx.fast.scaled_dot_product_attention(q, k_all, v_all, scale=self.scale, mask="causal")
+            diff = (mx.arange(T)[:, None] + l_prev) - mx.arange(l_tot)[None, :]
+            mask = mx.where(diff >= 0, mx.array(0.0, dtype=dt), mx.array(-1e9, dtype=dt))
+            return mx.fast.scaled_dot_product_attention(q, k_all, v_all, scale=self.scale, mask=mask)
+
+        # O(L) Sparse Prefill: score sub-windows of 256 tokens (+ final token!) against ALL n_blk bounding boxes
+        sub_sz = 256
+        scores_acc = None
+        for s in range(0, T, sub_sz):
+            q_sub = mx.mean(q_sem[:, :, s : min(s + sub_sz, T), :], axis=2, keepdims=True)
+            sc = bsa_mean_score_fast(
+                q_sub, cache.k_mean_q, cache.k_blk_s, n_blk=n_blk, dim_start=self.bsa_dim_start
+            )
+            scores_acc = sc if scores_acc is None else mx.maximum(scores_acc, sc)
+        # Always include the final token's exact query (crucial when a question ends the prompt!)
+        sc_last = bsa_mean_score_fast(
+            q_sem[:, :, -1:, :], cache.k_mean_q, cache.k_blk_s, n_blk=n_blk, dim_start=self.bsa_dim_start
+        )
+        scores_acc = mx.maximum(scores_acc, sc_last)
+        top_blk = self._select_top_blocks(scores_acc, K_pre)  # [B, H_kv, K_pre]
+
+        # ZERO-COPY O(1) metadata reshape of full Cap (always a multiple of B_blk!) -> gather ONLY K_pre blocks!
+        cap_blk = cache.k_q.shape[2] // B_blk
+        k_q_blk = cache.k_q.reshape(B, H_kv, cap_blk, B_blk, HD)
+        v_q_blk = cache.v_q.reshape(B, H_kv, cap_blk, B_blk, HD)
+        k_s_blk = cache.k_s.reshape(B, H_kv, cap_blk, B_blk)
+        v_s_blk = cache.v_s.reshape(B, H_kv, cap_blk, B_blk)
+
+        idx5 = top_blk[..., None, None]
+        idx4 = top_blk[..., None]
+        k_sel_q = mx.take_along_axis(k_q_blk, idx5, axis=2).reshape(B, H_kv, K_pre * B_blk, HD)
+        v_sel_q = mx.take_along_axis(v_q_blk, idx5, axis=2).reshape(B, H_kv, K_pre * B_blk, HD)
+        k_sel_s = mx.take_along_axis(k_s_blk, idx4, axis=2).reshape(B, H_kv, K_pre * B_blk)
+        v_sel_s = mx.take_along_axis(v_s_blk, idx4, axis=2).reshape(B, H_kv, K_pre * B_blk)
+
+        k_sel = dequantize_int8_per_token(k_sel_q, k_sel_s, dt)
+        v_sel = dequantize_int8_per_token(v_sel_q, v_sel_s, dt)
+
+        # Local window + current chunk: [l_prev - W .. l_tot)
+        loc_start = l_prev - W
+        k_loc = dequantize_int8_per_token(cache.k_q[:, :, loc_start:l_tot, :], cache.k_s[:, :, loc_start:l_tot], dt)
+        v_loc = dequantize_int8_per_token(cache.v_q[:, :, loc_start:l_tot, :], cache.v_s[:, :, loc_start:l_tot], dt)
+
+        k_cat = mx.concatenate([k_sel, k_loc], axis=2)  # [B, H_kv, K_pre*B_blk + W + T, HD]
+        v_cat = mx.concatenate([v_sel, v_loc], axis=2)
+
+        n_past = K_pre * B_blk + W
+        n_kv = n_past + T
+        # Causal mask: every query t in [0..T-1] attends to all n_past tokens + current chunk tokens <= t
+        q_pos = mx.arange(T)[:, None] + n_past
+        k_pos = mx.arange(n_kv)[None, :]
+        mask = mx.where(k_pos <= q_pos, mx.array(0.0, dtype=dt), mx.array(-1e9, dtype=dt))
+        return mx.fast.scaled_dot_product_attention(q, k_cat, v_cat, scale=self.scale, mask=mask)
 
     def _bsa_step(self, q_t, q_sem_t, k_full, v_full, k_sum, t_abs: int):
         B, H, _, HD = q_t.shape
@@ -348,6 +487,14 @@ class GorynychGatedAttention(nn.Module):
         if cache is None:
             out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask="causal")
             new_cache = None
+        elif isinstance(cache, PagedINT8BSACache):
+            l_prev = cache.pos
+            cache.append(k, v, k_sem)
+            if T == 1:
+                out = self._int8_bsa_decode(q, q_sem, cache)
+            else:
+                out = self._int8_bsa_prefill(q, q_sem, cache, l_prev=l_prev)
+            new_cache = cache
         else:
             l_prev = cache.k.shape[2]
             k_full = mx.concatenate([cache.k.astype(k.dtype), k], axis=2) if l_prev > 0 else k
@@ -463,8 +610,13 @@ class GorynychQwen(nn.Module):
         else:
             self.ple = None
 
-    def init_cache(self, batch_size: int = 1, dtype=mx.bfloat16) -> list:
-        caches = [blk.mixer.init_cache(batch_size, dtype=dtype) for blk in self.layers]
+    def init_cache(self, batch_size: int = 1, dtype=mx.bfloat16, max_seq_len: int = 8192) -> list:
+        caches = []
+        for blk in self.layers:
+            if blk.is_attn:
+                caches.append(blk.mixer.init_cache(batch_size, dtype=dtype, max_seq_len=max_seq_len))
+            else:
+                caches.append(blk.mixer.init_cache(batch_size, dtype=dtype))
         if self.ple is not None:
             caches.append(self.ple.init_cache(batch_size))
         return caches
@@ -633,16 +785,31 @@ def load_gorynych_checkpoint(
     ckpt_dir: Path,
     bsa_top_blocks: int | None = None,
     bsa_window: int | None = None,
+    bsa_block_size: int | None = None,
+    bsa_int8_paged: bool | None = None,
+    bsa_nope_only: bool | None = None,
+    bsa_prefill_top_blocks: int | None = None,
+    rope_yarn_factor: float | None = None,
     enable_butterfly_moe: bool | None = None,
     ple_layer: int | None = None,
     adapter_dtype=mx.bfloat16,
 ) -> GorynychQwen:
-    """Load a saved GorynychQwen checkpoint (optionally attaching/upgrading zero-init MoE & PLE heads!)."""
+    """Load a saved GorynychQwen checkpoint (optionally attaching/upgrading zero-init MoE, PLE & 1M INT8 BSA!)."""
     raw_cfg = json.loads((ckpt_dir / "config.json").read_text())
     if bsa_top_blocks is not None:
         raw_cfg["bsa_top_blocks"] = bsa_top_blocks
     if bsa_window is not None:
         raw_cfg["bsa_window"] = bsa_window
+    if bsa_block_size is not None:
+        raw_cfg["bsa_block_size"] = bsa_block_size
+    if bsa_int8_paged is not None:
+        raw_cfg["bsa_int8_paged"] = bsa_int8_paged
+    if bsa_nope_only is not None:
+        raw_cfg["bsa_nope_only"] = bsa_nope_only
+    if bsa_prefill_top_blocks is not None:
+        raw_cfg["bsa_prefill_top_blocks"] = bsa_prefill_top_blocks
+    if rope_yarn_factor is not None:
+        raw_cfg["rope_yarn_factor"] = rope_yarn_factor
     if enable_butterfly_moe is not None:
         raw_cfg["enable_butterfly_moe"] = enable_butterfly_moe
     if ple_layer is not None:

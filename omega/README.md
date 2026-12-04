@@ -242,3 +242,18 @@ Freezing 100% of the pruned `648.74M` BF16 Qwen3.5 backbone and training ONLY ou
 | **ChatML Generation Speed (`BF16/FP32`)** | `173–175 tok/s` | **`169–178 tok/s`** | `~1.0×` (zero slowdown!) |
 | **Russian NIAH @ `16K` / `32K` (`Pre-RoPE BSA`)** | `HIT` / `HIT` | **`HIT` / `HIT`** (`749281`) | **100% preserved!** |
 | **Live `TTT-Padé` (`1.98M` Padé/diags, `1.47s`)** | Unseen RU spec PPL `27.32` | **`25.84`** (`-5.4%`) + recalls *«Беркут»*, *«14»* zero-context! | **1.47s weight-space learning!** |
+
+### Showdown 15: **The `1,000,000`-Token (`1M`) Apple Silicon Context Engine** ([`bsa_kernels.py`](hydra_omega/bsa_kernels.py), [`bench_1m_niah.py`](bench_1m_niah.py))
+
+Two new custom Apple Metal GPU kernels + `PagedINT8BSACache` + strictly `O(L)` Chunked BSA Prefill + Causal `+1` Neighbor Propagation + Clean `Partial-RoPE YaRN` (`mscale=1.0`, preserving all `192` `NoPE` dims untouched!):
+- **Kernel 1 (`bsa_mean_score_fast`):** Single-launch Metal scorer over `INT8` per-block (`B=32`) **NoPE Mean-Keys** (`192` rotation-invariant dims). X-ray at `400K` (`12,466` real Russian Wikipedia blocks) proved `NoPE Mean-Key` ranks the needle at **Rank `#0` on EVERY deep layer (`7, 11, 15, 19, 23`)** while beating `[min, max]` Bounding-Box by `2×` less RAM (`91 MB` index @ `1M`), `2×` less bandwidth, and avoiding outlier block inflation!
+- **Kernel 2 (`bsa_int8_flash_decode_fast`):** Zero-copy Split-K FlashDecoding directly on the `INT8` KV cache (`Top-32×32 + W=1024 = 2,048` active tokens = **`0.2%` of `1M`!**) — `max_err = 2.43e-4`, `~0.52 ms/layer` @ `1M`!
+- **Honest Non-Repetitive Haystack:** **Up to `1,000,000` tokens of UNIQUE real Russian Wikipedia articles** (needle planted at `10%` depth — up to **`900,000` tokens back!**) on a single Apple M5 Max:
+
+| Context `L` (Unique RU Wikipedia) | Distance to Needle | `O(L)` Prefill Speed (Wall Time) | **Fused Metal Decode** | Total Cache RAM (Peak UMA) | Needle **`749281`** |
+|---:|---:|---|---:|---:|---|
+| **`32,768`** | `29,492` (`10%`) | `15,284 tok/s` (`2.1s`) | `132.2 tok/s` | `215 MB` (`3.06 GB`) | **`HIT`** (`749281.`) |
+| **`65,536`** | `58,983` (`10%`) | `15,906 tok/s` (`4.1s`) | **`168.0 tok/s`** | `412 MB` (`3.25 GB`) | **`HIT`** (`749281.`) |
+| **`131,072`** | `117,965` (`10%`) | `16,097 tok/s` (`8.1s`) | **`164.7 tok/s`** | `805 MB` (`3.53 GB`) | **`HIT`** (`749281.`) |
+| **`400,000`** | `360,000` (`10%`) | **`15,555 tok/s` (`25.7s`)** | **`169.9 tok/s`** | **`2.36 GB`** (`5.10 GB`) | **`HIT`** (`749281.`) |
+| **`1,000,000` (`1M`, YaRN `4×`)** 🏆 | **`900,000` (`10%`!)** | **`15,702 tok/s` (`63.7s`!)** | **`160.8 tok/s`!** | **`5.87 GB`** (`8.62 GB`) | **`HIT`** (`749281.`) |
