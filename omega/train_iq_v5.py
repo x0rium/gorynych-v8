@@ -15,7 +15,7 @@ import pyarrow.parquet as pq
 import tiktoken
 from mlx.utils import tree_flatten
 
-from eval_iq import run_full_iq_suite
+from eval_iq import eval_needle_haystack, run_full_iq_suite
 from generate import stream_generate
 from hydra_omega import HydraOmega, MuonAdamW, OmegaConfig
 
@@ -87,6 +87,7 @@ def train_model(
     multi_exit: bool,
     ckpt_dir: Path,
     iq_limit: int = 400,
+    run_niah: bool = False,
 ):
     mx.random.seed(42)
     model = HydraOmega(cfg)
@@ -168,7 +169,8 @@ def train_model(
     v512 = eval_windows(model, va, 512, 24)
     v2k = eval_windows(model, va, 2048, 12)
     v4k = eval_windows(model, va, 4096, 8)
-    print(f"  [FineWeb-Edu Extrapolation] T=512: ppl {math.exp(v512):.2f} | T=2K: ppl {math.exp(v2k):.2f} | T=4K: ppl {math.exp(v4k):.2f}", flush=True)
+    v8k = eval_windows(model, va, 8192, 4)
+    print(f"  [FineWeb-Edu Extrapolation] T=512: ppl {math.exp(v512):.2f} | T=2K: ppl {math.exp(v2k):.2f} | T=4K: ppl {math.exp(v4k):.2f} | T=8K: ppl {math.exp(v8k):.2f}", flush=True)
 
     # Save checkpoint + config
     ckpt_path = ckpt_dir / f"{tag}.safetensors"
@@ -178,12 +180,14 @@ def train_model(
 
     # Run Standard Zero-Shot Artificial IQ Benchmark Suite!
     iq = run_full_iq_suite(model, enc, limit=iq_limit, label=label)
+    if run_niah:
+        eval_needle_haystack(model, enc)
 
     # Quick live educational generation sample
     print("\n  [Live Educational Generation]", flush=True)
     mx.random.seed(42)
     stream_generate(model, enc, "Photosynthesis is the biological process by which plants", max_new_tokens=100, temperature=0.7, top_p=0.9, stop_token=enc.eot_token, print_stream=True)
-    return {"label": label, "val512": v512, "ppl512": math.exp(v512), "ppl4k": math.exp(v4k), "iq": iq}
+    return {"label": label, "val512": v512, "ppl512": math.exp(v512), "ppl4k": math.exp(v4k), "ppl8k": math.exp(v8k), "iq": iq}
 
 
 def main():
@@ -191,8 +195,11 @@ def main():
     ap.add_argument("--steps", type=int, default=3000, help="3000 x 8 x 512 = 12.3M FineWeb-Edu tokens")
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--seq-len", type=int, default=512)
+    ap.add_argument("--swa-window", type=int, default=512, help="SlidingWindowAttention window W (recommend <= seq_len/2)")
     ap.add_argument("--lr", type=float, default=2.5e-3)
     ap.add_argument("--iq-limit", type=int, default=400)
+    ap.add_argument("--tag-suffix", type=str, default="", help="Optional suffix for checkpoint filename")
+    ap.add_argument("--niah", action="store_true", help="Run zero-shot Needle-in-a-Haystack 512..8K after IQ suite")
     ap.add_argument("--models", type=str, default="v5,v5loop", help="Comma-separated: v5, v5loop")
     args = ap.parse_args()
 
@@ -200,24 +207,27 @@ def main():
     tr, va, enc = load_or_tokenize_fineweb(ckpt_dir)
     V = enc.n_vocab
     selected = set(args.models.split(","))
+    suf = f"_{args.tag_suffix}" if args.tag_suffix else ""
 
     if "v5" in selected:
         cfg_v5 = OmegaConfig(
             vocab_size=V, d_model=512, n_layers=8, n_heads=8,
-            key_expand=2, swa_every=4, swa_window=512,
+            key_expand=2, swa_every=4, swa_window=args.swa_window,
             shared_ffn_dim=1024, gated_decay=True, tie_embeddings=True,
         )
-        train_model("hydra_v5_46m", "HYDRA-v5 8L (46M, #1+#3)", cfg_v5, tr, va, enc, args.steps, args.batch, args.seq_len, args.lr, False, ckpt_dir, args.iq_limit)
+        lbl = f"HYDRA-v5 8L (46M, T={args.seq_len}, W={args.swa_window})"
+        train_model(f"hydra_v5_46m{suf}", lbl, cfg_v5, tr, va, enc, args.steps, args.batch, args.seq_len, args.lr, False, ckpt_dir, args.iq_limit, args.niah)
 
     if "v5loop" in selected:
         # Prelude 2L -> Core 4L (3x KeyExp2 + 1x SWA) x K=2 -> Coda 2L = 12 effective layers, EXACT SAME 46M params!
         cfg_v5l = OmegaConfig(
             vocab_size=V, d_model=512, n_layers=8, n_heads=8,
-            key_expand=2, swa_every=4, swa_window=512,
+            key_expand=2, swa_every=4, swa_window=args.swa_window,
             n_prelude=2, n_coda=2, n_loops=2, loop_specific_pade=True,
             shared_ffn_dim=1024, gated_decay=True, tie_embeddings=True,
         )
-        train_model("hydra_v5_loop_46m", "HYDRA-v5-Loop+ (46M, K=2, 12L)", cfg_v5l, tr, va, enc, args.steps, args.batch, args.seq_len, args.lr, True, ckpt_dir, args.iq_limit)
+        lbl = f"HYDRA-v5-Loop+ (46M, K=2, W={args.swa_window})"
+        train_model(f"hydra_v5_loop_46m{suf}", lbl, cfg_v5l, tr, va, enc, args.steps, args.batch, args.seq_len, args.lr, True, ckpt_dir, args.iq_limit, args.niah)
 
 
 if __name__ == "__main__":

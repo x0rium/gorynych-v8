@@ -194,7 +194,7 @@ def eval_needle_haystack(
     enc,
     lengths: tuple[int, ...] = (512, 1024, 2048, 4096, 8192),
     depths: tuple[float, ...] = (0.1, 0.5, 0.9),
-    n_trials: int = 3,
+    n_trials: int = 5,
     n_loops: int | None = None,
 ) -> dict[int, dict[str, float]]:
     """Zero-shot Needle-in-a-Haystack retrieval (4-way choice acc + NLL lift over no-needle).
