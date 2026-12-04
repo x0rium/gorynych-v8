@@ -13,6 +13,7 @@ class LlamaConfig:
     n_layers: int = 4
     n_heads: int = 8
     ffn_dim: int = 1056
+    tie_embeddings: bool = False
 
     @property
     def head_dim(self) -> int:
@@ -71,7 +72,9 @@ class LlamaBaseline(nn.Module):
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
         self.layers = [LlamaBlock(cfg) for _ in range(cfg.n_layers)]
         self.ln_f = nn.RMSNorm(cfg.d_model, eps=1e-5)
-        self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
+        self.tie_embeddings = cfg.tie_embeddings
+        if not cfg.tie_embeddings:
+            self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
 
     def kv_cache_bytes(self, seq_len: int, batch_size: int = 1, dtype_bytes: int = 4) -> int:
         return batch_size * self.cfg.n_layers * 2 * seq_len * self.cfg.d_model * dtype_bytes
@@ -84,4 +87,6 @@ class LlamaBaseline(nn.Module):
             x, c_out = layer(x, c_in)
             if new_cache is not None:
                 new_cache.append(c_out)
-        return self.lm_head(self.ln_f(x)), new_cache
+        xf = self.ln_f(x)
+        logits = self.tok_emb.as_linear(xf) if self.tie_embeddings else self.lm_head(xf)
+        return logits, new_cache

@@ -38,7 +38,7 @@ def _is_muon_param(path: str, param: mx.array) -> bool:
     """Route internal 2D projection matrices to Muon; embeddings, head, router, Padé, diagonals, 1D -> AdamW."""
     if param.ndim != 2:
         return False
-    excluded = ("tok_emb", "lm_head", "router", "w_beta", "s1", "s2", "s3", "s4", "s5", "diags", "conv_w", "loop_gates")
+    excluded = ("tok_emb", "lm_head", "router", "w_beta", "w_alpha", "s1", "s2", "s3", "s4", "s5", "diags", "conv_w", "loop_gates")
     for key in excluded:
         if key in path:
             return False

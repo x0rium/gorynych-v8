@@ -814,8 +814,6 @@ def _get_wy_scan_kernels(C: int, HD: int):
         uint tid = thread_position_in_threadgroup.x;
         uint bh = tg / {n_col_blks}u;
         uint col0 = (tg % {n_col_blks}u) * {COLS}u;
-        uint h = bh % H_DIM;
-        float decay = float(aC[h]);
 
         threadgroup float s_sh[{HD}][{COLS}];
         threadgroup float vt_sh[{C}][{COLS}];
@@ -828,6 +826,7 @@ def _get_wy_scan_kernels(C: int, HD: int):
         uint bh_s_stride = NC_DIM * {HD * HD}u;
 
         for (uint ci = 0u; ci < NC_DIM; ++ci) {{
+            float decay = float(aC[bh * NC_DIM + ci]);
             uint s_off = bh * bh_s_stride + ci * {HD * HD}u + tid * {HD}u + col0;
             {"".join(f"S_all[s_off + {j}u] = T(s{j}); s_sh[tid][{j}] = s{j}; " for j in cs)}
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -850,8 +849,6 @@ def _get_wy_scan_kernels(C: int, HD: int):
         uint tid = thread_position_in_threadgroup.x;
         uint bh = tg / {n_col_blks}u;
         uint col0 = (tg % {n_col_blks}u) * {COLS}u;
-        uint h = bh % H_DIM;
-        float decay = float(aC[h]);
 
         threadgroup float gs_sh[{HD}][{COLS}];
         threadgroup float gvt_sh[{C}][{COLS}];
@@ -865,6 +862,7 @@ def _get_wy_scan_kernels(C: int, HD: int):
 
         for (int ci = int(NC_DIM) - 1; ci >= 0; --ci) {{
             uint uci = uint(ci);
+            float decay = float(aC[bh * NC_DIM + uci]);
             uint s_off = bh * bh_s_stride + uci * {HD * HD}u + tid * {HD}u + col0;
             {"".join(f"gS_next_all[s_off + {j}u] = T(gs{j}); gs_sh[tid][{j}] = gs{j}; " for j in cs)}
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -911,7 +909,7 @@ def _wy_scan_metal_fn(U, W, K_tail, aC, S_init):
             mx.contiguous(aC.astype(mx.float32)),
             mx.contiguous(S_init.astype(mx.float32)),
         ],
-        template=[("T", U.dtype), ("H_DIM", H), ("NC_DIM", NC)],
+        template=[("T", U.dtype), ("NC_DIM", NC)],
         grid=(n_tg * HD, 1, 1),
         threadgroup=(HD, 1, 1),
         output_shapes=[(B, H, NC, HD, HD), (B, H, NC, C, HD), (B, H, HD, HD)],
@@ -938,7 +936,7 @@ def _wy_scan_metal_vjp(primals, cotangents, outputs):
             mx.contiguous(g_vt_all),
             mx.contiguous(g_S_final.astype(mx.float32)),
         ],
-        template=[("T", U.dtype), ("H_DIM", H), ("NC_DIM", NC)],
+        template=[("T", U.dtype), ("NC_DIM", NC)],
         grid=(n_tg * HD, 1, 1),
         threadgroup=(HD, 1, 1),
         output_shapes=[(B, H, NC, C, HD), (B, H, NC, HD, HD), (B, H, HD, HD)],
@@ -946,7 +944,8 @@ def _wy_scan_metal_vjp(primals, cotangents, outputs):
     )
     g_W = -(g_U @ mx.swapaxes(S_all, -1, -2))
     g_K_tail = vt_all @ mx.swapaxes(gS_next_all, -1, -2)
-    g_aC = mx.sum(gS_next_all.astype(mx.float32) * S_all.astype(mx.float32), axis=(0, 2, 3, 4)).astype(aC.dtype)
+    # aC has shape [B, H, NC] (supports both data-dependent & broadcast static decay!)
+    g_aC = mx.sum(gS_next_all.astype(mx.float32) * S_all.astype(mx.float32), axis=(3, 4)).astype(aC.dtype)
     return (g_U, g_W, g_K_tail, g_aC, g_S_init.astype(S_init.dtype))
 
 

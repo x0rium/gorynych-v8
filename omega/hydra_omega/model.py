@@ -43,6 +43,9 @@ class HydraOmegaBlock(nn.Module):
             householder=cfg.householder,
             gla_pade=cfg.gla_pade,
             multiscale_decay=cfg.multiscale_decay,
+            gated_decay=cfg.gated_decay,
+            head_norm=cfg.head_norm,
+            output_gate=cfg.output_gate,
             conv_taps=cfg.conv_taps,
             res_scale=res_scale,
         )
@@ -97,11 +100,15 @@ class HydraOmega(nn.Module):
             self.loop_gates = mx.ones((cfg.n_loops - 1, cfg.d_model), dtype=mx.float32)
 
         self.ln_f = nn.RMSNorm(cfg.d_model, eps=1e-5)
-        self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
-        self.lm_head.weight = mx.random.uniform(-0.04, 0.04, shape=(cfg.vocab_size, cfg.d_model))
+        self.tie_embeddings = cfg.tie_embeddings
+        if not cfg.tie_embeddings:
+            self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
+            self.lm_head.weight = mx.random.uniform(-0.04, 0.04, shape=(cfg.vocab_size, cfg.d_model))
 
-    def init_cache(self, batch_size: int = 1, dtype=mx.float32) -> list[LayerCache]:
+    def init_cache(self, batch_size: int = 1, dtype=None) -> list[LayerCache]:
         """Allocate strict O(1) streaming cache (independent of sequence length!)."""
+        if dtype is None:
+            dtype = self.tok_emb.weight.dtype
         n_eff = self.cfg.n_layers * self.cfg.n_loops
         return [
             self.layers[s % self.cfg.n_layers].memory.init_cache(batch_size, dtype=dtype)
@@ -136,7 +143,8 @@ class HydraOmega(nn.Module):
                     new_cache.append(c_out)
                 step += 1
 
-        logits = self.lm_head(self.ln_f(x))
+        xf = self.ln_f(x)
+        logits = self.tok_emb.as_linear(xf) if self.tie_embeddings else self.lm_head(xf)
         return logits, new_cache
 
     def generate(

@@ -60,6 +60,9 @@ class HouseholderPadeMemory(nn.Module):
         householder: bool = True,
         gla_pade: bool = True,
         multiscale_decay: bool = True,
+        gated_decay: bool = False,
+        head_norm: bool = False,
+        output_gate: bool = False,
         conv_taps: tuple[int, ...] = (0, 1, 2, 4, 8, 16, 32),
         res_scale: float = 1.0,
     ):
@@ -71,6 +74,9 @@ class HouseholderPadeMemory(nn.Module):
         self.householder = householder
         self.beta_scale = 2.0 if householder else 1.0
         self.gla_pade = gla_pade
+        self.gated_decay = gated_decay
+        self.head_norm = head_norm
+        self.output_gate = output_gate
         self.conv_taps = conv_taps
         self.ring_size = max(conv_taps) + 1
 
@@ -101,12 +107,26 @@ class HouseholderPadeMemory(nn.Module):
                 decays.append(math.log(alpha / (1.0 - alpha)))
             else:
                 decays.append(frac * 3.5)
-        self.decay_logits = mx.array(decays, dtype=mx.float32)
+
+        if gated_decay:
+            # v4: Data-dependent decay alpha_{t,h} = sigmoid(W_alpha x_t + b_multiscale)
+            self.w_alpha = nn.Linear(d_model, n_heads, bias=True)
+            self.w_alpha.weight = mx.random.uniform(-0.10 / math.sqrt(d_model), 0.10 / math.sqrt(d_model), shape=(n_heads, d_model))
+            self.w_alpha.bias = mx.array(decays, dtype=mx.float32)
+        else:
+            self.decay_logits = mx.array(decays, dtype=mx.float32)
 
         # Data-dependent write / reflection gate beta_{t,h}
         self.w_beta = nn.Linear(d_model, n_heads, bias=True)
         self.w_beta.weight = mx.random.uniform(-0.25 / math.sqrt(d_model), 0.25 / math.sqrt(d_model), shape=(n_heads, d_model))
         self.w_beta.bias = mx.full((n_heads,), -0.5 if householder else -1.0, dtype=mx.float32)
+
+        # Optional v4 per-head RMSNorm & SiLU output gate
+        if head_norm:
+            self.o_norm = nn.RMSNorm(self.head_dim, eps=1e-5)
+        if output_gate:
+            self.w_gate = nn.Linear(d_model, d_model, bias=False)
+            self.w_gate.weight = mx.random.uniform(-s_d, s_d, shape=(d_model, d_model))
 
         # Per-head positive Padé kernel coefficients: [H, 6]
         if gla_pade:
@@ -155,22 +175,21 @@ class HouseholderPadeMemory(nn.Module):
 
     def _wy_chunkwise_delta(
         self,
-        q_hat: mx.array,  # [B, H, T, HD]
-        k_hat: mx.array,  # [B, H, T, HD]
-        v: mx.array,      # [B, H, T, HD]
-        beta: mx.array,   # [B, H, T]
-        S_init: mx.array | None = None,  # [B, H, HD, HD]
+        q_hat: mx.array,      # [B, H, T, HD]
+        k_hat: mx.array,      # [B, H, T, HD]
+        v: mx.array,          # [B, H, T, HD]
+        beta: mx.array,       # [B, H, T]
+        log_alpha: mx.array | None = None,  # [B, H, T] fp32 <= 0 (when gated_decay=True)
+        S_init: mx.array | None = None,     # [B, H, HD, HD]
     ) -> tuple[mx.array, mx.array]:
         """Exact WY-chunkwise parallel Householder Delta-Rule (100% GPU GEMMs per chunk!).
 
-        Algebraically identical to sequential recurrence for ALL beta in (0, 2).
-        Keeps decay powers, WY inverse, and state S in float32 for infinite-context
-        precision while running large chunk GEMMs in `q_hat.dtype` (fp32 or bf16).
+        Algebraically identical to sequential recurrence for ALL beta in (0, 2)
+        and BOTH static multi-scale decay AND data-dependent decay alpha_{t,h} in (0, 1).
         """
         B, H, T, HD = q_hat.shape
         compute_dtype = q_hat.dtype
         C = self.chunk_size
-        alpha = mx.sigmoid(self.decay_logits.astype(mx.float32))  # [H] fp32
 
         # Pad T to a multiple of C for batched chunk processing
         pad = (C - (T % C)) % C
@@ -179,23 +198,37 @@ class HouseholderPadeMemory(nn.Module):
             k_hat = mx.pad(k_hat, [(0, 0), (0, 0), (0, pad), (0, 0)])
             v     = mx.pad(v,     [(0, 0), (0, 0), (0, pad), (0, 0)])
             beta  = mx.pad(beta,  [(0, 0), (0, 0), (0, pad)])
+            if log_alpha is not None:
+                log_alpha = mx.pad(log_alpha, [(0, 0), (0, 0), (0, pad)])
         T_pad = T + pad
         NC = T_pad // C
 
-        # Reshape into chunks: [B, H, NC, C, HD] and [B, H, NC, C]
         qc = q_hat.reshape(B, H, NC, C, HD)
         kc = k_hat.reshape(B, H, NC, C, HD)
         vc = v.reshape(B, H, NC, C, HD)
         bc = beta.reshape(B, H, NC, C).astype(mx.float32)
 
-        # Intra-chunk decay powers in fp32 (preserves half-lives up to 32768+)
         idx, tril_mask, strict_tril, safe_diff = _get_chunk_tables(C)
-        ah = alpha[None, :, None, None]                             # [1, H, 1, 1]
-        pow_r1 = mx.power(ah, idx[None, None, None, :] + 1.0)       # [1, H, 1, C] fp32
-        pow_cr = mx.power(ah, (C - 1.0) - idx[None, None, None, :]) # [1, H, 1, C] fp32
-        aC = mx.power(alpha, float(C))[None, :, None, None]         # [1, H, 1, 1] fp32
 
-        D_rel = mx.power(alpha[None, :, None, None, None], safe_diff)  # [1, H, 1, C, C] fp32
+        if log_alpha is not None:
+            # v4 Data-dependent log-decay cumsum: g_r = sum_{i=0..r} log(alpha_i) <= 0
+            lc = log_alpha.reshape(B, H, NC, C).astype(mx.float32)
+            g = mx.cumsum(lc, axis=-1)                                 # [B, H, NC, C] <= 0
+            g_end = g[..., -1:]                                        # [B, H, NC, 1]
+            pow_r1 = mx.exp(g)                                         # [B, H, NC, C] in (0, 1]
+            pow_cr = mx.exp(g_end - g)                                 # [B, H, NC, C] in (0, 1]
+            aC_bhnc = mx.exp(g_end[..., 0])                            # [B, H, NC]    in (0, 1]
+            # Mask upper triangle BEFORE exp so exp never sees positive values (zero NaN grad!)
+            g_diff = g[..., :, None] - g[..., None, :]                 # [B, H, NC, C, C]
+            D_rel = mx.exp(mx.where(tril_mask, g_diff, 0.0))           # [B, H, NC, C, C]
+        else:
+            alpha = mx.sigmoid(self.decay_logits.astype(mx.float32))   # [H] fp32
+            ah = alpha[None, :, None, None]                            # [1, H, 1, 1]
+            pow_r1 = mx.power(ah, idx[None, None, None, :] + 1.0)      # [1, H, 1, C]
+            pow_cr = mx.power(ah, (C - 1.0) - idx[None, None, None, :])
+            aC_bhnc = mx.broadcast_to(mx.power(alpha, float(C))[None, :, None], (B, H, NC))
+            D_rel = mx.power(alpha[None, :, None, None, None], safe_diff)
+
         D_causal = mx.where(tril_mask, D_rel, 0.0).astype(compute_dtype)
         D_strict = mx.where(strict_tril, D_rel, 0.0)                   # fp32 for exact WY inverse
 
@@ -209,7 +242,7 @@ class HouseholderPadeMemory(nn.Module):
         pow_r1_c = pow_r1.astype(compute_dtype)
         pow_cr_c = pow_cr.astype(compute_dtype)
         U = T_inv @ (bc_c[..., :, None] * vc)                          # [B, H, NC, C, HD]
-        W = T_inv @ ((bc * pow_r1).astype(compute_dtype)[..., :, None] * kc)  # [B, H, NC, C, HD]
+        W = T_inv @ ((bc * pow_r1).astype(compute_dtype)[..., :, None] * kc)
         qk_causal = (qc @ mx.swapaxes(kc, -1, -2)) * D_causal          # [B, H, NC, C, C]
         q_scaled = qc * pow_r1_c[..., :, None]                         # [B, H, NC, C, HD]
         k_tail = kc * pow_cr_c[..., :, None]                           # [B, H, NC, C, HD]
@@ -217,29 +250,34 @@ class HouseholderPadeMemory(nn.Module):
         # Step 2: Inter-chunk state recurrence
         S0 = mx.zeros((B, H, HD, HD), dtype=mx.float32) if S_init is None else S_init.astype(mx.float32)
         if pad == 0 and can_use_wy_scan(C, HD):
-            # Single-launch column-parallel Metal kernel (S stays in IEEE fp32 registers!)
-            S_all, vt_all, S = wy_chunk_scan_fast(U, W, k_tail, mx.power(alpha, float(C)), S0)
+            S_all, vt_all, S = wy_chunk_scan_fast(U, W, k_tail, aC_bhnc, S0)
         else:
-            k_tail_T = mx.swapaxes(k_tail, -1, -2)                     # [B, H, NC, HD, C]
+            k_tail_T = mx.swapaxes(k_tail, -1, -2)
             S = S0
             S_list = []
             vt_list = []
             for ci in range(NC):
                 S_c = S.astype(compute_dtype)
-                v_tilde = U[:, :, ci] - (W[:, :, ci] @ S_c)            # [B, H, C, HD]
+                v_tilde = U[:, :, ci] - (W[:, :, ci] @ S_c)
                 S_list.append(S_c)
                 vt_list.append(v_tilde)
                 if ci < NC - 1 or pad == 0:
-                    S = aC * S + (k_tail_T[:, :, ci] @ v_tilde).astype(mx.float32)
+                    a_ci = aC_bhnc[:, :, ci][:, :, None, None]
+                    S = a_ci * S + (k_tail_T[:, :, ci] @ v_tilde).astype(mx.float32)
                 else:
                     rem = C - pad
-                    a_rem = mx.power(alpha, float(rem))[None, :, None, None]
-                    r_idx = mx.arange(rem, dtype=mx.float32)
-                    p_rem = mx.power(alpha[None, :, None], (rem - 1.0) - r_idx[None, None, :]).astype(compute_dtype)
+                    if log_alpha is not None:
+                        g_rem_end = g[:, :, ci, rem - 1 : rem]         # [B, H, 1]
+                        a_rem = mx.exp(g_rem_end)[..., None]           # [B, H, 1, 1]
+                        p_rem = mx.exp(g_rem_end - g[:, :, ci, :rem]).astype(compute_dtype)
+                    else:
+                        a_rem = mx.power(alpha, float(rem))[None, :, None, None]
+                        r_idx = mx.arange(rem, dtype=mx.float32)
+                        p_rem = mx.power(alpha[None, :, None], (rem - 1.0) - r_idx[None, None, :]).astype(compute_dtype)
                     k_rem = kc[:, :, ci, :rem, :] * p_rem[..., :, None]
                     S = a_rem * S + (mx.swapaxes(k_rem, -1, -2) @ v_tilde[:, :, :rem, :]).astype(mx.float32)
-            S_all = mx.stack(S_list, axis=2)                           # [B, H, NC, HD, HD]
-            vt_all = mx.stack(vt_list, axis=2)                         # [B, H, NC, C, HD]
+            S_all = mx.stack(S_list, axis=2)
+            vt_all = mx.stack(vt_list, axis=2)
 
         # Step 3: 100% parallel batched output GEMM across ALL NC chunks at once!
         out = ((q_scaled @ S_all) + (qk_causal @ vt_all)).reshape(B, H, T_pad, HD)[:, :, :T, :]
@@ -247,15 +285,19 @@ class HouseholderPadeMemory(nn.Module):
 
     def _single_step_delta(
         self,
-        q_hat: mx.array,  # [B, H, 1, HD]
-        k_hat: mx.array,  # [B, H, 1, HD]
-        v: mx.array,      # [B, H, 1, HD]
-        beta: mx.array,   # [B, H, 1]
-        S: mx.array,      # [B, H, HD, HD]
+        q_hat: mx.array,      # [B, H, 1, HD]
+        k_hat: mx.array,      # [B, H, 1, HD]
+        v: mx.array,          # [B, H, 1, HD]
+        beta: mx.array,       # [B, H, 1]
+        log_alpha: mx.array | None,  # [B, H, 1] fp32 or None
+        S: mx.array,          # [B, H, HD, HD]
     ) -> tuple[mx.array, mx.array]:
         """Ultra-fast O(1) single-token decode step (bit-for-bit identical to WY-chunkwise!)."""
         compute_dtype = q_hat.dtype
-        ah = mx.sigmoid(self.decay_logits.astype(mx.float32))[None, :, None, None]  # [1, H, 1, 1]
+        if log_alpha is not None:
+            ah = mx.exp(log_alpha[:, :, 0].astype(mx.float32))[:, :, None, None]  # [B, H, 1, 1]
+        else:
+            ah = mx.sigmoid(self.decay_logits.astype(mx.float32))[None, :, None, None]  # [1, H, 1, 1]
         qh = q_hat[:, :, 0, :].astype(mx.float32)   # [B, H, HD]
         kh = k_hat[:, :, 0, :].astype(mx.float32)   # [B, H, HD]
         vt = v[:, :, 0, :].astype(mx.float32)       # [B, H, HD]
@@ -271,7 +313,7 @@ class HouseholderPadeMemory(nn.Module):
     def init_cache(self, batch_size: int, dtype=mx.float32) -> LayerCache:
         return LayerCache(
             ring=mx.zeros((batch_size, self.ring_size, self.d_model), dtype=dtype),
-            S=mx.zeros((batch_size, self.n_heads, self.head_dim, self.head_dim), dtype=dtype),
+            S=mx.zeros((batch_size, self.n_heads, self.head_dim, self.head_dim), dtype=mx.float32),
             pos=0,
         )
 
@@ -287,24 +329,41 @@ class HouseholderPadeMemory(nn.Module):
         xc, new_ring = self._apply_dilconv(xn1, cache)
         conv_delta = xc - xn1
 
-        # Single fused QKV GEMM (preserves separate wq, wk, wv for per-matrix Muon!)
-        w_qkv = mx.concatenate([self.wq.weight, self.wk.weight, self.wv.weight], axis=0)
-        qkv = xc @ w_qkv.T  # [B, T, 3*D]
-        q, k, v = mx.split(qkv, 3, axis=-1)
+        # For T > 1, fuse QKV into one large GEMM; for T == 1 decode, avoid copying weights!
+        if T == 1:
+            q, k, v = self.wq(xc), self.wk(xc), self.wv(xc)
+            o_gate = self.w_gate(xc) if self.output_gate else None
+        elif self.output_gate:
+            w_all = mx.concatenate([self.wq.weight, self.wk.weight, self.wv.weight, self.w_gate.weight], axis=0)
+            q, k, v, o_gate = mx.split(xc @ w_all.T, 4, axis=-1)
+        else:
+            w_qkv = mx.concatenate([self.wq.weight, self.wk.weight, self.wv.weight], axis=0)
+            q, k, v = mx.split(xc @ w_qkv.T, 3, axis=-1)
+            o_gate = None
+
         q = q.reshape(B, T, H, HD).transpose(0, 2, 1, 3)  # [B, H, T, HD]
         k = k.reshape(B, T, H, HD).transpose(0, 2, 1, 3)
         v = v.reshape(B, T, H, HD).transpose(0, 2, 1, 3)
         beta = (self.beta_scale * mx.sigmoid(self.w_beta(xc))).transpose(0, 2, 1)  # [B, H, T]
+        log_alpha = (
+            nn.log_sigmoid(self.w_alpha(xc).astype(mx.float32)).transpose(0, 2, 1)
+            if self.gated_decay
+            else None
+        )
 
         q_hat, k_hat = self._feature_map_and_norm(q, k)
 
         if cache is not None and T == 1:
-            c_out, S_new = self._single_step_delta(q_hat, k_hat, v, beta, cache.S)
+            c_out, S_new = self._single_step_delta(q_hat, k_hat, v, beta, log_alpha, cache.S)
         else:
             S_in = cache.S if cache is not None else None
-            c_out, S_new = self._wy_chunkwise_delta(q_hat, k_hat, v, beta, S_in)
+            c_out, S_new = self._wy_chunkwise_delta(q_hat, k_hat, v, beta, log_alpha, S_in)
 
+        if self.head_norm:
+            c_out = self.o_norm(c_out)
         ctx = c_out.transpose(0, 2, 1, 3).reshape(B, T, D)
+        if o_gate is not None:
+            ctx = ctx * nn.silu(o_gate)
         gla_out = self.wo(ctx)
 
         new_cache = LayerCache(ring=new_ring, S=S_new, pos=cache.pos + T) if cache is not None else None

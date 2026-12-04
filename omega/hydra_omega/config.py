@@ -1,4 +1,4 @@
-"""Configuration and scale presets for HYDRA-Omega v3."""
+"""Configuration and scale presets for HYDRA-Omega v4."""
 
 from dataclasses import dataclass
 
@@ -8,7 +8,7 @@ class OmegaConfig:
     vocab_size: int = 256         # 256 for byte-level, 50257/100277 for BPE (tiktoken)
     d_model: int = 256            # Must be a power of 2 for FWHT (128, 256, 512, 1024, 2048)
     n_layers: int = 4             # Physical layers
-    n_heads: int = 8              # head_dim = d_model // n_heads (recommended 32 or 64)
+    n_heads: int = 8              # head_dim = d_model // n_heads (64 at D=512; 64 or 128 at D>=1024)
     n_experts: int = 16           # Butterfly-2 Padé operators (E=16 saturates Top-2 diversity)
     top_k: int = 2                # Active operators per token
     shared_ffn_dim: int = 512     # Compact dense shared FFN anchor
@@ -17,6 +17,10 @@ class OmegaConfig:
     householder: bool = True      # True -> beta in (0, 2) full O(d); False -> beta in (0, 1)
     gla_pade: bool = True         # Learnable positive Padé kernel phi_h(x) = F_h(x)^2 + 1e-3
     multiscale_decay: bool = True # Log-spaced half-lives 2 .. 32768 tokens
+    gated_decay: bool = True      # v4: Data-dependent decay alpha_{t,h} in (0,1) (selective flush!)
+    head_norm: bool = False       # Optional per-head RMSNorm on memory ctx (useful at HD=128)
+    output_gate: bool = False     # Optional SiLU output gate on memory before Wo
+    tie_embeddings: bool = True   # Share tok_emb & lm_head weights (saves 25.7M params at V=50K!)
     diverse_pade_init: bool = True
     implicit_pade_res: bool = False  # Optional Padé (1,1) depth contraction for deep loops
     n_loops: int = 1              # Optional weight-tied looping (1 = standard unlooped)
