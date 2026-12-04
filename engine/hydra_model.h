@@ -16,6 +16,8 @@
 #define HYDRA_KAN_CHEBY3     2 /* True Edge-Wise Degree-3 Chebyshev-KAN + SiLU micro-experts */
 #define HYDRA_KAN_FWHT_RELU2 3 /* Zero-matrix Fast Walsh-Hadamard (ODO) + ReLU^2 experts */
 #define HYDRA_KAN_FWHT_PADE  4 /* Zero-matrix Fast Walsh-Hadamard (ODO) + 4 Padé curves per expert */
+#define HYDRA_KAN_FWHT2_PADE 5 /* Zero-matrix 2-Stage Butterfly FWHT (5 diagonals) + 4 Padé curves */
+#define HYDRA_KAN_SOLR_PADE  6 /* Structured Orthogonal (FWHT-ODO) + Low-Rank-r (exp_h) + Padé (SOLR) */
 #define HYDRA_KAN_GROUPS     4 /* Rational groups per expert */
 #define HYDRA_PADE_COEFFS    6 /* [a0, a1, a2, a3, b1, b2] */
 
@@ -69,8 +71,9 @@ typedef struct {
     size_t b_beta;   /* n_heads (Delta-Rule write gate bias, 0 if gla_delta==0) */
     size_t ln2;      /* D */
     size_t router;   /* E * D */
-    size_t ew1;      /* E * EH * (D or 3*D for ChebyKAN) */
-    size_t ew2;      /* E * D * EH */
+    size_t fwht_d;   /* E * 3 * D for SOLR_PADE (0 otherwise) */
+    size_t ew1;      /* E * EH * (D or 3*D), or E * 3*D (FWHT), or E * 5*D (FWHT2), or E * r * D (SOLR) */
+    size_t ew2;      /* E * D * EH (0 for pure FWHT/FWHT2; E * D * r for SOLR) */
     size_t kan;      /* E * KAN_GROUPS * 6 (GR-KAN Padé coeffs, 0 if not GR-KAN) */
     size_t gw1;      /* GPU_H * D */
     size_t gw2;      /* D * GPU_H */

@@ -131,3 +131,28 @@ All `HYDRA-Ω` models (`4L, D=256, E=16 FWHT+Padé, NoPE, MultiScale, Muon`, `2.
 | **`Delta-Rule + Padé` ($O(1)$)** | `2.38M` | **`1.7348`** | **`2.503`** | **`5.67`** | `41.6k` |
 
 Delta-Rule **also improves real language modeling by `-0.016` nats**, cutting the remaining gap between `2.38M HYDRA-Ω` and `4.42M` dense `HYDRA-GR-KAN` (`1.7163`) in half (`+0.0185` nats at `1.86×` fewer weights).
+
+---
+
+## 6. Closing the `+0.03` Gap: `Butterfly-2 (FWHT2)` vs `SOLR (FWHT + Rank-r)` → **`HYDRA-Ω v2`** (`./build/bench-solr`)
+
+Testing the two theoretical predictions from our mathematical analysis (`10 MB enwik8`, 600 steps, `batch=8`, `NoPE + MultiScale + E=16 + Muon`; `Causality = 0.0`, `Prefill == Decode <= 5.12e-09`, `GradCheck 21 probes = 0.0130–0.0144`):
+
+| Scale & Architecture | Total Params | Expert Bank | Compression | Val Loss | `ppl` | Gap vs Dense | Train `tok/s` | Decode `tok/s` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `D=256` `Dense GR-KAN (Additive)` | `4.42M` | `8.01 MB` | `1.0×` | `1.7174` | `5.57` | baseline | `45.2k` | `6.6k` |
+| `D=256` `1-Stage FWHT + Padé` | `2.37M` | `198.0 KB` | `41.4×` | `1.7508` | `5.76` | `+0.0334` | `48.5k` | `6.7k` |
+| `D=256` `2-Stage Butterfly FWHT2` | `2.40M` | `326.0 KB` | `25.1×` | `1.7490` | `5.75` | `+0.0316` | `43.7k` | `6.5k` |
+| `D=256` `SOLR-Padé (FWHT + Rank-4/8)` | `2.50M / 2.63M` | `710 KB / 1.19 MB` | `11.5× / 6.7×` | `1.7551 / 1.7607` | `5.78 / 5.82` | `+0.0377 / +0.0432` | `44.5k / 44.1k` | `6.7k / 6.3k` |
+| **`D=256` `Butterfly-2 + Delta (HYDRA-Ω v2)`** | **`2.41M` (`-45%`)** | **`326.0 KB`** | **`25.1×`** | **`1.7301`** | **`5.64`** | **`+0.0127`** | `37.9k` | **`6.9k`** |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `D=512` `Dense GR-KAN (Additive)` | `17.22M` | `32.01 MB` | `1.0×` | `1.6647` | `5.28` | baseline | `11.4k` | `1.5k` |
+| `D=512` `1-Stage FWHT + Padé` | `8.93M` | `390.0 KB` | `84.0×` | `1.6934` | `5.44` | `+0.0287` | `13.4k` | `1.6k` |
+| `D=512` `2-Stage Butterfly FWHT2` | `9.00M` | `646.0 KB` | `50.7×` | `1.6875` | `5.41` | `+0.0228` | `12.7k` | `1.6k` |
+| `D=512` `SOLR-Padé (FWHT + Rank-4/8)` | `9.20M / 9.46M` | `1.38 MB / 2.38 MB` | `23.2× / 13.4×` | `1.6939 / 1.7006` | `5.44 / 5.48` | `+0.0292 / +0.0359` | `13.0k / 12.8k` | `1.6k / 1.5k` |
+| `D=512` `SOLR-8 + Delta-Rule` | `9.49M` | `2.38 MB` | `13.4×` | `1.6704` | `5.31` | `+0.0057` | `11.5k` | `1.6k` |
+| **`D=512` `Butterfly-2 + Delta (HYDRA-Ω v2)`** 🏆 | **`9.03M` (`-47.6%`)** | **`646.0 KB`** | **`50.7×`** | **`1.6606`** | **`5.26`** | **`-0.0041` (WINS!)** | `11.3k` | `1.5k` |
+
+### Key Conclusions
+1. **Pure 2-Stage Butterfly (`FWHT2`, 0 dense matrices) beat parallel low-rank `SOLR`:** `Butterfly-2` (`H D_4 H D_1` → `Padé` → `D_3 H D_5 H D_2`) keeps exact $\kappa \equiv 1$ at every stage and cut `21%` of the `1-Stage FWHT` gap at `D=512` (`+0.0287 → +0.0228`), whereas `SOLR`'s skinny `8×512` low-rank branch under `Muon`'s $\sqrt{\max(R,C)}$ scaling degraded quality (`+0.0359`).
+2. **Full `HYDRA-Ω v2` (`NoPE + Multi-Scale Gated Delta-Rule + Padé + 2-Stage Butterfly FWHT2 + Muon`) BEATS `17.22M` `Dense GR-KAN` OUTRIGHT at `D=512`:** **`1.6606` vs `1.6647`** (`ppl 5.26` vs `5.28`) with **`47.6%` fewer total parameters (`9.03M` vs `17.22M`)**, **`50.7×` smaller L2-resident experts (`646 KB` vs `32.01 MB`, ZERO dense MoE matrices!)**, identical throughput, and `O(1)` 16K associative memory.

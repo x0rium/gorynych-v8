@@ -60,11 +60,19 @@ static inline float pade_gla_phi_bwd_(float x, float d_phi, const float *c, floa
 }
 
 static inline int is_fwht_mode_(int kan_mode) {
-    return (kan_mode == HYDRA_KAN_FWHT_RELU2) || (kan_mode == HYDRA_KAN_FWHT_PADE);
+    return (kan_mode == HYDRA_KAN_FWHT_RELU2) || (kan_mode == HYDRA_KAN_FWHT_PADE) ||
+           (kan_mode == HYDRA_KAN_FWHT2_PADE) || (kan_mode == HYDRA_KAN_SOLR_PADE);
 }
 
 static inline int has_pade_experts_(int kan_mode) {
-    return (kan_mode == HYDRA_KAN_GR_PADE) || (kan_mode == HYDRA_KAN_FWHT_PADE);
+    return (kan_mode == HYDRA_KAN_GR_PADE) || (kan_mode == HYDRA_KAN_FWHT_PADE) ||
+           (kan_mode == HYDRA_KAN_FWHT2_PADE) || (kan_mode == HYDRA_KAN_SOLR_PADE);
+}
+
+static inline size_t moe_pre_dim_(HydraConfig c) {
+    if (c.kan_mode == HYDRA_KAN_SOLR_PADE) return (size_t)c.d_model + (size_t)c.exp_h;
+    if (is_fwht_mode_(c.kan_mode))         return (size_t)c.d_model;
+    return (size_t)c.exp_h;
 }
 
 /* Normalized Fast Walsh-Hadamard Transform (H = H^T = H^{-1}, 0 weight bytes, O(n log n)) */
@@ -382,8 +390,18 @@ static HydraLayerLayout compute_layer_layout(HydraConfig c) {
     l.b_beta  = off; off += c.gla_delta ? (size_t)c.n_heads : 0;
     l.ln2     = off; off += D;
     l.router = off; off += E * D;
-    if (is_fwht_mode_(c.kan_mode)) {
-        /* Zero dense matrices: 3 diagonal scaling vectors (s1, s2, s3) per expert */
+    l.fwht_d = off;
+    if (c.kan_mode == HYDRA_KAN_SOLR_PADE) {
+        /* Structured Orthogonal (3*D diagonals in fwht_d) + Low-Rank-r (U_e[r,D] in ew1, V_e[D,r] in ew2) */
+        off += E * 3 * D;
+        l.ew1 = off; off += E * EH * D;
+        l.ew2 = off; off += E * D * EH;
+    } else if (c.kan_mode == HYDRA_KAN_FWHT2_PADE) {
+        /* Zero dense matrices: 2-stage Butterfly FWHT (5 diagonals s1,s4,s2,s5,s3) */
+        l.ew1 = off; off += E * 5 * D;
+        l.ew2 = off;
+    } else if (c.kan_mode == HYDRA_KAN_FWHT_RELU2 || c.kan_mode == HYDRA_KAN_FWHT_PADE) {
+        /* Zero dense matrices: 1-stage FWHT-ODO (3 diagonals s1,s2,s3) */
         l.ew1 = off; off += E * 3 * D;
         l.ew2 = off; /* 0 floats */
     } else {
@@ -468,7 +486,37 @@ HydraModel *hydra_model_create(HydraConfig cfg, uint32_t seed) {
         size_t IN_E = (cfg.kan_mode == HYDRA_KAN_CHEBY3) ? (3 * D) : D;
         float s_e1 = 1.0f / sqrtf((float)IN_E);
         for (size_t i = 0; i < (size_t)cfg.n_experts * D; i++) lw[ly.router + i] = rand_unif(&st) * s_d * 0.4f;
-        if (is_fwht_mode_(cfg.kan_mode)) {
+        if (cfg.kan_mode == HYDRA_KAN_SOLR_PADE) {
+            /* Isometric FWHT-ODO diagonals in fwht_d + Low-Rank-r U_e/V_e in ew1/ew2 */
+            for (int e = 0; e < cfg.n_experts; e++) {
+                float *s1 = lw + ly.fwht_d + (size_t)e * 3 * D;
+                float *s2 = s1 + D;
+                float *s3 = s2 + D;
+                for (size_t d = 0; d < D; d++) {
+                    float u1 = rand_unif(&st), u2 = rand_unif(&st);
+                    s1[d] = (u1 >= 0.0f ? 1.0f : -1.0f) * (0.9f + 0.2f * fabsf(u1));
+                    s2[d] = (u2 >= 0.0f ? 1.0f : -1.0f) * (0.9f + 0.2f * fabsf(u2));
+                    s3[d] = rand_unif(&st) * 0.25f * s_res;
+                }
+            }
+            for (size_t i = 0; i < (size_t)cfg.n_experts * cfg.exp_h * D; i++) lw[ly.ew1 + i] = rand_unif(&st) * s_d;
+            float s_e2 = (1.0f / sqrtf((float)(cfg.exp_h * 4))) * s_res;
+            for (size_t i = 0; i < (size_t)cfg.n_experts * D * cfg.exp_h; i++) lw[ly.ew2 + i] = rand_unif(&st) * s_e2;
+        } else if (cfg.kan_mode == HYDRA_KAN_FWHT2_PADE) {
+            /* 2-stage Butterfly FWHT: s1, s4, s2, s5 Rademacher +/-1 isometric + residual-scaled s3 */
+            for (int e = 0; e < cfg.n_experts; e++) {
+                float *base_d = lw + ly.ew1 + (size_t)e * 5 * D;
+                float *s1 = base_d, *s4 = base_d + D, *s2 = base_d + 2 * D, *s5 = base_d + 3 * D, *s3 = base_d + 4 * D;
+                for (size_t d = 0; d < D; d++) {
+                    float u1 = rand_unif(&st), u4 = rand_unif(&st), u2 = rand_unif(&st), u5 = rand_unif(&st);
+                    s1[d] = (u1 >= 0.0f ? 1.0f : -1.0f) * (0.9f + 0.2f * fabsf(u1));
+                    s4[d] = (u4 >= 0.0f ? 1.0f : -1.0f) * (0.9f + 0.2f * fabsf(u4));
+                    s2[d] = (u2 >= 0.0f ? 1.0f : -1.0f) * (0.9f + 0.2f * fabsf(u2));
+                    s5[d] = (u5 >= 0.0f ? 1.0f : -1.0f) * (0.9f + 0.2f * fabsf(u5));
+                    s3[d] = rand_unif(&st) * 0.35f * s_res;
+                }
+            }
+        } else if (cfg.kan_mode == HYDRA_KAN_FWHT_RELU2 || cfg.kan_mode == HYDRA_KAN_FWHT_PADE) {
             /* Rademacher +/-1 isometric diagonals s1, s2 (exact singular values = 1.0!) + residual-scaled s3 */
             for (int e = 0; e < cfg.n_experts; e++) {
                 float *s1 = lw + ly.ew1 + (size_t)e * 3 * D;
@@ -702,7 +750,6 @@ HydraActs *hydra_acts_create(HydraConfig cfg) {
     size_t D  = (size_t)cfg.d_model;
     size_t H  = (size_t)cfg.n_heads;
     size_t HD = D / H;
-    size_t EH = (size_t)cfg.exp_h;
     size_t GH = (size_t)cfg.gpu_h;
     size_t V  = (size_t)cfg.vocab_size;
 
@@ -727,7 +774,7 @@ HydraActs *hydra_acts_create(HydraConfig cfg) {
     a->inv2      = (float *)calloc(NE * T, sizeof(float));
     a->top_idx   = (int   *)calloc(NE * T * 2, sizeof(int));
     a->top_w     = (float *)calloc(NE * T * 2, sizeof(float));
-    size_t moe_h = is_fwht_mode_(cfg.kan_mode) ? D : EH;
+    size_t moe_h = moe_pre_dim_(cfg);
     a->moe_pre   = (float *)calloc(NE * T * 2 * moe_h, sizeof(float));
     a->gpu_pre   = GH ? (float *)calloc(NE * T * GH, sizeof(float)) : NULL;
     a->gpu_act   = GH ? (float *)calloc(NE * T * GH, sizeof(float)) : NULL;
@@ -839,7 +886,7 @@ static double hydra_forward_backward_f64(
         float *inv2   = a->inv2 + (size_t)s * T;
         int   *tidx   = a->top_idx + (size_t)s * T * 2;
         float *tw     = a->top_w   + (size_t)s * T * 2;
-        const int moe_h = is_fwht_mode_(c.kan_mode) ? D : EH;
+        const int moe_h = (int)moe_pre_dim_(c);
         float *mpre   = a->moe_pre + (size_t)s * T * 2 * moe_h;
         float *gpre   = GH ? (a->gpu_pre + (size_t)s * T * GH) : NULL;
         float *gact   = GH ? (a->gpu_act + (size_t)s * T * GH) : NULL;
@@ -1106,7 +1153,81 @@ static double hydra_forward_backward_f64(
             e_cnt[e0]++;
             e_cnt[e1]++;
         }
-        if (is_fwht_mode_(c.kan_mode)) {
+        if (c.kan_mode == HYDRA_KAN_SOLR_PADE) {
+            /* SOLR-Padé: Isometric FWHT-ODO (full-rank D) + Personal Rank-r (U_e, V_e) + Shared Padé */
+            const int g_sz = D / HYDRA_KAN_GROUPS;
+            const float *fd_l  = lw + ly.fwht_d;
+            const float *kan_l = lw + ly.kan;
+            float zbuf[512], hbuf[512], z_lr[128], a_lr[128];
+            for (int t = 0; t < T; t++) {
+                const float *xmt = xm + (size_t)t * D;
+                float *xnt_out = x_next + (size_t)t * D;
+                for (int k = 0; k < 2; k++) {
+                    int tk = t * 2 + k;
+                    int e = tidx[tk];
+                    float ew = tw[tk];
+                    const float *s1 = fd_l + (size_t)e * 3 * D;
+                    const float *s2 = s1 + D;
+                    const float *s3 = s2 + D;
+                    const float *w1e = ew1 + (size_t)e * EH * D; /* U_e[r, D] */
+                    const float *w2e = ew2 + (size_t)e * D * EH; /* V_e[D, r] */
+                    const float *kane = kan_l + (size_t)e * HYDRA_KAN_GROUPS * HYDRA_PADE_COEFFS;
+                    float *dst_pre = mpre + (size_t)tk * (size_t)(D + EH);
+
+                    /* 1. FWHT-ODO isometric bulk */
+                    for (int d = 0; d < D; d++) zbuf[d] = s1[d] * xmt[d];
+                    fwht_inplace(zbuf, D);
+                    memcpy(dst_pre, zbuf, (size_t)D * sizeof(float));
+                    for (int d = 0; d < D; d++) {
+                        float a_v = pade_fwd_(zbuf[d], kane + (size_t)(d / g_sz) * HYDRA_PADE_COEFFS);
+                        hbuf[d] = s2[d] * a_v;
+                    }
+                    fwht_inplace(hbuf, D);
+
+                    /* 2. Low-Rank-r personal learned rotation spike */
+                    for (int h = 0; h < EH; h++) {
+                        float v = dot_f32_neon(w1e + (size_t)h * D, xmt, D);
+                        z_lr[h] = v;
+                        dst_pre[D + h] = v;
+                        a_lr[h] = pade_fwd_(v, kane + (size_t)(h & 3) * HYDRA_PADE_COEFFS);
+                    }
+                    for (int d = 0; d < D; d++) {
+                        float y_lr = dot_f32_neon(w2e + (size_t)d * EH, a_lr, EH);
+                        xnt_out[d] += ew * (s3[d] * hbuf[d] + y_lr);
+                    }
+                }
+            }
+        } else if (c.kan_mode == HYDRA_KAN_FWHT2_PADE) {
+            /* Zero-Matrix 2-Stage Butterfly FWHT (5 diagonals s1,s4,s2,s5,s3) + Padé */
+            const int g_sz = D / HYDRA_KAN_GROUPS;
+            const float *kan_l = lw + ly.kan;
+            float ubuf[512], zbuf[512], pbuf[512], hbuf[512];
+            for (int t = 0; t < T; t++) {
+                const float *xmt = xm + (size_t)t * D;
+                float *xnt_out = x_next + (size_t)t * D;
+                for (int k = 0; k < 2; k++) {
+                    int tk = t * 2 + k;
+                    int e = tidx[tk];
+                    float ew = tw[tk];
+                    const float *base_d = ew1 + (size_t)e * 5 * D;
+                    const float *s1 = base_d, *s4 = base_d + D, *s2 = base_d + 2 * D, *s5 = base_d + 3 * D, *s3 = base_d + 4 * D;
+                    const float *kane = kan_l + (size_t)e * HYDRA_KAN_GROUPS * HYDRA_PADE_COEFFS;
+                    for (int d = 0; d < D; d++) ubuf[d] = s1[d] * xmt[d];
+                    fwht_inplace(ubuf, D);
+                    for (int d = 0; d < D; d++) zbuf[d] = s4[d] * ubuf[d];
+                    fwht_inplace(zbuf, D);
+                    memcpy(mpre + (size_t)tk * D, zbuf, (size_t)D * sizeof(float));
+                    for (int d = 0; d < D; d++) {
+                        float a_v = pade_fwd_(zbuf[d], kane + (size_t)(d / g_sz) * HYDRA_PADE_COEFFS);
+                        pbuf[d] = s2[d] * a_v;
+                    }
+                    fwht_inplace(pbuf, D);
+                    for (int d = 0; d < D; d++) hbuf[d] = s5[d] * pbuf[d];
+                    fwht_inplace(hbuf, D);
+                    for (int d = 0; d < D; d++) xnt_out[d] += ew * (s3[d] * hbuf[d]);
+                }
+            }
+        } else if (c.kan_mode == HYDRA_KAN_FWHT_RELU2 || c.kan_mode == HYDRA_KAN_FWHT_PADE) {
             /* Zero-Matrix Structured Orthogonal FWHT (ODO) + Padé / ReLU^2 Micro-Experts */
             const int g_sz = D / HYDRA_KAN_GROUPS;
             const float *kan_l = (c.kan_mode == HYDRA_KAN_FWHT_PADE) ? (lw + ly.kan) : NULL;
@@ -1304,7 +1425,7 @@ static double hydra_forward_backward_f64(
         const float *inv2 = a->inv2 + (size_t)s * T;
         const int   *tidx = a->top_idx + (size_t)s * T * 2;
         const float *tw   = a->top_w   + (size_t)s * T * 2;
-        const int moe_h = is_fwht_mode_(c.kan_mode) ? D : EH;
+        const int moe_h = (int)moe_pre_dim_(c);
         const float *mpre = a->moe_pre + (size_t)s * T * 2 * moe_h;
         const float *gpre = GH ? (a->gpu_pre + (size_t)s * T * GH) : NULL;
         const float *gact = GH ? (a->gpu_act + (size_t)s * T * GH) : NULL;
@@ -1325,7 +1446,154 @@ static double hydra_forward_backward_f64(
         float *drtr = dlw + ly.router, *dew1 = dlw + ly.ew1, *dew2 = dlw + ly.ew2;
         float d_ew_all[4096];
 
-        if (is_fwht_mode_(c.kan_mode)) {
+        if (c.kan_mode == HYDRA_KAN_SOLR_PADE) {
+            /* Exact analytical backward through SOLR-Padé (FWHT-ODO bulk + Low-Rank-r spike) */
+            const int g_sz = D / HYDRA_KAN_GROUPS;
+            const float *fd_l  = lw + ly.fwht_d;
+            float       *dfd_l = dlw + ly.fwht_d;
+            const float *kan_l = lw + ly.kan;
+            float      *dkan_l = dlw + ly.kan;
+            float abuf[512], hbuf[512], dh[512], dz[512], a_lr[128], dar_lr[128];
+            for (int t = 0; t < T; t++) {
+                const float *xmt = xm + (size_t)t * D;
+                const float *dot = d_x + (size_t)t * D;
+                float *dxmt = d_xm + (size_t)t * D;
+                for (int k = 0; k < 2; k++) {
+                    int tk = t * 2 + k;
+                    int e = tidx[tk];
+                    float ew = tw[tk];
+                    const float *s1 = fd_l + (size_t)e * 3 * D;
+                    const float *s2 = s1 + D, *s3 = s2 + D;
+                    float *ds1 = dfd_l + (size_t)e * 3 * D;
+                    float *ds2 = ds1 + D, *ds3 = ds2 + D;
+                    const float *w1e = ew1 + (size_t)e * EH * D;
+                    const float *w2e = ew2 + (size_t)e * D * EH;
+                    float *dw1e = dew1 + (size_t)e * EH * D;
+                    float *dw2e = dew2 + (size_t)e * D * EH;
+                    const float *kane = kan_l + (size_t)e * HYDRA_KAN_GROUPS * HYDRA_PADE_COEFFS;
+                    float *dkane      = dkan_l + (size_t)e * HYDRA_KAN_GROUPS * HYDRA_PADE_COEFFS;
+                    const float *z    = mpre + (size_t)tk * (size_t)(D + EH);
+                    const float *z_lr = z + D;
+
+                    /* 1. FWHT-ODO backward */
+                    for (int d = 0; d < D; d++) {
+                        abuf[d] = pade_fwd_(z[d], kane + (size_t)(d / g_sz) * HYDRA_PADE_COEFFS);
+                        hbuf[d] = s2[d] * abuf[d];
+                    }
+                    fwht_inplace(hbuf, D);
+                    float rew = 0.0f;
+                    for (int d = 0; d < D; d++) {
+                        float dy_r = dot[d];
+                        rew += dy_r * (s3[d] * hbuf[d]);
+                        float dy_sc = ew * dy_r;
+                        ds3[d] += dy_sc * hbuf[d];
+                        dh[d] = dy_sc * s3[d];
+                    }
+                    fwht_inplace(dh, D);
+                    for (int d = 0; d < D; d++) {
+                        ds2[d] += dh[d] * abuf[d];
+                        float da = dh[d] * s2[d];
+                        int grp = d / g_sz;
+                        dz[d] = pade_bwd_(z[d], da,
+                                          kane + (size_t)grp * HYDRA_PADE_COEFFS,
+                                          dkane + (size_t)grp * HYDRA_PADE_COEFFS);
+                    }
+                    fwht_inplace(dz, D);
+                    for (int d = 0; d < D; d++) {
+                        ds1[d] += dz[d] * xmt[d];
+                        dxmt[d] += dz[d] * s1[d];
+                    }
+
+                    /* 2. Low-Rank-r backward */
+                    for (int h = 0; h < EH; h++) {
+                        a_lr[h] = pade_fwd_(z_lr[h], kane + (size_t)(h & 3) * HYDRA_PADE_COEFFS);
+                        dar_lr[h] = 0.0f;
+                    }
+                    for (int d = 0; d < D; d++) {
+                        float dy_r = dot[d];
+                        float dy_sc = ew * dy_r;
+                        const float *vrow = w2e + (size_t)d * EH;
+                        float *dvrow = dw2e + (size_t)d * EH;
+                        for (int h = 0; h < EH; h++) {
+                            dar_lr[h] += dy_r * vrow[h];
+                            dvrow[h]  += dy_sc * a_lr[h];
+                        }
+                    }
+                    for (int h = 0; h < EH; h++) {
+                        rew += dar_lr[h] * a_lr[h];
+                        int grp = h & 3;
+                        float dz_h = pade_bwd_(z_lr[h], ew * dar_lr[h],
+                                               kane + (size_t)grp * HYDRA_PADE_COEFFS,
+                                               dkane + (size_t)grp * HYDRA_PADE_COEFFS);
+                        const float *urow = w1e + (size_t)h * D;
+                        float *durow = dw1e + (size_t)h * D;
+                        for (int d = 0; d < D; d++) {
+                            durow[d] += dz_h * xmt[d];
+                            dxmt[d]  += dz_h * urow[d];
+                        }
+                    }
+                    d_ew_all[tk] = rew;
+                }
+            }
+        } else if (c.kan_mode == HYDRA_KAN_FWHT2_PADE) {
+            /* Exact analytical backward through 2-Stage Butterfly FWHT + Padé */
+            const int g_sz = D / HYDRA_KAN_GROUPS;
+            const float *kan_l = lw + ly.kan;
+            float      *dkan_l = dlw + ly.kan;
+            float ubuf[512], abuf[512], pbuf[512], hbuf[512], dh[512], dp[512], dz[512], du[512];
+            for (int t = 0; t < T; t++) {
+                const float *xmt = xm + (size_t)t * D;
+                const float *dot = d_x + (size_t)t * D;
+                float *dxmt = d_xm + (size_t)t * D;
+                for (int k = 0; k < 2; k++) {
+                    int tk = t * 2 + k;
+                    int e = tidx[tk];
+                    float ew = tw[tk];
+                    const float *base_d = ew1 + (size_t)e * 5 * D;
+                    const float *s1 = base_d, *s4 = base_d + D, *s2 = base_d + 2 * D, *s5 = base_d + 3 * D, *s3 = base_d + 4 * D;
+                    float *dbase = dew1 + (size_t)e * 5 * D;
+                    float *ds1 = dbase, *ds4 = dbase + D, *ds2 = dbase + 2 * D, *ds5 = dbase + 3 * D, *ds3 = dbase + 4 * D;
+                    const float *kane = kan_l + (size_t)e * HYDRA_KAN_GROUPS * HYDRA_PADE_COEFFS;
+                    float *dkane      = dkan_l + (size_t)e * HYDRA_KAN_GROUPS * HYDRA_PADE_COEFFS;
+                    const float *z    = mpre + (size_t)tk * D;
+
+                    for (int d = 0; d < D; d++) ubuf[d] = s1[d] * xmt[d];
+                    fwht_inplace(ubuf, D);
+                    for (int d = 0; d < D; d++) {
+                        abuf[d] = pade_fwd_(z[d], kane + (size_t)(d / g_sz) * HYDRA_PADE_COEFFS);
+                        pbuf[d] = s2[d] * abuf[d];
+                    }
+                    fwht_inplace(pbuf, D);
+                    for (int d = 0; d < D; d++) hbuf[d] = s5[d] * pbuf[d];
+                    fwht_inplace(hbuf, D);
+
+                    float rew = 0.0f;
+                    for (int d = 0; d < D; d++) {
+                        float dy_r = dot[d];
+                        rew += dy_r * (s3[d] * hbuf[d]);
+                        float dy_sc = ew * dy_r;
+                        ds3[d] += dy_sc * hbuf[d];
+                        dh[d] = dy_sc * s3[d];
+                    }
+                    d_ew_all[tk] = rew;
+                    fwht_inplace(dh, D);
+                    for (int d = 0; d < D; d++) { ds5[d] += dh[d] * pbuf[d]; dp[d] = dh[d] * s5[d]; }
+                    fwht_inplace(dp, D);
+                    for (int d = 0; d < D; d++) {
+                        ds2[d] += dp[d] * abuf[d];
+                        float da = dp[d] * s2[d];
+                        int grp = d / g_sz;
+                        dz[d] = pade_bwd_(z[d], da,
+                                          kane + (size_t)grp * HYDRA_PADE_COEFFS,
+                                          dkane + (size_t)grp * HYDRA_PADE_COEFFS);
+                    }
+                    fwht_inplace(dz, D);
+                    for (int d = 0; d < D; d++) { ds4[d] += dz[d] * ubuf[d]; du[d] = dz[d] * s4[d]; }
+                    fwht_inplace(du, D);
+                    for (int d = 0; d < D; d++) { ds1[d] += du[d] * xmt[d]; dxmt[d] += du[d] * s1[d]; }
+                }
+            }
+        } else if (c.kan_mode == HYDRA_KAN_FWHT_RELU2 || c.kan_mode == HYDRA_KAN_FWHT_PADE) {
             /* Exact analytical backward through Zero-Matrix FWHT (ODO) + Padé / ReLU^2 */
             const int g_sz = D / HYDRA_KAN_GROUPS;
             const float *kan_l = (c.kan_mode == HYDRA_KAN_FWHT_PADE) ? (lw + ly.kan) : NULL;
@@ -2307,7 +2575,57 @@ void hydra_decode_step(
             exp_in = cheb_in;
         }
 
-        if (is_fwht_mode_(c.kan_mode)) {
+        if (c.kan_mode == HYDRA_KAN_SOLR_PADE) {
+            const float *fd_l = lw + ly.fwht_d;
+            const float *ew1 = lw + ly.ew1, *ew2 = lw + ly.ew2;
+            float zbuf[512], hbuf[512], a_lr[128];
+            for (int k = 0; k < 2; k++) {
+                int e = exps[k];
+                float ew = ews[k];
+                const float *s1 = fd_l + (size_t)e * 3 * D;
+                const float *s2 = s1 + D, *s3 = s2 + D;
+                const float *w1e = ew1 + (size_t)e * EH * D;
+                const float *w2e = ew2 + (size_t)e * D * EH;
+                const float *kane = kan_l + (size_t)e * HYDRA_KAN_GROUPS * HYDRA_PADE_COEFFS;
+                for (int d = 0; d < D; d++) zbuf[d] = s1[d] * xm[d];
+                fwht_inplace(zbuf, D);
+                for (int d = 0; d < D; d++) {
+                    float a_v = pade_fwd_(zbuf[d], kane + (size_t)(d / g_sz) * HYDRA_PADE_COEFFS);
+                    hbuf[d] = s2[d] * a_v;
+                }
+                fwht_inplace(hbuf, D);
+                for (int h = 0; h < EH; h++) {
+                    float v = dot_f32_neon(w1e + (size_t)h * D, xm, D);
+                    a_lr[h] = pade_fwd_(v, kane + (size_t)(h & 3) * HYDRA_PADE_COEFFS);
+                }
+                for (int d = 0; d < D; d++) {
+                    float y_lr = dot_f32_neon(w2e + (size_t)d * EH, a_lr, EH);
+                    x[d] += ew * (s3[d] * hbuf[d] + y_lr);
+                }
+            }
+        } else if (c.kan_mode == HYDRA_KAN_FWHT2_PADE) {
+            const float *ew1 = lw + ly.ew1;
+            float ubuf[512], zbuf[512], pbuf[512], hbuf[512];
+            for (int k = 0; k < 2; k++) {
+                int e = exps[k];
+                float ew = ews[k];
+                const float *base_d = ew1 + (size_t)e * 5 * D;
+                const float *s1 = base_d, *s4 = base_d + D, *s2 = base_d + 2 * D, *s5 = base_d + 3 * D, *s3 = base_d + 4 * D;
+                const float *kane = kan_l + (size_t)e * HYDRA_KAN_GROUPS * HYDRA_PADE_COEFFS;
+                for (int d = 0; d < D; d++) ubuf[d] = s1[d] * xm[d];
+                fwht_inplace(ubuf, D);
+                for (int d = 0; d < D; d++) zbuf[d] = s4[d] * ubuf[d];
+                fwht_inplace(zbuf, D);
+                for (int d = 0; d < D; d++) {
+                    float a_v = pade_fwd_(zbuf[d], kane + (size_t)(d / g_sz) * HYDRA_PADE_COEFFS);
+                    pbuf[d] = s2[d] * a_v;
+                }
+                fwht_inplace(pbuf, D);
+                for (int d = 0; d < D; d++) hbuf[d] = s5[d] * pbuf[d];
+                fwht_inplace(hbuf, D);
+                for (int d = 0; d < D; d++) x[d] += ew * (s3[d] * hbuf[d]);
+            }
+        } else if (c.kan_mode == HYDRA_KAN_FWHT_RELU2 || c.kan_mode == HYDRA_KAN_FWHT_PADE) {
             const float *ew1 = lw + ly.ew1;
             float zbuf[512], hbuf[512];
             for (int k = 0; k < 2; k++) {
@@ -2492,16 +2810,22 @@ int hydra_run_self_tests(const HydraModel *m) {
         c.gla_kan ? (l0 + ly.gla_kan + 1) : (c.gla_delta ? (l0 + ly.b_beta + 0) : (l0 + ly.ln2 + 8)),
         c.gla_delta ? (l0 + ly.w_beta + 1 * (size_t)c.d_model + 4) : (l0 + ly.ln2 + 8),
         l0 + ly.router + (size_t)active_e * c.d_model + 3,
-        is_fwht_mode_(c.kan_mode)
+        (c.kan_mode == HYDRA_KAN_FWHT_RELU2 || c.kan_mode == HYDRA_KAN_FWHT_PADE)
             ? (l0 + ly.ew1 + (size_t)active_e * 3 * (size_t)c.d_model + 11)
-            : (l0 + ly.ew1 + (size_t)active_e * c.exp_h * ((c.kan_mode == HYDRA_KAN_CHEBY3) ? (3 * (size_t)c.d_model) : (size_t)c.d_model) + 11),
-        is_fwht_mode_(c.kan_mode)
+            : (c.kan_mode == HYDRA_KAN_FWHT2_PADE
+                ? (l0 + ly.ew1 + (size_t)active_e * 5 * (size_t)c.d_model + (size_t)c.d_model + 11)
+                : (l0 + ly.ew1 + (size_t)active_e * c.exp_h * ((c.kan_mode == HYDRA_KAN_CHEBY3) ? (3 * (size_t)c.d_model) : (size_t)c.d_model) + 11)),
+        (c.kan_mode == HYDRA_KAN_FWHT_RELU2 || c.kan_mode == HYDRA_KAN_FWHT_PADE)
             ? (l0 + ly.ew1 + (size_t)active_e * 3 * (size_t)c.d_model + 2 * (size_t)c.d_model + 13)
-            : (l0 + ly.ew2 + (size_t)active_e * c.d_model * c.exp_h + 13),
+            : (c.kan_mode == HYDRA_KAN_FWHT2_PADE
+                ? (l0 + ly.ew1 + (size_t)active_e * 5 * (size_t)c.d_model + 4 * (size_t)c.d_model + 13)
+                : (l0 + ly.ew2 + (size_t)active_e * c.d_model * c.exp_h + 13)),
         has_pade_experts_(c.kan_mode)
             ? (l0 + ly.kan + (size_t)active_e * HYDRA_KAN_GROUPS * HYDRA_PADE_COEFFS + 1)
             : (c.gpu_h > 0 ? (l0 + ly.gw1 + 7 * (size_t)c.d_model + 4) : (l0 + ly.ln2 + 1)),
-        c.gpu_h > 0 ? (l0 + ly.gw1 + 7 * (size_t)c.d_model + 4) : (l0 + ly.ln2 + 2),
+        c.kan_mode == HYDRA_KAN_SOLR_PADE
+            ? (l0 + ly.fwht_d + (size_t)active_e * 3 * (size_t)c.d_model + 7)
+            : (c.gpu_h > 0 ? (l0 + ly.gw1 + 7 * (size_t)c.d_model + 4) : (l0 + ly.ln2 + 2)),
         c.gpu_h > 0 ? (l0 + ly.gw2 + 2 * (size_t)c.gpu_h + 9) : (is_fwht_mode_(c.kan_mode) ? (l0 + ly.ew1 + (size_t)active_e * 3 * (size_t)c.d_model + (size_t)c.d_model + 7) : (l0 + ly.ln2 + 3)),
         hydra_is_attn_step(c, c.n_layers - 1) ? (l_last + ly.wq + 3 * (size_t)c.d_model + 7) : (l_last + ly.decay + (size_t)(c.n_heads - 1)),
         (c.n_loops > 1) ? (m->off_loop_gates + 5) : (m->off_lnf + 3),
