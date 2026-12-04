@@ -1,4 +1,4 @@
-"""HYDRA-Omega v3 Block and Language Model (NoPE + O(1) Streaming Cache)."""
+"""HYDRA-Omega v6 Block and Language Model (Signed Orthogonal Padé Keys + O(1) SWA Hybrid)."""
 
 import math
 import mlx.core as mx

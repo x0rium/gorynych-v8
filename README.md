@@ -1,4 +1,60 @@
-# HYDRA-UMA v2
+# HYDRA-Ω v6 & HYDRA-UMA
+
+**L2-Cache-First Post-Transformer Architecture** co-designed for **Apple Silicon (M-series)** and Unified Memory Architectures (UMA): **Signed Orthogonal Householder Padé-Delta ($O(1)$ Memory)** + **Strict-$O(1)$ Sliding Window Hybrid (`3:1`)** + **Zero-Matrix 2-Stage Butterfly FWHT + Padé(3,2) MoE** + **7 Custom Fused Apple Metal GPU Kernels** + **`MuonAdamW`** + **`TTT-Padé`**.
+
+> **Main active implementation:** [`omega/`](omega/README.md) (clean Apple Silicon MLX + 7 custom Metal GPU kernels, `46M–300M+` BPE).
+> **Phase-1 C/AMX research prototypes:** `blocks/`, `engine/`, `harness/`, `docs/` (archived below).
+
+---
+
+## Flagship Highlights (`omega/` — Apple M5 Max, 16 MB L2, 64 GB UMA)
+
+### 1. `HYDRA-Ω v6 128M` on Multi-Shard FineWeb-Edu (`128M` Tokens in `95 min`, `8.83 MB` O(1) RAM)
+
+`D=1024`, `12L` (`9×` Signed-Orthogonal Householder Padé-Delta + `3×` O(1) SWA `W=512`), `192` zero-matrix Butterfly-2 Padé experts + `SharedDenseFFN (1024)` + Tied Embeddings — **`128.53M` params**, **`8.83 MB` constant RAM at ANY context length**, `22.7k tok/s` training, **`386–390 tok/s`** streaming decode, **`8K` zero-shot `ppl 32.39`** (vs `35.24` at `1K`):
+
+| Model | Params | Tokens Seen | RAM @ 64K | HellaSwag | ARC-Easy | ARC-Chal | PIQA | LAMBADA |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `Pythia-70M` (published) | `70M` | `300B` (`2,340×`) | `~512 MB` | `27.3%` | `37.4%` | `21.1%` | `59.8%` | `18.6%` |
+| `GPT-2 124M` (published) | `124M` | `40B` (`312×`) | `~1,536 MB` | `31.1%` | `43.8%` | `22.7%` | `62.9%` | `32.6%` |
+| `Pythia-160M` (published) | `160M` | `300B` (`2,340×`) | `~1,536 MB` | `30.2%` | `43.2%` | `24.1%` | `61.6%` | `32.8%` |
+| **`HYDRA-Ω v6 128M` (800 Qs)** 🏆 | **`128.53M`** | **`128M` (`95m`)** | **`8.83 MB` (`174×` less!)** | **`34.4%`** | **`39.6%`** | **`25.0%`** | **`59.0%`** | `13.4%` (`ppl 220.5`) |
+
+### 2. Head-to-Head vs Modern `Llama-3` (Same Tokens, Same `Muon + BF16 + @mx.compile`, GPT-2 BPE `enwik8`)
+
+| Architecture (`D=512, 8L`, Tied) | Params | RAM @ 64K | `ppl@512` | **`ppl@8K` (`16×`)** | Train `tok/s` (`T=4K`) | Decode @ `64K` |
+|---|---:|---:|---:|---:|---:|---:|
+| `Llama-3 8L` (RoPE + SwiGLU) | `53.00M` | `1,024.0 MB` | `43.19` | `122.08` (collapse) | `46.4k` | `70 tok/s` |
+| **`HYDRA-Ω v5 8L` (SWA 6:2, W=512)** 🏆 | **`42.98M`** | **`2.94 MB` (`348×` less!)** | **`34.68` (`-19.7%`!)** | **`30.19` (`4.04×` better!)** | **`51.6k` (`1.11×` faster!)** | **`876 tok/s` (`12.5×` faster!)** |
+
+### Quickstart (`omega/`)
+
+```bash
+cd omega
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python mlx numpy tiktoken pyarrow requests
+
+# 1. Verify all 14 mathematical & Metal VJP invariants on GPU
+.venv/bin/python tests/test_invariants.py
+
+# 2. Fetch standard zero-shot IQ evals + FineWeb-Edu shards
+.venv/bin/python fetch_iq_data.py --shards 2
+
+# 3. Train or resume the flagship 128M HYDRA-Omega v6 model
+.venv/bin/python train_125m.py --tokens-m 50.0 --batch 8 --seq-len 1024
+
+# 4. Evaluate standard IQ benchmarks (HellaSwag/ARC/PIQA/LAMBADA) & Needle-in-a-Haystack
+.venv/bin/python eval_iq.py checkpoints/fineweb_edu/hydra_v6_128m.safetensors --limit 800 --niah
+
+# 5. Stream O(1)-RAM generation (~385 tok/s at 128M)
+.venv/bin/python generate.py checkpoints/fineweb_edu/hydra_v6_128m.safetensors --prompt "Black holes are" --tokens 128
+```
+
+Full GPU benchmark tables (`Showdowns 1–10`) live in [`omega/README.md`](omega/README.md).
+
+---
+
+## Phase-1 Archive: Pure-C / AMX `HYDRA-UMA v2` (`blocks/`, `engine/`, `harness/`)
 
 **Split-Cache Unified-Memory (CPU L1/L2 || GPU Metal) Neural Architecture** — a post-Transformer, KV-cache-free sequence modeling block co-designed for **Apple Silicon (M-series)** and Unified Memory Architectures (UMA).
 

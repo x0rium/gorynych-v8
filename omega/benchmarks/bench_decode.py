@@ -1,7 +1,13 @@
 """Apple M5 Max Metal GPU Streaming Decode Benchmark: 1K -> 64K Context (HYDRA-Omega v4 vs Llama-3)."""
 
+import sys
 import time
+from pathlib import Path
 import mlx.core as mx
+
+OMEGA_DIR = Path(__file__).resolve().parents[1]
+if str(OMEGA_DIR) not in sys.path:
+    sys.path.insert(0, str(OMEGA_DIR))
 
 from hydra_omega import HydraOmega, LlamaBaseline, LlamaConfig, OmegaConfig
 

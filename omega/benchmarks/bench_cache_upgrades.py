@@ -7,8 +7,13 @@ Tests 5 architectures across 3 axes:
 """
 
 import math
+import sys
 import time
 from pathlib import Path
+
+OMEGA_DIR = Path(__file__).resolve().parents[1]
+if str(OMEGA_DIR) not in sys.path:
+    sys.path.insert(0, str(OMEGA_DIR))
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -100,7 +105,7 @@ def bench_decode_64k(model, is_llama: bool = False, n_gen: int = 48) -> float:
 
 
 def run_axis1_bpe(steps: int = 2000, batch_size: int = 8, seq_len: int = 512, peak_lr: float = 2.5e-3):
-    tok_cache = Path(__file__).resolve().parent / "checkpoints" / "enwik8_gpt2.npy"
+    tok_cache = OMEGA_DIR / "checkpoints" / "enwik8_gpt2.npy"
     ids = np.load(tok_cache)
     V = 50257
     split = int(len(ids) * 0.90)

@@ -12,8 +12,13 @@ identical MuonAdamW + BF16 + @mx.compile + deterministic batch stream, followed 
 import argparse
 import json
 import math
+import sys
 import time
 from pathlib import Path
+
+OMEGA_DIR = Path(__file__).resolve().parents[1]
+if str(OMEGA_DIR) not in sys.path:
+    sys.path.insert(0, str(OMEGA_DIR))
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -43,7 +48,7 @@ def load_or_tokenize_enwik8(cache_path: Path) -> tuple[np.ndarray, np.ndarray, i
     if cache_path.exists():
         ids = np.load(cache_path)
     else:
-        enwik = Path(__file__).resolve().parents[1] / "data" / "enwik8"
+        enwik = OMEGA_DIR.parent / "data" / "enwik8"
         print(f"Tokenizing full {enwik.stat().st_size / 1e6:.1f} MB enwik8 with GPT-2 BPE (one-time cache)...", flush=True)
         t0 = time.perf_counter()
         raw = enwik.read_bytes().decode("utf-8", errors="replace")
@@ -204,7 +209,7 @@ def sample_generations(model: HydraOmega, prompts: list[str], max_new: int = 96)
 def run_post_ttt(model: HydraOmega):
     import tiktoken
     enc = tiktoken.get_encoding("gpt2")
-    code_files = sorted((Path(__file__).resolve().parents[1] / "engine").glob("*.c"))
+    code_files = sorted((OMEGA_DIR.parent / "engine").glob("*.c"))
     code_txt = "\n\n".join(f.read_text(errors="replace") for f in code_files)
     va_code = np.array(enc.encode(code_txt, disallowed_special=()), dtype=np.int32)
 
@@ -247,8 +252,8 @@ def main():
     ap.add_argument("--models", type=str, default="llama8,hydra8,hydra12", help="Comma-separated subset")
     args = ap.parse_args()
 
-    ckpt_dir = Path(__file__).resolve().parent / "checkpoints" / "long_25m"
-    tok_cache = Path(__file__).resolve().parent / "checkpoints" / "enwik8_gpt2.npy"
+    ckpt_dir = OMEGA_DIR / "checkpoints" / "long_25m"
+    tok_cache = OMEGA_DIR / "checkpoints" / "enwik8_gpt2.npy"
     tr, va, V = load_or_tokenize_enwik8(tok_cache)
     print(f"Device={mx.default_device()} | Train={len(tr):,} tok | Val={len(va):,} tok | V={V}", flush=True)
 

@@ -4,9 +4,14 @@ against Standard Zero-Shot IQ Benchmarks (HellaSwag, ARC-Easy/Challenge, PIQA, L
 import argparse
 import json
 import math
+import sys
 import time
 from dataclasses import asdict
 from pathlib import Path
+
+OMEGA_DIR = Path(__file__).resolve().parents[1]
+if str(OMEGA_DIR) not in sys.path:
+    sys.path.insert(0, str(OMEGA_DIR))
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -19,7 +24,7 @@ from eval_iq import eval_needle_haystack, run_full_iq_suite
 from generate import stream_generate
 from hydra_omega import HydraOmega, MuonAdamW, OmegaConfig
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = OMEGA_DIR.parent
 
 
 def load_or_tokenize_fineweb(ckpt_dir: Path, max_train_tokens: int = 60_000_000, max_val_tokens: int = 3_000_000):
@@ -273,7 +278,7 @@ def main():
     ap.add_argument("--models", type=str, default="v5,v5loop", help="Comma-separated: v5, v5loop")
     args = ap.parse_args()
 
-    ckpt_dir = Path(__file__).resolve().parent / "checkpoints" / "fineweb_edu"
+    ckpt_dir = OMEGA_DIR / "checkpoints" / "fineweb_edu"
     tr, va, enc = load_or_tokenize_fineweb(ckpt_dir)
     V = enc.n_vocab
     selected = set(args.models.split(","))

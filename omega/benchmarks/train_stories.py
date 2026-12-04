@@ -4,9 +4,14 @@ and evaluate learning progression, character/plot coherence, and live O(1) gener
 import argparse
 import json
 import math
+import sys
 import time
 from dataclasses import asdict
 from pathlib import Path
+
+OMEGA_DIR = Path(__file__).resolve().parents[1]
+if str(OMEGA_DIR) not in sys.path:
+    sys.path.insert(0, str(OMEGA_DIR))
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -54,8 +59,8 @@ def main():
     args = ap.parse_args()
 
     enc = tiktoken.get_encoding("gpt2")
-    root = Path(__file__).resolve().parents[1]
-    ckpt_dir = Path(__file__).resolve().parent / "checkpoints" / "tinystories"
+    root = OMEGA_DIR.parent
+    ckpt_dir = OMEGA_DIR / "checkpoints" / "tinystories"
     tr = load_or_tokenize(root / "data" / "tinystories_train.txt", ckpt_dir / "ts_train.npy", enc)
     va = load_or_tokenize(root / "data" / "tinystories_valid.txt", ckpt_dir / "ts_valid.npy", enc)
 

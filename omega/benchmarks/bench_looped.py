@@ -14,8 +14,13 @@ Arena 2 (Latent Multi-Hop Pointer-Chasing Reasoning — ZERO CoT tokens!):
 """
 
 import math
+import sys
 import time
 from pathlib import Path
+
+OMEGA_DIR = Path(__file__).resolve().parents[1]
+if str(OMEGA_DIR) not in sys.path:
+    sys.path.insert(0, str(OMEGA_DIR))
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -45,11 +50,11 @@ def eval_bpe_windows(model, va: np.ndarray, seq_len: int, n_windows: int = 24, n
 
 
 def run_arena1_bpe(steps: int = 1500, batch_size: int = 8, seq_len: int = 512, peak_lr: float = 2.5e-3):
-    tok_cache = Path(__file__).resolve().parent / "checkpoints" / "enwik8_gpt2.npy"
+    tok_cache = OMEGA_DIR / "checkpoints" / "enwik8_gpt2.npy"
     if not tok_cache.exists():
         import tiktoken
         enc = tiktoken.get_encoding("gpt2")
-        raw = (Path(__file__).resolve().parents[1] / "data" / "enwik8").read_bytes().decode("utf-8", errors="replace")
+        raw = (OMEGA_DIR.parent / "data" / "enwik8").read_bytes().decode("utf-8", errors="replace")
         ids = np.array(enc.encode(raw, disallowed_special=()), dtype=np.int32)
         tok_cache.parent.mkdir(parents=True, exist_ok=True)
         np.save(tok_cache, ids)

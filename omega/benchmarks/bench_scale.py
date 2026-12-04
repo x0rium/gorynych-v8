@@ -1,8 +1,13 @@
 """Apple M5 Max Metal GPU Showdown: HYDRA-Omega v3 vs Modern Llama-3 (Muon, BF16 + mx.compile)."""
 
 import math
+import sys
 import time
 from pathlib import Path
+
+OMEGA_DIR = Path(__file__).resolve().parents[1]
+if str(OMEGA_DIR) not in sys.path:
+    sys.path.insert(0, str(OMEGA_DIR))
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -143,7 +148,7 @@ def bench_context_scaling(vocab_size: int):
 
 
 def run_bpe_scale_showdown():
-    enwik_path = Path(__file__).resolve().parents[1] / "data" / "enwik8"
+    enwik_path = OMEGA_DIR.parent / "data" / "enwik8"
     if not enwik_path.exists():
         print(f"[ERR] Missing {enwik_path}")
         return

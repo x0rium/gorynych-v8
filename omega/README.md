@@ -1,6 +1,6 @@
-# HYDRA-Ω v4 (`omega/`) — Clean Modular MLX Implementation
+# HYDRA-Ω v6 (`omega/`) — Clean Modular MLX + Custom Metal GPU Implementation
 
-A clean, zero-cruft Apple Silicon MLX implementation of **`HYDRA-Ω v4`** (**7 custom fused Metal GPU kernels** + `BF16` + `@mx.compile` + `TTT-Padé` + `Ouro/Huginn Looped Sandwich`), ready for **40M–300M+ BPE** training (**faster than `Llama-3` starting at `T=1024`!**) and **`885+ tok/s`** $O(1)$-RAM streaming inference on Apple Silicon Metal GPU.
+A clean, zero-cruft Apple Silicon MLX implementation of **`HYDRA-Ω v6`** (**7 custom fused Apple Metal GPU kernels** + **Signed Orthogonal Padé Keys** + **Strict-$O(1)$ SWA Hybrid** + **Zero-Matrix Butterfly-2 Padé MoE** + `BF16` + `@mx.compile` + `MuonAdamW` + `TTT-Padé`), verified from **46M to 128M+ BPE** (**faster than `Llama-3` starting at `T=1024`**, **`885 tok/s`** flat decode @ `64K`, **`8.83 MB` O(1) RAM** at `128M`).
 
 ## Architecture
 
@@ -16,29 +16,23 @@ Each `HydraOmegaBlock` separates **associative state dynamics**, **nonlinear ope
 ```
 omega/
 ├── hydra_omega/
-│   ├── config.py          # OmegaConfig v4 (gated_decay + tie_embeddings) + scale presets
-│   ├── kernels.py         # 7 fused Apple Metal kernels (FWHT, TrilInv, Butterfly2-Padé, WY-Scan, Padé+L2, DilConv, StepDelta)
-│   ├── pade.py            # Smooth Padé(3,2) curves + 4 functional archetypes
+│   ├── config.py          # OmegaConfig v6 (signed_keys + key_expand + O(1) SWA + scale presets)
+│   ├── kernels.py         # 7 fused Apple Metal kernels (FWHT, TrilInv, Butterfly2-Padé, WY-Scan, Signed/Pos Padé+L2, DilConv, StepDelta)
+│   ├── pade.py            # Smooth Padé(3,2) curves (4-archetype MoE + Signed Orthogonal key init)
 │   ├── fwht.py            # Butterfly2PadeMoE (dispatches to fused Metal kernel on GPU)
-│   ├── memory.py          # Causal DilConv + Data-Dependent WY-Chunkwise Householder Padé-Delta
+│   ├── memory.py          # Causal DilConv + Signed Householder Padé-Delta + O(1) SlidingWindowAttention
 │   ├── model.py           # HydraOmegaBlock + HydraOmega LM + O(1) generate()
 │   ├── muon.py            # Pure MLX 5-step Newton-Schulz Muon + AdamW (BF16 + FP32 master)
 │   ├── ttt.py             # TTT-Padé online adaptation (6.8 KB - 647 KB) + snapshot/rollback
 │   └── llama_baseline.py  # Clean Llama-3 (RoPE + SwiGLU) MLX baseline
 ├── tests/
-│   └── test_invariants.py # FWHT isometry, Causality, WY==Decode (v3, v4, HD=128), BF16+compile
-├── train.py               # Byte or GPT-2/cl100k BPE GPU trainer (BF16 + @mx.compile by default)
-├── bench_scale.py         # M5 Max GPU BPE showdown (68M, 205M, and T=512..4096 vs Llama-3 Muon)
-├── bench_decode.py        # M5 Max 1K -> 64K streaming decode showdown (HYDRA-v4 vs Llama-3)
-├── bench_long_run.py      # Full 25M-token single-pass BPE showdown + 8K extrapolation + live gen + TTT
-├── bench_looped.py        # Ouro/Huginn Looped Sandwich + Loop-Specific Padé + Multi-Hop reasoning arena
-├── bench_cache_upgrades.py # L2-budget cache showdown: #1 KeyExpand, #3 O(1) SWA 6:2, #1+#3 vs Llama-3
+│   └── test_invariants.py # FWHT isometry, Causality, WY==Decode (v3-v6, SWA, KeyExpand, Signed VJP), BF16+compile
+├── benchmarks/            # Historical head-to-head showdowns & ablations (scale, decode, 25M enwik8, looped, cache, stories, v5/v6 IQ)
+├── train.py               # General byte or GPT-2/cl100k BPE GPU trainer (BF16 + @mx.compile)
+├── train_125m.py          # Flagship resumable 128M HYDRA-v6 multi-shard FineWeb-Edu trainer + live IQ milestones
 ├── fetch_iq_data.py       # Downloads standard IQ eval parquets + multi-shard FineWeb-Edu (~55M tok/shard)
 ├── eval_iq.py             # Standard lm-eval acc_norm zero-shot IQ suite (HellaSwag/ARC/PIQA/LAMBADA) + NIAH
-├── train_iq_v5.py         # 46M FineWeb-Edu A/B trainer (v5 vs v5-Loop+ vs v6 Signed Keys)
-├── train_125m.py          # Flagship resumable 128M HYDRA-v6 multi-shard trainer with live IQ milestones
-├── train_stories.py       # 41M-token TinyStories prose trainer + adequacy & character-memory gallery
-└── generate.py            # Compiled O(1)-RAM streaming generator (LayerCache + SWACache, top-p, tok/s)
+└── generate.py            # Compiled O(1)-RAM streaming generator (LayerCache + SWACache, top-p, rep_penalty, tok/s)
 ```
 
 ## Quickstart

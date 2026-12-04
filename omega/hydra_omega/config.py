@@ -1,4 +1,4 @@
-"""Configuration and scale presets for HYDRA-Omega v4."""
+"""Configuration and scale presets for HYDRA-Omega v6."""
 
 from dataclasses import dataclass
 
@@ -64,15 +64,24 @@ class OmegaConfig:
 
     @classmethod
     def medium_45m(cls, vocab_size: int = 50257) -> "OmegaConfig":
-        """~45M BPE GPU preset (D=512, 12L, 0 dense MoE matrices, 1.9 MB L2 experts)."""
-        return cls(vocab_size=vocab_size, d_model=512, n_layers=12, n_heads=8, shared_ffn_dim=1024)
+        """~46M BPE GPU preset (D=512, 8L 6H+2SWA W=512, KeyExpand 2x, Signed Keys v6, 3.69 MB O(1) RAM)."""
+        return cls(
+            vocab_size=vocab_size, d_model=512, n_layers=8, n_heads=8, key_expand=2,
+            swa_every=4, swa_window=512, shared_ffn_dim=1024, gated_decay=True, signed_keys=True, tie_embeddings=True,
+        )
 
     @classmethod
     def base_125m(cls, vocab_size: int = 50257) -> "OmegaConfig":
-        """~125M BPE GPU preset (D=1024, 12L, 0 dense MoE matrices, 3.9 MB L2 experts)."""
-        return cls(vocab_size=vocab_size, d_model=1024, n_layers=16, n_heads=16, shared_ffn_dim=2048)
+        """~128.5M BPE GPU flagship (D=1024, 12L 9H+3SWA W=512, Signed Keys v6, 8.83 MB O(1) RAM)."""
+        return cls(
+            vocab_size=vocab_size, d_model=1024, n_layers=12, n_heads=16, key_expand=1,
+            swa_every=4, swa_window=512, shared_ffn_dim=1024, gated_decay=True, signed_keys=True, tie_embeddings=True,
+        )
 
     @classmethod
     def large_300m(cls, vocab_size: int = 50257) -> "OmegaConfig":
-        """~300M BPE GPU preset (D=1024, 24L, 12 MB O(1) RAM at ANY context length)."""
-        return cls(vocab_size=vocab_size, d_model=1024, n_layers=24, n_heads=16, shared_ffn_dim=2048)
+        """~300M BPE GPU preset (D=1024, 24L 18H+6SWA W=512, Signed Keys v6, 17.7 MB O(1) RAM)."""
+        return cls(
+            vocab_size=vocab_size, d_model=1024, n_layers=24, n_heads=16, key_expand=1,
+            swa_every=4, swa_window=512, shared_ffn_dim=2048, gated_decay=True, signed_keys=True, tie_embeddings=True,
+        )
