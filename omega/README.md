@@ -29,7 +29,8 @@ omega/
 │   └── test_invariants.py # FWHT isometry, Causality, WY==Decode (v3, v4, HD=128), BF16+compile
 ├── train.py               # Byte or GPT-2/cl100k BPE GPU trainer (BF16 + @mx.compile by default)
 ├── bench_scale.py         # M5 Max GPU BPE showdown (68M, 205M, and T=512..4096 vs Llama-3 Muon)
-└── bench_decode.py        # M5 Max 1K -> 64K streaming decode showdown (HYDRA-v4 vs Llama-3)
+├── bench_decode.py        # M5 Max 1K -> 64K streaming decode showdown (HYDRA-v4 vs Llama-3)
+└── bench_long_run.py      # Full 25M-token single-pass BPE showdown + 8K extrapolation + live gen + TTT
 ```
 
 ## Quickstart
@@ -89,9 +90,18 @@ uv pip install --python .venv/bin/python mlx numpy tiktoken
 | `32,768` tokens | `218.3 t/s` | `512.8 MB` | **`691.9 t/s`** | **`0.76 MB` (`675×` less)** | **`3.17×`** |
 | **`65,536` tokens** | `119.0 t/s` | `1,024.8 MB` | **`696.4 t/s`** | **`0.76 MB` (`1,348×` less!)** | **`5.85×`!** |
 
-### Showdown 5: `v4` Ablations & `TTT-Padé` Online Adaptation (`43M` Tied `enwik8` → Unseen C Code)
-- **Weight Tying + Data-Dependent $\alpha_{t,h}$ (`v4`):** Ties `tok_emb`/`lm_head` (`-25.7M` params, `+5%` faster, `-2.5` ppl better), adds selective $\alpha_{t,h}$ flush (`0.0%` slowdown, `-0.008` nats on BPE LM, **`+44%` relative jump** on Multi-Document `<RESET>` MQAR `17.2% → 24.7%`). Extra `head_norm` and `output_gate` were honestly ablated and dropped at `HD=64` (our isometric Householder memory is already self-normalizing!).
-- **`TTT-Padé` (Wiki-trained `43M HYDRA-Ω v4` → completely unseen C engine code, `1024` prefix → `1024` unseen suffix):**
-  - Frozen + $O(1)$ cache: `ppl = 428.20`
-  - `TTT-Padé (pade_only, 6.8 KB = 0.008% params, 118 ms)`: **`ppl = 388.42` (`-9.29%`)**
-  - `TTT-Padé (pade_butterfly, 647 KB = 0.77% params, 207 ms)`: **`ppl = 342.64` (`-19.98%`!)**
+- **Showdown 5 (`v4` Ablations & `TTT-Padé`):** Weight tying (`-25.7M` params, `+5%` faster, `-2.5` ppl) + data-dependent $\alpha_{t,h}$ (`0.0%` slowdown, `+44%` on Multi-Doc `<RESET>` MQAR `17.2% → 24.7%`); `TTT-Padé` on unseen OOD C code (`-9.3%` ppl on `6.8 KB` / `-20.0%` on `647 KB` at 1.2M tok; `-1.97%` post-convergence at 25M tok).
+
+### Showdown 6: Full 25M-Token Single-Pass BPE Convergence & Zero-Shot `8K` Extrapolation (`bench_long_run.py`)
+
+Trained **strictly at `T = 512`** (`6,100` steps × `B = 8` × `T = 512` = `24.99M` unique GPT-2 BPE tokens, `< 1` epoch of full 100 MB `enwik8`, identical batch stream, `Muon + BF16 + @mx.compile`), then evaluated **zero-shot up to `T = 8,192` (`16×` beyond training!)**:
+
+| Architecture (`D=512`, Tied Emb) | Params | RAM @ 16K | `Val@512` (32w) | `ppl@512` | `ppl@2K` | **`ppl@4K` (`8×`)** | **`ppl@8K` (`16×`)** | Train `tok/s` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `Llama-3 8L` (RoPE + SwiGLU) | `53.00M` | `256 MB` | `3.1008` | `22.22` | `24.8` | `25.7` | `54.5` (collapse) | `62.2k` |
+| **`HYDRA-Ω v4 8L`** (`-19%` params) | **`43.01M`** | **`0.76 MB`** | `3.1279` | `22.83` | `20.9` | **`13.5`** | **`17.2` (`3.17×` better!)** | `52.9k` |
+| **`HYDRA-Ω v4 12L`** (Matched) 🏆 | **`51.65M`** | **`1.14 MB`** | `3.1115` | `22.45` | **`20.4`** | **`13.2` (`1.95×` better!)** | **`16.8` (`3.25×` better!)** | `39.9k` |
+
+- At `T = 512` (Llama-3's exact quadratic training length), `HYDRA-Ω v4 12L` (`51.65M`, `0` dense MoE matrices) matches `Llama-3 8L` (`53.00M`) within **`+0.0107` nats** (`ppl 22.45` vs `22.22`) while using **`225×` less RAM @ 16K**.
+- Beyond `T = 512`, `RoPE Llama-3` stalls and collapses (`ppl 24.4 → 54.5`), whereas `NoPE + Data-Dependent Householder HYDRA-Ω v4` **actively improves with longer context** (`ppl 24.2 → 20.4 → 13.2` at `4K`, holding `16.8` at `8K` — **`3.25×` lower perplexity than Llama-3**)!
+- Post-convergence `TTT-Padé` on unseen C source code (`1024 → 1024`): frozen `ppl 73.04` → `72.40` (`-0.88%` on `10.1 KB` Padé curves) → **`71.60` (`-1.97%` on `970 KB` Butterfly bank in `294 ms`)**.
