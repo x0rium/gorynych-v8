@@ -2,7 +2,15 @@
 
 from .config import GorynychConfig, OmegaConfig
 from .fwht import Butterfly2PadeMoE, fwht
-from .gorynych_qwen import GorynychQwen, GorynychQwenConfig, load_qwen35_into_gorynych
+from .gorynych_qwen import (
+    GorynychQwen,
+    GorynychQwenConfig,
+    load_gorynych_adapters,
+    load_gorynych_checkpoint,
+    load_qwen35_into_gorynych,
+    save_gorynych_adapters,
+    save_gorynych_checkpoint,
+)
 from .llama_baseline import LlamaBaseline, LlamaConfig
 from .memory import HouseholderPadeMemory, LayerCache, SWACache, SlidingWindowAttention
 from .model import Gorynych, GorynychBlock, HydraOmega, HydraOmegaBlock
@@ -18,6 +26,10 @@ __all__ = [
     "GorynychQwenConfig",
     "GorynychQwen",
     "load_qwen35_into_gorynych",
+    "save_gorynych_checkpoint",
+    "load_gorynych_checkpoint",
+    "save_gorynych_adapters",
+    "load_gorynych_adapters",
     "PLECache",
     "PatternLookupEmbedding",
     "OmegaConfig",

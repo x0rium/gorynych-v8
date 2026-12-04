@@ -21,7 +21,11 @@ from pathlib import Path
 import mlx.core as mx
 from tokenizers import Tokenizer
 
-from hydra_omega.gorynych_qwen import GorynychQwen, load_qwen35_into_gorynych
+from hydra_omega.gorynych_qwen import (
+    GorynychQwen,
+    load_qwen35_into_gorynych,
+    save_gorynych_checkpoint,
+)
 
 
 def compute_ru_en_bpe_keep_ids(tokenizer_path: Path, vocab_size: int) -> tuple[list[int], dict]:
@@ -115,6 +119,7 @@ def verify_parity(model: GorynychQwen) -> tuple[float, float]:
 
 def generate_text(model: GorynychQwen, tok: Tokenizer, prompt: str, max_new: int = 64) -> tuple[str, float]:
     ids = tok.encode(prompt).ids
+    eos_ids = {i for s in ("<|endoftext|>", "<|im_end|>") if (i := tok.token_to_id(s)) is not None}
     cache = model.init_cache(1, dtype=mx.bfloat16)
     logits, cache = model(mx.array([ids], dtype=mx.int32), cache)
     mx.eval(logits)
@@ -123,7 +128,7 @@ def generate_text(model: GorynychQwen, tok: Tokenizer, prompt: str, max_new: int
     t0 = time.perf_counter()
     for _ in range(max_new):
         tid = int(nxt.item())
-        if tid in (248044, 248046):  # <|endoftext|>, <|im_end|>
+        if tid in eos_ids:
             break
         gen.append(tid)
         logits, cache = model(nxt, cache)
@@ -203,7 +208,28 @@ def main() -> None:
     p.add_argument("--niah-lens", type=int, nargs="*", default=[4096, 8192, 16384, 32768])
     p.add_argument("--with-gorynych-heads", action="store_true", help="Enable zero-init Butterfly-2 MoE + Layer-2 PLE")
     p.add_argument("--test-pruning", action="store_true", help="Verify BPE-closed RU+EN+Code pruning & round-trip")
+    p.add_argument("--export-pruned-dir", type=Path, default=None, help="Export RU+EN pruned checkpoint + tokenizer")
     args = p.parse_args()
+
+    if args.export_pruned_dir is not None:
+        raw_cfg = json.loads((args.donor / "config.json").read_text())
+        tc = raw_cfg.get("text_config", raw_cfg)
+        V_full = int(tc["vocab_size"])
+        keep_ids, pruned_json = compute_ru_en_bpe_keep_ids(args.donor / "tokenizer.json", V_full)
+        pruned_tok = Tokenizer.from_str(json.dumps(pruned_json))
+        sample = "Привет, «Горыныч»! def fib(n): return n if n < 2 else fib(n-1) + fib(n-2) # 749281"
+        assert pruned_tok.decode(pruned_tok.encode(sample).ids) == sample
+        model_exp = load_qwen35_into_gorynych(
+            args.donor,
+            bsa_top_blocks=args.bsa_top_blocks,
+            bsa_window=args.bsa_window,
+            enable_butterfly_moe=args.with_gorynych_heads,
+            ple_layer=2 if args.with_gorynych_heads else -1,
+            keep_token_ids=keep_ids,
+        )
+        save_gorynych_checkpoint(model_exp, args.export_pruned_dir, tokenizer_json=pruned_json)
+        print(f"Exported pruned Gorynych ({V_full:,} -> {len(keep_ids):,} vocab) to {args.export_pruned_dir}")
+        return
 
     tok = Tokenizer.from_file(str(args.donor / "tokenizer.json"))
     ple_layer = 2 if args.with_gorynych_heads else -1

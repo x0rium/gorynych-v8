@@ -438,7 +438,8 @@ class GorynychQwenBlock(nn.Module):
         xn2 = self.ln2(h)
         out = h + self.mlp(xn2)
         if self.moe is not None:
-            out = out + self.moe(xn2)
+            moe_dt = self.moe.s3.dtype
+            out = out + self.moe(xn2.astype(moe_dt)).astype(out.dtype)
         return out, new_c
 
 
@@ -475,7 +476,9 @@ class GorynychQwen(nn.Module):
         ple_out = None
         for i, blk in enumerate(self.layers):
             if self.ple is not None and i == self.ple_layer:
-                x, ple_out = self.ple(x, tokens, ple_in)
+                ple_dt = self.ple.wv.weight.dtype
+                x_ple, ple_out = self.ple(x.astype(ple_dt), tokens, ple_in)
+                x = x_ple.astype(x.dtype)
             c_in = cache[i] if cache is not None else None
             x, c_out = blk(x, c_in)
             if new_cache is not None:
@@ -485,6 +488,57 @@ class GorynychQwen(nn.Module):
         logits = self.tok_emb.as_linear(self.ln_f(x))
         return logits, new_cache
 
+    def freeze_backbone_unfreeze_gorynych_heads(self) -> int:
+        """Freeze 100% of transplanted Qwen backbone; unfreeze ONLY Layer-2 PLE + Butterfly-2 Padé MoE."""
+        self.freeze()
+        if self.ple is not None:
+            self.ple.unfreeze()
+        for blk in self.layers:
+            if blk.moe is not None:
+                blk.moe.unfreeze()
+                if blk.moe.moe_balance:
+                    blk.moe.freeze(keys=["routing_bias"], recurse=False)
+        from mlx.utils import tree_flatten
+        return sum(v.size for _, v in tree_flatten(self.trainable_parameters()))
+
+    def update_moe_routing_bias(self, tokens: mx.array, gamma: float = 1e-3) -> tuple[int, int, float]:
+        """DeepSeek-V3 Aux-Loss-Free routing bias update (no grad!) across all Butterfly-2 Padé MoE layers."""
+        x = self.tok_emb(tokens)
+        alive_tot, exp_tot, ent_sum, n_moe = 0, 0, 0.0, 0
+        for i, blk in enumerate(self.layers):
+            if self.ple is not None and i == self.ple_layer:
+                ple_dt = self.ple.wv.weight.dtype
+                x_ple, _ = self.ple(x.astype(ple_dt), tokens, None)
+                x = x_ple.astype(x.dtype)
+            m_out, _ = blk.mixer(blk.ln1(x), None)
+            h = x + m_out
+            xn2 = blk.ln2(h)
+            out = h + blk.mlp(xn2)
+            if blk.moe is not None:
+                moe = blk.moe
+                moe_dt = moe.s3.dtype
+                x_m = xn2.astype(moe_dt)
+                scores = moe.router(x_m)
+                sel = scores + moe.routing_bias.astype(scores.dtype) if moe.moe_balance else scores
+                top_idx = mx.argpartition(-sel, kth=moe.top_k - 1, axis=-1)[..., : moe.top_k]
+                E = moe.n_experts
+                flat = top_idx.reshape(-1)
+                counts = mx.sum(flat[:, None] == mx.arange(E, dtype=flat.dtype)[None, :], axis=0).astype(mx.float32)
+                frac = counts / mx.maximum(mx.sum(counts), 1.0)
+                if moe.moe_balance:
+                    target = 1.0 / E
+                    moe.routing_bias = moe.routing_bias + gamma * mx.sign(target - frac)
+                alive = int(mx.sum(counts > 0).item())
+                p = mx.maximum(frac, 1e-12)
+                ent = float(-mx.sum(p * mx.log(p)).item()) / math.log(E)
+                alive_tot += alive
+                exp_tot += E
+                ent_sum += ent
+                n_moe += 1
+                out = out + moe(x_m).astype(out.dtype)
+            x = out
+        return alive_tot, exp_tot, ent_sum / max(n_moe, 1)
+
 
 def load_qwen35_into_gorynych(
     donor_dir: Path,
@@ -493,6 +547,7 @@ def load_qwen35_into_gorynych(
     enable_butterfly_moe: bool = False,
     ple_layer: int = -1,
     keep_token_ids: list[int] | None = None,
+    adapter_dtype=mx.bfloat16,
 ) -> GorynychQwen:
     """Surgically transplant Qwen3.5 safetensors weights into GorynychQwen (with optional RU+EN vocab pruning!)."""
     cfg = GorynychQwenConfig.from_qwen_config(
@@ -507,6 +562,12 @@ def load_qwen35_into_gorynych(
 
     model = GorynychQwen(cfg)
     model.set_dtype(mx.bfloat16)
+    if adapter_dtype != mx.bfloat16:
+        if model.ple is not None:
+            model.ple.set_dtype(adapter_dtype)
+        for blk in model.layers:
+            if blk.moe is not None:
+                blk.moe.set_dtype(adapter_dtype)
 
     # Load all safetensors shards
     st_files = sorted(donor_dir.glob("model*.safetensors"))
@@ -553,3 +614,73 @@ def load_qwen35_into_gorynych(
 
     mx.eval(model.parameters())
     return model
+
+
+def save_gorynych_checkpoint(model: GorynychQwen, out_dir: Path, tokenizer_json: dict | None = None) -> None:
+    """Save full GorynychQwen checkpoint (config.json + model.safetensors + optional tokenizer.json)."""
+    from dataclasses import asdict
+    from mlx.utils import tree_flatten
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "config.json").write_text(json.dumps(asdict(model.cfg), indent=2))
+    if tokenizer_json is not None:
+        (out_dir / "tokenizer.json").write_text(json.dumps(tokenizer_json, ensure_ascii=False))
+    weights = {k: v for k, v in tree_flatten(model.parameters())}
+    mx.save_safetensors(str(out_dir / "model.safetensors"), weights)
+
+
+def load_gorynych_checkpoint(
+    ckpt_dir: Path,
+    bsa_top_blocks: int | None = None,
+    bsa_window: int | None = None,
+    enable_butterfly_moe: bool | None = None,
+    ple_layer: int | None = None,
+    adapter_dtype=mx.bfloat16,
+) -> GorynychQwen:
+    """Load a saved GorynychQwen checkpoint (optionally attaching/upgrading zero-init MoE & PLE heads!)."""
+    raw_cfg = json.loads((ckpt_dir / "config.json").read_text())
+    if bsa_top_blocks is not None:
+        raw_cfg["bsa_top_blocks"] = bsa_top_blocks
+    if bsa_window is not None:
+        raw_cfg["bsa_window"] = bsa_window
+    if enable_butterfly_moe is not None:
+        raw_cfg["enable_butterfly_moe"] = enable_butterfly_moe
+    if ple_layer is not None:
+        raw_cfg["ple_layer"] = ple_layer
+    cfg = GorynychQwenConfig(**raw_cfg)
+    model = GorynychQwen(cfg)
+    model.set_dtype(mx.bfloat16)
+    if adapter_dtype != mx.bfloat16:
+        if model.ple is not None:
+            model.ple.set_dtype(adapter_dtype)
+        for blk in model.layers:
+            if blk.moe is not None:
+                blk.moe.set_dtype(adapter_dtype)
+
+    saved = mx.load(str(ckpt_dir / "model.safetensors"))
+    model.load_weights(list(saved.items()), strict=False)
+    mx.eval(model.parameters())
+    return model
+
+
+def save_gorynych_adapters(model: GorynychQwen, path: Path) -> int:
+    """Save ONLY our native Gorynych v2 heads (Layer-2 PLE + Butterfly-2 Padé MoE) to safetensors."""
+    from mlx.utils import tree_flatten
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    adapters = {}
+    for k, v in tree_flatten(model.parameters()):
+        if k.startswith("ple.") or ".moe." in k:
+            adapters[k] = v
+    mx.save_safetensors(str(path), adapters)
+    return sum(v.size for v in adapters.values())
+
+
+def load_gorynych_adapters(model: GorynychQwen, path: Path, dtype=None) -> int:
+    """Load saved Gorynych v2 heads (Layer-2 PLE + Butterfly-2 Padé MoE) into a GorynychQwen model."""
+    saved = mx.load(str(path))
+    if dtype is not None:
+        saved = {k: (v if k.endswith("routing_bias") else v.astype(dtype)) for k, v in saved.items()}
+    model.load_weights(list(saved.items()), strict=False)
+    mx.eval(model.parameters())
+    return sum(v.size for v in saved.values())

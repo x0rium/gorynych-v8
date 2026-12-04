@@ -230,3 +230,15 @@ Maps `Qwen3.5-0.8B` (`D=1024`, `24L = 18× Gated DeltaNet [16H, DK=128, DV=128] 
 | `8,192` | `7,373` (`> 7× W`) | **`HIT`** (`749281`) · `16.0k` pre / `160.7` dec | **`HIT`** (`749281`) · `15.7k` pre / `167.5` dec |
 | `16,384` | `14,746` (`> 14× W`) | **`HIT`** (`749281`) · `14.1k` pre / `143.2` dec | **`HIT`** (`749281`) · `14.1k` pre / `149.9` dec |
 | **`32,768`** | **`29,492` (`> 28× W`!)** | **`HIT`** (`749281`, **4.7% of KV!**) · `11.6k` pre / `107.5` dec | **`HIT`** (`749281`) · `11.7k` pre / `129.0` dec |
+
+### Showdown 14: Awakening **`Горыныч-0.65B` Native Heads (`PLE` + `Butterfly-2 Padé MoE` + Live `TTT-Padé`)** on Russian ([`train_gorynych_ru.py`](train_gorynych_ru.py))
+
+Freezing 100% of the pruned `648.74M` BF16 Qwen3.5 backbone and training ONLY our native **Горыныч v2** heads in FP32 (**Layer-2 `PLE` `33.82M`** + **`24× Butterfly-2 Padé MoE` `2.37M`** = `36.19M` trainable params, exact `0.0000` drift at step 0) on `1.64M` bilingual tokens (`75%` Russian Wikipedia + `25%` English FineWeb-Edu, `400` steps, **`5.2 min` at `5,480 tok/s`** on M5 Max):
+
+| Metric | Step 0 (`Exact Qwen3.5-0.8B`) | Awakened **`Горыныч-0.65B`** (`5.2 min`) | Delta |
+|---|---:|---:|---:|
+| **Held-out Russian Wikipedia Val PPL** | `12.98` (`loss 2.5636`) | **`10.91`** (`loss 2.3896`) | **`-15.98%` (`-2.07 ppl`!)** |
+| **Held-out English FineWeb-Edu Val PPL** | `16.28` (`loss 2.7899`) | **`15.16`** (`loss 2.7188`) | **`-6.86%` (zero forgetting!)** |
+| **ChatML Generation Speed (`BF16/FP32`)** | `173–175 tok/s` | **`169–178 tok/s`** | `~1.0×` (zero slowdown!) |
+| **Russian NIAH @ `16K` / `32K` (`Pre-RoPE BSA`)** | `HIT` / `HIT` | **`HIT` / `HIT`** (`749281`) | **100% preserved!** |
+| **Live `TTT-Padé` (`1.98M` Padé/diags, `1.47s`)** | Unseen RU spec PPL `27.32` | **`25.84`** (`-5.4%`) + recalls *«Беркут»*, *«14»* zero-context! | **1.47s weight-space learning!** |
