@@ -29,23 +29,30 @@ from benchmarks.train_iq_v5 import eval_windows, load_or_tokenize_fineweb
 from eval_iq import eval_needle_haystack, run_full_iq_suite
 from hydra_omega import Gorynych, GorynychConfig, MuonAdamW
 from hydra_omega.deepseek_v4_baseline import DeepSeekV4Config, DeepSeekV4Mini
+from hydra_omega.hnet import HNetConfig, HNetGorynych
 
 
-def run_lm_model(tag: str, label: str, model, tr: np.ndarray, va: np.ndarray, enc, steps: int, batch_size: int, seq_len: int, peak_lr: float, iq_limit: int):
+def run_lm_model(tag: str, label: str, model, tr: np.ndarray, va: np.ndarray, enc, steps: int, batch_size: int, seq_len: int, peak_lr: float, iq_limit: int, stiefel: bool = False):
     model.set_dtype(mx.bfloat16)
     tot_p = sum(v.size for _, v in tree_flatten(model.parameters()))
     ple_p = sum(v.size for _, v in tree_flatten(model.ple.parameters())) if getattr(model, "ple", None) is not None else 0
 
     print(f"\n{'='*94}", flush=True)
     print(f"  {label}", flush=True)
-    print(f"  Active: {(tot_p - ple_p)/1e6:.2f}M | Engram/PLE: {ple_p/1e6:.2f}M", flush=True)
+    print(f"  Active: {(tot_p - ple_p)/1e6:.2f}M | Engram/PLE: {ple_p/1e6:.2f}M | Stiefel={stiefel}", flush=True)
     print(f"{'='*94}", flush=True)
 
-    opt = MuonAdamW(model, lr=peak_lr, weight_decay=0.01)
+    opt = MuonAdamW(model, lr=peak_lr, weight_decay=0.01, stiefel_manifold=stiefel)
 
-    def loss_fn(m, seq_full):
-        lg, _ = m(seq_full[:, :-1])
-        return mx.mean(nn.losses.cross_entropy(lg.astype(mx.float32), seq_full[:, 1:]))
+    is_hnet = hasattr(model, "forward_with_aux")
+    if is_hnet:
+        def loss_fn(m, seq_full):
+            lg, _, r_loss, _ = m.forward_with_aux(seq_full[:, :-1], None)
+            return mx.mean(nn.losses.cross_entropy(lg.astype(mx.float32), seq_full[:, 1:])) + m.cfg.ratio_loss_weight * r_loss
+    else:
+        def loss_fn(m, seq_full):
+            lg, _ = m(seq_full[:, :-1])
+            return mx.mean(nn.losses.cross_entropy(lg.astype(mx.float32), seq_full[:, 1:]))
 
     lg_fn = nn.value_and_grad(model, loss_fn)
     state = [model.state, opt.state]
@@ -94,9 +101,14 @@ def run_lm_model(tag: str, label: str, model, tr: np.ndarray, va: np.ndarray, en
             dt = time.perf_counter() - t0
             tok_seen = st * batch_size * seq_len
             vl = eval_windows(model, va, seq_len, 24)
+            extra = ""
+            if is_hnet:
+                _, _, _, fr = model.forward_with_aux(mx.array(va[:seq_len][None], dtype=mx.int32), None)
+                mx.eval(fr)
+                extra = f" | bnd={float(fr.item())*100:4.1f}%"
             print(
                 f"  step {st:4d}/{steps} ({tok_seen/1e6:5.1f}M tok) | tr_ema={ema:.4f} "
-                f"| val@1K={vl:.4f} (ppl {math.exp(vl):6.2f}) | {tok_seen/dt/1e3:5.1f}k tok/s | {dt:5.1f}s",
+                f"| val@1K={vl:.4f} (ppl {math.exp(vl):6.2f}) | {tok_seen/dt/1e3:5.1f}k tok/s | {dt:5.1f}s{extra}",
                 flush=True,
             )
 
@@ -120,7 +132,7 @@ def run_lm_model(tag: str, label: str, model, tr: np.ndarray, va: np.ndarray, en
     )
 
 
-def run_part_a(variants: list[str], steps: int = 2000, batch_size: int = 8, seq_len: int = 1024, lr: float = 2.5e-3, iq_limit: int = 200):
+def run_part_a(variants: list[str], steps: int = 2000, batch_size: int = 8, seq_len: int = 1024, lr: float = 2.5e-3, iq_limit: int = 200, stiefel: bool = False):
     ckpt_dir = OMEGA_DIR / "checkpoints" / "fineweb_edu"
     tr, va, enc = load_or_tokenize_fineweb(ckpt_dir)
     V = enc.n_vocab
@@ -155,9 +167,19 @@ def run_part_a(variants: list[str], steps: int = 2000, batch_size: int = 8, seq_
             cfg.mhc_streams = 4
             model = Gorynych(cfg)
             lbl = "Gorynych v2 + mHC (6x DN DK=128 + 2x BSA + 4-stream Sinkhorn mHC + PLE)"
+        elif v == "hnet_v6":
+            cfg = HNetConfig.hnet_45m(vocab_size=V)
+            cfg.mhc_streams = 1
+            model = HNetGorynych(cfg)
+            lbl = "Showdown 28 H-Net Gorynych v6 (2E + 6C@0.5T[Cayley+BSA] + 2D, 10L @ <8L FLOPs)"
+        elif v == "hnet_v6_mhc":
+            cfg = HNetConfig.hnet_45m(vocab_size=V)
+            cfg.mhc_streams = 4
+            model = HNetGorynych(cfg)
+            lbl = "Showdown 28 H-Net Gorynych v6 + mHC (2E + 6C@0.5T[Cayley+BSA+mHC] + 2D, 10L @ <8L FLOPs)"
         else:
             raise ValueError(f"Unknown variant: {v}")
-        results.append(run_lm_model(v, lbl, model, tr, va, enc, steps, batch_size, seq_len, lr, iq_limit))
+        results.append(run_lm_model(v, lbl, model, tr, va, enc, steps, batch_size, seq_len, lr, iq_limit, stiefel=stiefel))
 
     print("\n" + "=" * 106, flush=True)
     print("  SHOWDOWN 26A SUMMARY — 2026 FRONTIER ARENA (16.4M FineWeb-Edu, T=1024, seed=2026, MuonAdamW)", flush=True)
@@ -231,12 +253,13 @@ def main():
     ap.add_argument("--variants", type=str, default="deepseek_v4_mini,gorynych_v6_hybrid_mhc,gorynych_v6_trinity_mhc")
     ap.add_argument("--steps", type=int, default=2000)
     ap.add_argument("--iq-limit", type=int, default=200)
+    ap.add_argument("--stiefel", action="store_true")
     args = ap.parse_args()
 
     if args.part in ("b", "both"):
         run_part_b()
     if args.part in ("a", "both"):
-        run_part_a([v.strip() for v in args.variants.split(",") if v.strip()], steps=args.steps, iq_limit=args.iq_limit)
+        run_part_a([v.strip() for v in args.variants.split(",") if v.strip()], steps=args.steps, iq_limit=args.iq_limit, stiefel=args.stiefel)
 
 
 if __name__ == "__main__":

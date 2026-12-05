@@ -321,6 +321,12 @@ def main():
     test_mhc_and_gorynych_v6()
     test_deepseek_v4_mini_baseline()
 
+    # Showdown 27: Thinking Machines Modular Manifolds (Stiefel Manifold Muon)
+    test_stiefel_manifold_muon()
+
+    # Showdown 28: H-Net Dynamic Concept Chunking on Gorynych v6 (Strict Causality + Prefill==T=1 0-FLOP Skip Decode + Router Grads)
+    test_hnet_dynamic_chunking()
+
     print("\nALL MATHEMATICAL INVARIANTS PASSED!")
 
 
@@ -966,6 +972,110 @@ def test_deepseek_v4_mini_baseline():
     l1 = float(l.item())
     assert l1 < l0, f"DeepSeek-V4-Mini loss did not drop: {l0} -> {l1}"
     print(f"[TEST] Showdown 26 DeepSeek-V4-Mini | Causal={causal:.2e} | Pre==Dec={dec_err:.2e} | Loss {l0:.3f}->{l1:.3f} OK")
+
+
+def test_stiefel_manifold_muon():
+    mx.random.seed(2727)
+    cfg = OmegaConfig(
+        vocab_size=256, d_model=128, n_layers=2, n_heads=4, key_expand=1,
+        swa_every=2, swa_window=16, swa_kv_heads=2, qk_norm=True,
+        ple_layer=-1, n_experts=4, moe_balance=False, shared_ffn_dim=128,
+        gated_decay=True, signed_keys=True, tie_embeddings=True,
+    )
+    m = HydraOmega(cfg); mx.eval(m.parameters())
+    opt = MuonAdamW(m, lr=3e-3, weight_decay=0.01, stiefel_manifold=True)
+    seq = mx.random.randint(0, 256, shape=(2, 65), dtype=mx.int32)
+    lg_fn = nn.value_and_grad(m, lambda mod, s: mx.mean(nn.losses.cross_entropy(mod(s[:, :-1])[0].astype(mx.float32), s[:, 1:])))
+    l0 = None
+    for _ in range(10):
+        l, g = lg_fn(m, seq)
+        opt.update(m, g)
+        mx.eval(l, m.parameters(), opt.state)
+        if l0 is None:
+            l0 = float(l.item())
+    l1 = float(l.item())
+    max_orth = 0.0
+    for k, w in tree_flatten(m.parameters()):
+        if k in opt.stiefel_scale:
+            s0 = opt.stiefel_scale[k]
+            wf = w.astype(mx.float32) / s0
+            if wf.ndim == 2:
+                G = wf @ wf.T if wf.shape[0] <= wf.shape[1] else wf.T @ wf
+                max_orth = max(max_orth, float(mx.max(mx.abs(G - mx.eye(G.shape[0]))).item()))
+    assert l1 < l0 and max_orth < 5e-3, f"Stiefel Manifold Muon failed: {l0}->{l1}, max_orth={max_orth}"
+    print(f"[TEST] Showdown 27 Stiefel Muon     | Loss {l0:.3f}->{l1:.3f} | max||W^T W - I||={max_orth:.2e} OK")
+
+
+def test_hnet_dynamic_chunking():
+    from hydra_omega.hnet import HNetConfig, HNetGorynych
+
+    mx.random.seed(2828)
+    cfg = HNetConfig(
+        vocab_size=256, d_model=128, n_heads=4,
+        n_enc_layers=1, n_core_layers=2, n_dec_layers=1,
+        target_ratio=2.0, cap_factor=0.625, ratio_loss_weight=0.03,
+        key_expand=1, core_givens_layers=(0,), core_titans_layers=(), core_swa_every=2,
+        swa_window=16, swa_kv_heads=2, bsa_block_size=8, bsa_top_blocks=2,
+        mhc_streams=4, ple_layer=0, ple_table_size=2048, ple_dim=32,
+        n_experts=4, top_k=2, moe_balance=True, shared_ffn_dim=128,
+    )
+    m = HNetGorynych(cfg); mx.eval(m.parameters())
+    tok = mx.random.randint(0, 256, shape=(1, 64), dtype=mx.int32)
+
+    # 1. Strict Causality on uncapped cached prefill AND static-shape training path!
+    lg_tr, _, _, fr_tr = m.forward_with_aux(tok, None)
+    pert = mx.concatenate([tok[:, :32], (tok[:, 32:33] + 7) % 256, tok[:, 33:]], axis=1)
+    lg_tr_p, _, _, _ = m.forward_with_aux(pert, None)
+    causal_tr = float(mx.max(mx.abs(lg_tr_p[:, :32] - lg_tr[:, :32])).item())
+    assert causal_tr == 0.0, f"H-Net static-shape training causality leak: {causal_tr}"
+
+    # 2. Exact Prefill == Streaming T=1 Decode (with 0-FLOP Deep Core skip on b_t == 0!)
+    c_pre = m.init_cache(1, dtype=mx.float32)
+    lg_pre, c_pre = m(tok, c_pre)
+    c_dec = m.init_cache(1, dtype=mx.float32)
+    step_lgs = []
+    for t in range(64):
+        lt, c_dec = m(tok[:, t : t + 1], c_dec)
+        step_lgs.append(lt)
+    lg_dec = mx.concatenate(step_lgs, axis=1)
+    mx.eval(lg_pre, lg_dec)
+    dec_max = float(mx.max(mx.abs(lg_pre - lg_dec)).item())
+    dec_mean = float(mx.mean(mx.abs(lg_pre - lg_dec)).item())
+    assert c_pre.n_concepts == c_dec.n_concepts, f"Concept count mismatch: pre={c_pre.n_concepts} vs dec={c_dec.n_concepts}"
+    assert dec_max < 1e-2 and dec_mean < 1e-3, f"H-Net Prefill != T=1 Decode: max={dec_max}, mean={dec_mean}"
+    # Also verify chunked prefill (32 + 32) matches T=1 decode!
+    c_chk = m.init_cache(1, dtype=mx.float32)
+    lg_c1, c_chk = m(tok[:, :32], c_chk)
+    lg_c2, c_chk = m(tok[:, 32:], c_chk)
+    lg_chk = mx.concatenate([lg_c1, lg_c2], axis=1)
+    chk_err = float(mx.max(mx.abs(lg_chk - lg_dec)).item())
+    chk_mean = float(mx.mean(mx.abs(lg_chk - lg_dec)).item())
+    assert chk_mean < 1e-3 and chk_err < 5e-2 and c_chk.n_concepts == c_dec.n_concepts, f"H-Net Chunked != Decode: max={chk_err}, mean={chk_mean}"
+
+    # 3. Router gradients non-zero & loss drops cleanly with ratio_loss!
+    opt = MuonAdamW(m, lr=3e-3)
+    seq = mx.random.randint(0, 256, shape=(2, 65), dtype=mx.int32)
+    def hnet_loss(mod, s):
+        lg, _, r_loss, _ = mod.forward_with_aux(s[:, :-1], None)
+        return mx.mean(nn.losses.cross_entropy(lg.astype(mx.float32), s[:, 1:])) + mod.cfg.ratio_loss_weight * r_loss
+    lg_fn = nn.value_and_grad(m, hnet_loss)
+    l0, g0 = lg_fn(m, seq)
+    mx.eval(l0, g0)
+    flat_g = dict(tree_flatten(g0))
+    n_nan = sum(int(mx.any(mx.isnan(g) | mx.isinf(g)).item()) for g in flat_g.values())
+    r_nz = all(float(mx.max(mx.abs(flat_g[k])).item()) > 0.0 for k in ("router.wq.weight", "router.wk.weight", "router.thresh_bias"))
+    assert n_nan == 0 and r_nz, f"H-Net grads broken: nan={n_nan}, router_nz={r_nz}"
+    opt.update(m, g0)
+    for _ in range(4):
+        l1, g1 = lg_fn(m, seq)
+        opt.update(m, g1)
+    m.update_moe_biases(seq[:1, :-1], gamma=0.05)
+    mx.eval(l1, m.parameters())
+    assert float(l1.item()) < float(l0.item()), f"H-Net loss did not drop: {float(l0.item())} -> {float(l1.item())}"
+    print(
+        f"[TEST] Showdown 28 H-Net Gorynych   | Causal={causal_tr:.2e} | Pre==T1={dec_max:.2e} (concepts={c_dec.n_concepts}/64) "
+        f"| Chk==T1={chk_err:.2e} | Loss {float(l0.item()):.3f}->{float(l1.item()):.3f} OK"
+    )
 
 
 if __name__ == "__main__":

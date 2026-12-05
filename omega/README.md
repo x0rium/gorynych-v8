@@ -28,6 +28,7 @@ omega/
 │   ├── titans_memory.py   # Showdowns 24-25: Nonlinear 2-Layer Titans-MLP Fast-Weight Memory + Surprise Momentum + Meta-Anchor Decay
 │   ├── titans_kernels.py  # 13th Custom Metal Kernel: single-launch fused Titans-MLP chunk scan + exact 12-input Metal VJP (3.29x!)
 │   ├── mhc.py             # DeepSeek-V4 4-stream Sinkhorn-Knopp mHC + 14th Custom Metal Kernel (sinkhorn4 Fwd+VJP, 4.1x decode!)
+│   ├── hnet.py            # Showdown 28: H-Net Dynamic Concept Chunking (100% causal + 0-FLOP Core Skip on T=1 decode)
 │   ├── deepseek_v4_baseline.py # 2026 Frontier Baseline: DeepSeek-V4-Mini (MLA + 4-stream mHC + Engram/PLE + SwiGLU)
 │   ├── mtp.py             # DeepSeek-V3 / Qwen4 stateless MTPHead (training + Zero-Recompute Speculative Decoding)
 │   ├── model.py           # HydraOmega / Gorynych LM + O(1) generate() + 100% exact speculative_generate()
@@ -37,7 +38,7 @@ omega/
 │   ├── ttt.py             # TTT-Padé online adaptation (6.8 KB - 0.39M params) + snapshot/rollback
 │   └── llama_baseline.py  # Clean Llama-3 (RoPE + SwiGLU) MLX reference baseline
 ├── tests/
-│   └── test_invariants.py # 33 GPU invariants (FWHT, v3-v7, BSA, Padé-MoE, DP-2, Cayley SO(d), Titans K13, mHC K14, DeepSeek-V4-Mini)
+│   └── test_invariants.py # 35 GPU invariants (FWHT, v3-v7, BSA, Padé-MoE, DP-2, Cayley SO(d), Titans K13, mHC K14, Stiefel, H-Net, DeepSeek-V4-Mini)
 ├── benchmarks/            # Reproducible Showdowns 1-20 (bench_1m_niah, bench_sparse_pade_moe, bench_deltaproduct_mtp, scale, decode, etc.)
 ├── run_gorynych_35b.py        # CLI for «Горыныч 35B-A3B v4»: --v4 --chat (/ttt & /rollback), 32K..1M RU Wiki NIAH, EAGLE-3/MTP-2
 ├── serve_gorynych_35b.py      # Thin OpenAI-compatible FastAPI server (/v1/chat/completions SSE + /v1/ttt + /v1/ttt/rollback)
@@ -382,4 +383,17 @@ Replaced `A^k` power-doubling with single-launch Metal forward-substitution `inv
 | **`Горыныч v6 Hybrid + mHC`** 🏆 | **`45.56M`** (`-7%`) | 🏆 **`72.63`** | 🏆 **`72.89`** | 🏆 **`64.57`** (**`4.65×`!**) | `3.0%` (`1624.6`) | 🏆 **`100%`** / `53.3%` | 🏆 **`100.0%` / `93.4%`** |
 | **`Горыныч v6 Trinity + mHC`** 🏆 | **`45.10M`** (`-8%`) | 🏆 **`72.68`** | **`73.55`** | **`65.19`** (**`4.60×`!**) | 🏆 **`6.5%` (`1414.9`!)** | 🏆 **`100%`** / 🏆 **`93.3%`** | — |
 
-All **33/33 GPU invariants** pass.
+### Showdowns 27 & 28: **Honest Falsifications — `Thinking Machines Stiefel Manifold Muon` & BPE `H-Net` Dynamic Chunking** ([`muon.py`](hydra_omega/muon.py), [`hnet.py`](hydra_omega/hnet.py))
+
+Head-to-head on exact same `16.4M` FineWeb-Edu (`T=1024`, `2000` steps, `seed=2026`):
+
+| Variant | Active | Train / Decode | `Val@1K` | `Val@8K` | `LAMBADA` (`ppl`) | `NIAH 512 / 1K` | Outcome |
+|---|---:|---|---:|---:|---:|---:|---|
+| **`Горыныч v6 Trinity + mHC` (Standard `MuonAdamW`)** 🏆 | `45.10M` | `37.6k` / `343.8` | 🏆 **`72.68`** | 🏆 **`65.19`** | 🏆 **`6.5%` (`1414.9`)** | 🏆 **`100%` / `93.3%`** | **Champion** |
+| **Showdown 27: `Stiefel Manifold Muon`** (`W ∈ s_0·Stiefel`) | `45.10M` | `34.2k` / `328.5` | `99.33` (`+26.65`) | `89.37` | `1.0%` (`4559.0`) | `100%` / `66.7%` | ❌ **Falsified** |
+| **Showdown 28: `H-Net Gorynych v6 + mHC`** (`2E+6C@0.5T+2D`) | `44.98M` | 🏆 **`45.2k` / `471.0`** | `88.75` (`+16.12`) | `81.65` | `0.0%` (`5025.1`) | `73.3%` / `6.7%` | ❌ **Falsified (BPE)** |
+
+- **Showdown 27 (`Stiefel Manifold Muon`):** Freezing all singular values of `W` to a constant init sphere `s_0` starves anisotropic spectrum & norm growth (`+26.65 ppl` worse, `-9%` slower); standard `MuonAdamW` (orthogonalized *steps*, unconstrained *weights*) stays default.
+- **Showdown 28 (`H-Net` on BPE):** Exact `Causality = 0.00e+00`, exact `Prefill == T=1 0-FLOP-skip Decode` (`471.0 tok/s`, `+37%` faster than `v6+mHC`, `3.98×` faster than `DeepSeek-V4-Mini`), `+20%` faster train (`45.2k tok/s`) with 10 layers — **but** dropping `46%` of already-compressed BPE tokens blinds the Deep Core to needles (`NIAH 512/1K` drops to `73%/7%`, `+16.12 ppl` worse vs `v6 Hybrid + mHC`). Keep flat token-level `Горыныч v6 + mHC` for BPE models (`H-Net` reserved for raw byte-level research).
+
+All **35/35 GPU invariants** pass.
