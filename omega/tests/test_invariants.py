@@ -327,6 +327,9 @@ def main():
     # Showdown 28: H-Net Dynamic Concept Chunking on Gorynych v6 (Strict Causality + Prefill==T=1 0-FLOP Skip Decode + Router Grads)
     test_hnet_dynamic_chunking()
 
+    # Showdown 29: Byte-Level Multi-Width H-Net + Exact O(log M) Parallel EMA Smoothing Dechunker
+    test_byte_hnet_ema_multiwidth()
+
     print("\nALL MATHEMATICAL INVARIANTS PASSED!")
 
 
@@ -1019,7 +1022,9 @@ def test_hnet_dynamic_chunking():
         mhc_streams=4, ple_layer=0, ple_table_size=2048, ple_dim=32,
         n_experts=4, top_k=2, moe_balance=True, shared_ffn_dim=128,
     )
-    m = HNetGorynych(cfg); mx.eval(m.parameters())
+    m = HNetGorynych(cfg)
+    m.router.thresh_bias = mx.array(-0.05, dtype=mx.float32)  # Exercise realistic ~30-40% sparse byte boundaries!
+    mx.eval(m.parameters())
     tok = mx.random.randint(0, 256, shape=(1, 64), dtype=mx.int32)
 
     # 1. Strict Causality on uncapped cached prefill AND static-shape training path!
@@ -1075,6 +1080,95 @@ def test_hnet_dynamic_chunking():
     print(
         f"[TEST] Showdown 28 H-Net Gorynych   | Causal={causal_tr:.2e} | Pre==T1={dec_max:.2e} (concepts={c_dec.n_concepts}/64) "
         f"| Chk==T1={chk_err:.2e} | Loss {float(l0.item()):.3f}->{float(l1.item()):.3f} OK"
+    )
+
+
+def test_byte_hnet_ema_multiwidth():
+    from hydra_omega.hnet import HNetConfig, HNetGorynych, _parallel_ema_scan
+
+    mx.random.seed(2929)
+    # 1. Exact O(log M) parallel EMA scan == sequential recurrence (Fwd + VJP w.r.t. z, p, init_z on non-pow2 M=37!)
+    def _seq_ema(z, p, init_z):
+        ys = []
+        zb = init_z[:, 0, :]
+        for j in range(z.shape[1]):
+            pj = p[:, j, :]
+            zb = pj * z[:, j, :] + (1.0 - pj) * zb
+            ys.append(zb)
+        return mx.stack(ys, axis=1)
+
+    z_t = mx.random.normal((2, 37, 32))
+    p_t = mx.random.uniform(0.5, 1.0, shape=(2, 37, 1))
+    z0_t = mx.random.normal((2, 1, 32))
+    w_t = mx.random.normal((2, 37, 32))
+    yf = _parallel_ema_scan(z_t, p_t, z0_t)
+    yr = _seq_ema(z_t, p_t, z0_t)
+    _, gf = mx.value_and_grad(lambda a, b, c: mx.sum(_parallel_ema_scan(a, b, c) * w_t), argnums=(0, 1, 2))(z_t, p_t, z0_t)
+    _, gr = mx.value_and_grad(lambda a, b, c: mx.sum(_seq_ema(a, b, c) * w_t), argnums=(0, 1, 2))(z_t, p_t, z0_t)
+    mx.eval(yf, yr, gf, gr)
+    ema_fwd = float(mx.max(mx.abs(yf - yr)).item())
+    ema_vjp = max(float(mx.max(mx.abs(a - b)).item()) for a, b in zip(gf, gr))
+    assert ema_fwd < 1e-5 and ema_vjp < 1e-4, f"Parallel EMA scan mismatch: fwd={ema_fwd}, vjp={ema_vjp}"
+
+    # 2. Full Multi-Width Byte H-Net (d_model=64 -> d_core=128 -> d_model=64, R=4.0, EMA=True, mHC=4, Cayley+BSA)
+    cfg = HNetConfig(
+        vocab_size=256, d_model=64, n_heads=2, d_core=128, n_core_heads=4,
+        n_enc_layers=1, n_core_layers=2, n_dec_layers=1,
+        target_ratio=4.0, cap_factor=0.375, ratio_loss_weight=0.03, use_ema_dechunk=True,
+        key_expand=1, enc_dec_key_expand=1, core_givens_layers=(0,), core_titans_layers=(), core_swa_every=2,
+        swa_window=16, swa_kv_heads=2, bsa_block_size=8, bsa_top_blocks=2,
+        mhc_streams=4, ple_layer=0, ple_table_size=2048, ple_dim=32,
+        n_experts=4, top_k=2, moe_balance=True, shared_ffn_dim=64, core_shared_ffn_dim=128,
+    )
+    m = HNetGorynych(cfg)
+    m.router.thresh_bias = mx.array(-0.05, dtype=mx.float32)  # Exercise realistic ~30-40% sparse byte boundaries!
+    mx.eval(m.parameters())
+    tok = mx.random.randint(0, 256, shape=(1, 64), dtype=mx.int32)
+    lg_tr, _, _, _ = m.forward_with_aux(tok, None)
+    pert = mx.concatenate([tok[:, :32], (tok[:, 32:33] + 7) % 256, tok[:, 33:]], axis=1)
+    lg_p, _, _, _ = m.forward_with_aux(pert, None)
+    causal = float(mx.max(mx.abs(lg_p[:, :32] - lg_tr[:, :32])).item())
+    assert causal == 0.0, f"Byte H-Net EMA causality leak: {causal}"
+
+    c_pre = m.init_cache(1, dtype=mx.float32)
+    lg_pre, c_pre = m(tok, c_pre)
+    c_dec = m.init_cache(1, dtype=mx.float32)
+    st = []
+    for t in range(64):
+        lt, c_dec = m(tok[:, t : t + 1], c_dec)
+        st.append(lt)
+    lg_dec = mx.concatenate(st, axis=1)
+    c_chk = m.init_cache(1, dtype=mx.float32)
+    l1, c_chk = m(tok[:, :32], c_chk)
+    l2, c_chk = m(tok[:, 32:], c_chk)
+    lg_chk = mx.concatenate([l1, l2], axis=1)
+    mx.eval(lg_pre, lg_dec, lg_chk)
+    pre_err = float(mx.max(mx.abs(lg_pre - lg_dec)).item())
+    chk_mean = float(mx.mean(mx.abs(lg_chk - lg_dec)).item())
+    assert c_pre.n_concepts == c_dec.n_concepts == c_chk.n_concepts
+    assert pre_err < 1e-2 and chk_mean < 1e-3, f"Byte H-Net EMA Pre/Chk != T1: pre={pre_err}, chk_mean={chk_mean}"
+
+    opt = MuonAdamW(m, lr=3e-3)
+    seq = mx.random.randint(0, 256, shape=(2, 65), dtype=mx.int32)
+    lg_fn = nn.value_and_grad(
+        m,
+        lambda mod, s: (lambda r: mx.mean(nn.losses.cross_entropy(r[0].astype(mx.float32), s[:, 1:])) + mod.cfg.ratio_loss_weight * r[2])(
+            mod.forward_with_aux(s[:, :-1], None)
+        ),
+    )
+    loss0, g0 = lg_fn(m, seq); mx.eval(loss0, g0)
+    fg = dict(tree_flatten(g0))
+    req_nz = ("router.wq.weight", "router.wk.weight", "router.thresh_bias", "enc_to_core.weight", "dechunk_proj.weight")
+    assert all(float(mx.max(mx.abs(fg[k])).item()) > 0.0 for k in req_nz), "Zero grad in Byte H-Net multi-width EMA!"
+    opt.update(m, g0)
+    for _ in range(4):
+        loss1, g1 = lg_fn(m, seq)
+        opt.update(m, g1)
+    mx.eval(loss1)
+    assert float(loss1.item()) < float(loss0.item())
+    print(
+        f"[TEST] Showdown 29 Byte H-Net EMA   | EMA(Fwd={ema_fwd:.2e},VJP={ema_vjp:.2e}) | Causal={causal:.2e} "
+        f"| Pre==T1={pre_err:.2e} ChkMean={chk_mean:.2e} ({c_dec.n_concepts}/64) | Loss {float(loss0.item()):.3f}->{float(loss1.item()):.3f} OK"
     )
 
 

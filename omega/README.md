@@ -38,7 +38,7 @@ omega/
 │   ├── ttt.py             # TTT-Padé online adaptation (6.8 KB - 0.39M params) + snapshot/rollback
 │   └── llama_baseline.py  # Clean Llama-3 (RoPE + SwiGLU) MLX reference baseline
 ├── tests/
-│   └── test_invariants.py # 35 GPU invariants (FWHT, v3-v7, BSA, Padé-MoE, DP-2, Cayley SO(d), Titans K13, mHC K14, Stiefel, H-Net, DeepSeek-V4-Mini)
+│   └── test_invariants.py # 36 GPU invariants (FWHT, v3-v7, BSA, Padé-MoE, DP-2, Cayley SO(d), Titans K13, mHC K14, Stiefel, Byte H-Net EMA, DeepSeek-V4-Mini)
 ├── benchmarks/            # Reproducible Showdowns 1-20 (bench_1m_niah, bench_sparse_pade_moe, bench_deltaproduct_mtp, scale, decode, etc.)
 ├── run_gorynych_35b.py        # CLI for «Горыныч 35B-A3B v4»: --v4 --chat (/ttt & /rollback), 32K..1M RU Wiki NIAH, EAGLE-3/MTP-2
 ├── serve_gorynych_35b.py      # Thin OpenAI-compatible FastAPI server (/v1/chat/completions SSE + /v1/ttt + /v1/ttt/rollback)
@@ -396,4 +396,17 @@ Head-to-head on exact same `16.4M` FineWeb-Edu (`T=1024`, `2000` steps, `seed=20
 - **Showdown 27 (`Stiefel Manifold Muon`):** Freezing all singular values of `W` to a constant init sphere `s_0` starves anisotropic spectrum & norm growth (`+26.65 ppl` worse, `-9%` slower); standard `MuonAdamW` (orthogonalized *steps*, unconstrained *weights*) stays default.
 - **Showdown 28 (`H-Net` on BPE):** Exact `Causality = 0.00e+00`, exact `Prefill == T=1 0-FLOP-skip Decode` (`471.0 tok/s`, `+37%` faster than `v6+mHC`, `3.98×` faster than `DeepSeek-V4-Mini`), `+20%` faster train (`45.2k tok/s`) with 10 layers — **but** dropping `46%` of already-compressed BPE tokens blinds the Deep Core to needles (`NIAH 512/1K` drops to `73%/7%`, `+16.12 ppl` worse vs `v6 Hybrid + mHC`). Keep flat token-level `Горыныч v6 + mHC` for BPE models (`H-Net` reserved for raw byte-level research).
 
-All **35/35 GPU invariants** pass.
+### Showdown 29: **Raw UTF-8 Byte-Level Arena on Canonical `enwik8` (`V=256`, ZERO Tokenizer!)** ([`hnet.py`](hydra_omega/hnet.py), [`bench_byte_hnet.py`](benchmarks/bench_byte_hnet.py))
+
+Upgraded `H-Net` with exact `O(log M)` parallel Hillis–Steele **EMA Smoothing Dechunker** (`Fwd=4.77e-07, VJP=2.86e-06`) and multi-width `2E@256 + 10C@512[R=4.0] + 2D@256` hierarchy, head-to-head on `32.8 MB` canonical `enwik8` (`T=2048B`, `B=8`, `2000` steps, `seed=2026`, exact `~23.2M` active + `8.5M` Byte-PLE):
+
+| Byte Model (`V=256`, `enwik8`, `32.8 MB`) | Active | Train `kB/s` (`t`) | Decode `B/s` (`skip`) | `BPB @ 2K` | `BPB @ 8K` | **`BPB @ 16K` (`8×`)** | **`Byte-NIAH 2K / 8K`** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `DeepSeek-V4-Mini Byte` (`8L MLA+mHC+PLE`) | `23.35M` | `53.8 kB/s` (`609s`) | `195.0 B/s` (`0%`) | `1.4878` | `2.6819` | `2.9901` (collapse) | `44.4% (+4.31)` / `11.1% (-0.04)` |
+| `H-Net Горыныч v6 Trinity + mHC Byte` (`14L, R=4`) | `23.26M` | 🏆 **`57.9 kB/s` (`566s`)** | 🏆 **`511.6 B/s` (`76.6%`!)** | `1.5966` | `1.5873` | **`1.5855`** | `11.1% (+0.67)` / `0.0% (+0.19)` |
+| **`Горыныч v6 Hybrid + mHC Byte` (`8L` flat)** 🏆 | **`23.10M`** | `47.1 kB/s` (`696s`) | `150.7 B/s` (`0%`) | 🏆 **`1.3941`** | 🏆 **`1.3763`** | 🏆 **`1.3753`** (**`3.06×` ppl!**) | 🏆 **`88.9% (+6.68)`** / 🏆 **`33.3% (+2.62)`** |
+
+- **Flat `Горыныч v6 Hybrid + mHC Byte`** crushes `DeepSeek-V4-Mini Byte` by **`-0.0937 bpb` @ `2K`** (passing `DeepSeek-V4`'s final BPB with `25%` fewer bytes & `14%` less wall-clock time!), **`-1.6148 bpb` @ `16K` (`8×`)**, and **`2×` `Byte-NIAH 2K` (`88.9%` vs `44.4%`)**.
+- **`H-Net Byte`** learns organic EN (`4.00×`) & zero-shot RU (`4.31×`) morpheme chunks, trains fastest (`57.9 kB/s`), and decodes **`3.40×` faster (`511.6 B/s`, `76.6%` 0-FLOP Core skip)** with zero `16K` collapse (`1.5855 bpb`), but flat $O(T)$ `Горыныч v6` still wins BPB (`1.3941` vs `1.5966`) and NIAH (`88.9%` vs `11.1%`) because our linear-time backbone doesn't suffer the $O(T^2)$ bottleneck `H-Net` was built to fix.
+
+All **36/36 GPU invariants** pass.

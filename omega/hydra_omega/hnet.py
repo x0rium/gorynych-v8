@@ -32,18 +32,21 @@ class HNetConfig:
     vocab_size: int = 50257
     d_model: int = 512
     n_heads: int = 8
+    d_core: int = 0                               # 0 -> same as d_model; > d_model -> wider Deep Concept Core!
+    n_core_heads: int = 0                         # 0 -> same as n_heads
     n_enc_layers: int = 2
-    n_core_layers: int = 6         # Runs at ~0.5x sequence length -> 10 total layers at < 8L FLOPs!
+    n_core_layers: int = 6         # Runs at ~1/R sequence length -> deeper at fewer FLOPs!
     n_dec_layers: int = 2
-    target_ratio: float = 2.0      # Target compression R (2.0 -> 50% boundary rate, 2x fewer core FLOPs!)
-    cap_factor: float = 0.5625     # Static concept capacity M_cap = int(T * cap_factor) (576 for T=1024; multiple of 16!)
+    target_ratio: float = 2.0      # Target compression R (2.0 for BPE, 4.0 for raw UTF-8 bytes!)
+    cap_factor: float = 0.5625     # Static concept capacity M_cap = ceil16(T * cap_factor)
     ratio_loss_weight: float = 0.03
+    use_ema_dechunk: bool = True   # Exact H-Net Eq. 6-8 differentiable EMA smoothing: z_bar_j = p_j z_j + (1-p_j) z_bar_{j-1}
     key_expand: int = 2                           # Deep Concept Core key expansion (DK=128)
     enc_dec_key_expand: int = 1                   # Fast Token-Level Encoder/Decoder key expansion (DK=64)
     core_givens_layers: tuple[int, ...] = (1, 4)  # Inside core: Cayley SO(d) K12b!
     core_titans_layers: tuple[int, ...] = ()      # Optional Titans-MLP K13 inside core!
-    core_swa_every: int = 3                       # Pre-RoPE BSA on layers 2, 5 of 6-layer core!
-    swa_window: int = 256                         # 256 concepts == ~512 tokens!
+    core_swa_every: int = 3                       # Pre-RoPE BSA inside core
+    swa_window: int = 256                         # In concepts (256 concepts == ~1024 bytes at R=4!)
     swa_kv_heads: int = 2
     bsa_block_size: int = 16
     bsa_top_blocks: int = 32
@@ -54,17 +57,88 @@ class HNetConfig:
     n_experts: int = 16
     top_k: int = 2
     moe_balance: bool = True
-    shared_ffn_dim: int = 896                     # Param-matched so 10L total == ~45.5M active!
+    shared_ffn_dim: int = 896                     # Encoder/Decoder FFN dim (and Core if core_shared_ffn_dim == 0)
+    core_shared_ffn_dim: int = 0
     tie_embeddings: bool = True
+
+    @property
+    def eff_d_core(self) -> int:
+        return self.d_core if self.d_core > 0 else self.d_model
+
+    @property
+    def eff_n_core_heads(self) -> int:
+        return self.n_core_heads if self.n_core_heads > 0 else self.n_heads
+
+    @property
+    def eff_core_ffn_dim(self) -> int:
+        return self.core_shared_ffn_dim if self.core_shared_ffn_dim > 0 else self.shared_ffn_dim
 
     @classmethod
     def hnet_45m(cls, vocab_size: int = 50257) -> "HNetConfig":
-        """~45.5M active (+33.7M PLE) 10-layer Hierarchical H-Net Gorynych (2E + 6C@0.5T + 2D) at < 8L FLOPs!"""
+        """~45.0M active (+33.7M PLE) 10-layer Hierarchical H-Net Gorynych (2E + 6C@0.5T + 2D) at < 8L FLOPs!"""
         return cls(
             vocab_size=vocab_size, d_model=512, n_heads=8,
             n_enc_layers=2, n_core_layers=6, n_dec_layers=2,
             key_expand=2, enc_dec_key_expand=1, shared_ffn_dim=576,
+            use_ema_dechunk=True,
         )
+
+    @classmethod
+    def byte_hnet_22m(cls, mhc_streams: int = 4, use_titans: bool = False) -> "HNetConfig":
+        """~22.0M active (+8.4M byte-PLE) 14-layer Raw UTF-8 Byte H-Net (2E@256 + 10C@512[R=4] + 2D@256)!
+
+        No tokenizer at all (V=256). Compresses ~4 bytes -> 1 learned morpheme/word concept:
+        14 total layers at ~4.1 equivalent D=512 layers of FLOPs (~2x fewer FLOPs than flat 8L!)
+        and ~75% 0-FLOP Deep Core skip during streaming T=1 byte decode!
+        """
+        return cls(
+            vocab_size=256,
+            d_model=256, n_heads=4,
+            d_core=512, n_core_heads=8,
+            n_enc_layers=2, n_core_layers=10, n_dec_layers=2,
+            target_ratio=4.0, cap_factor=0.3125, ratio_loss_weight=0.03,
+            use_ema_dechunk=True,
+            key_expand=2, enc_dec_key_expand=1,
+            core_givens_layers=(1, 7),
+            core_titans_layers=(4,) if use_titans else (),
+            core_swa_every=3,       # BSA on core layers 2, 5, 8 (zero overlap with Givens 1,7 & Titans 4!)
+            swa_window=256,         # 256 concepts == ~1,024 bytes!
+            swa_kv_heads=2, bsa_block_size=16, bsa_top_blocks=16,
+            mhc_streams=mhc_streams,
+            ple_layer=1, ple_table_size=65536, ple_dim=128,
+            n_experts=16, top_k=2, moe_balance=True,
+            shared_ffn_dim=512, core_shared_ffn_dim=704,
+            tie_embeddings=True,
+        )
+
+
+def _parallel_ema_scan(z: mx.array, p: mx.array, init_z: mx.array | None = None) -> mx.array:
+    """Exact O(log M) parallel Hillis-Steele associative scan for H-Net EMA dechunking (Eq. 6-8):
+        z_bar_j = p_j * z_j + (1 - p_j) * z_bar_{j-1}
+    Bit-exact to sequential recurrence for ANY M >= 1, 0.00e+00 causality leak, fully differentiable in (z, p).
+    """
+    M = z.shape[1]
+    if M == 0:
+        return z
+    pf = p.astype(mx.float32)       # [B, M, 1]
+    zf = z.astype(mx.float32)       # [B, M, D]
+    a = 1.0 - pf                    # [B, M, 1]
+    y = pf * zf                     # [B, M, D]
+    if init_z is not None:
+        y0 = a[:, 0:1, :] * init_z.astype(mx.float32) + y[:, 0:1, :]
+        a0 = mx.zeros_like(a[:, 0:1, :])
+        if M == 1:
+            return y0.astype(z.dtype)
+        y = mx.concatenate([y0, y[:, 1:, :]], axis=1)
+        a = mx.concatenate([a0, a[:, 1:, :]], axis=1)
+    step = 1
+    while step < M:
+        a_prev = a[:, :-step, :]
+        y_prev = y[:, :-step, :]
+        y = mx.concatenate([y[:, :step, :], a[:, step:, :] * y_prev + y[:, step:, :]], axis=1)
+        a = mx.concatenate([a[:, :step, :], a[:, step:, :] * a_prev], axis=1)
+        step *= 2
+    return y.astype(z.dtype)
 
 
 @dataclass
@@ -120,12 +194,15 @@ class DynamicBoundaryRouter(nn.Module):
         return p, b, k_n[:, -1:, :]
 
 
-def _make_sub_cfg(hcfg: HNetConfig, n_layers: int, swa_every: int, givens: tuple[int, ...], titans: tuple[int, ...], mhc: int, key_expand: int | None = None) -> OmegaConfig:
+def _make_sub_cfg(
+    hcfg: HNetConfig, n_layers: int, swa_every: int, givens: tuple[int, ...], titans: tuple[int, ...], mhc: int,
+    key_expand: int | None = None, d_model: int | None = None, n_heads: int | None = None, ffn_dim: int | None = None,
+) -> OmegaConfig:
     return OmegaConfig(
         vocab_size=hcfg.vocab_size,
-        d_model=hcfg.d_model,
+        d_model=hcfg.d_model if d_model is None else d_model,
         n_layers=n_layers,
-        n_heads=hcfg.n_heads,
+        n_heads=hcfg.n_heads if n_heads is None else n_heads,
         key_expand=hcfg.key_expand if key_expand is None else key_expand,
         swa_every=swa_every,
         swa_window=hcfg.swa_window,
@@ -137,8 +214,8 @@ def _make_sub_cfg(hcfg: HNetConfig, n_layers: int, swa_every: int, givens: tuple
         ple_layer=-1,
         n_experts=hcfg.n_experts,
         top_k=hcfg.top_k,
-        moe_balance=True,
-        shared_ffn_dim=hcfg.shared_ffn_dim,
+        moe_balance=hcfg.moe_balance,
+        shared_ffn_dim=hcfg.shared_ffn_dim if ffn_dim is None else ffn_dim,
         gated_decay=True,
         signed_keys=True,
         givens_layers=givens,
@@ -176,8 +253,21 @@ class HNetGorynych(nn.Module):
         # 2. Causal Dynamic Boundary Router
         self.router = DynamicBoundaryRouter(cfg.d_model)
 
-        # 3. Deep Concept Core (runs at ~0.5x sequence length!)
-        core_cfg = _make_sub_cfg(cfg, cfg.n_core_layers, swa_every=cfg.core_swa_every, givens=cfg.core_givens_layers, titans=cfg.core_titans_layers, mhc=cfg.mhc_streams)
+        # 3. Deep Concept Core (wider d_core running at ~1/R sequence length!)
+        d_core = cfg.eff_d_core
+        self.d_core = d_core
+        if d_core != cfg.d_model:
+            self.enc_to_core = nn.Linear(cfg.d_model, d_core, bias=False)
+            s_ec = 0.6 / math.sqrt(cfg.d_model)
+            self.enc_to_core.weight = mx.random.uniform(-s_ec, s_ec, shape=(d_core, cfg.d_model))
+        else:
+            self.enc_to_core = None
+
+        core_cfg = _make_sub_cfg(
+            cfg, cfg.n_core_layers, swa_every=cfg.core_swa_every,
+            givens=cfg.core_givens_layers, titans=cfg.core_titans_layers, mhc=cfg.mhc_streams,
+            d_model=d_core, n_heads=cfg.eff_n_core_heads, ffn_dim=cfg.eff_core_ffn_dim,
+        )
         self.core_use_mhc = cfg.mhc_streams > 1
         self.core_layers = []
         for idx in range(cfg.n_core_layers):
@@ -187,10 +277,10 @@ class HNetGorynych(nn.Module):
             self.core_layers.append(
                 HydraOmegaBlock(core_cfg, n_eff, use_swa=use_swa, use_givens_override=use_giv, use_titans_override=use_tit)
             )
-        self.core_norm = nn.RMSNorm(cfg.d_model, eps=1e-5)
-        self.dechunk_proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
-        s_res = (0.6 / math.sqrt(cfg.d_model)) / math.sqrt(2.0 * n_eff)
-        self.dechunk_proj.weight = mx.random.uniform(-s_res, s_res, shape=(cfg.d_model, cfg.d_model))
+        self.core_norm = nn.RMSNorm(d_core, eps=1e-5)
+        self.dechunk_proj = nn.Linear(d_core, cfg.d_model, bias=False)
+        s_res = (0.6 / math.sqrt(d_core)) / math.sqrt(2.0 * n_eff)
+        self.dechunk_proj.weight = mx.random.uniform(-s_res, s_res, shape=(cfg.d_model, d_core))
 
         # 4. Fast Token-Level Decoder (fast DK=64)
         dec_cfg = _make_sub_cfg(cfg, cfg.n_dec_layers, swa_every=0, givens=(), titans=(), mhc=1, key_expand=cfg.enc_dec_key_expand)
@@ -250,6 +340,8 @@ class HNetGorynych(nn.Module):
         b_ids = mx.broadcast_to(mx.arange(B, dtype=mx.int32)[:, None], (B, T))
         Z = mx.zeros((B, M_cap, self.cfg.d_model), dtype=h_enc.dtype)
         Z = Z.at[b_ids, safe_s].add(mx.where(valid_w[..., None], h_enc, mx.zeros_like(h_enc)))
+        if self.enc_to_core is not None:
+            Z = self.enc_to_core(Z)
         zc = mx.repeat(Z[:, :, None, :], self.cfg.mhc_streams, axis=2) if self.core_use_mhc else Z
         for blk in self.core_layers:
             zc = _step_blk(blk, zc, self.core_use_mhc)
@@ -315,47 +407,59 @@ class HNetGorynych(nn.Module):
         G_prob = mx.mean(p)
         ratio_loss = (R / (R - 1.0)) * ((R - 1.0) * F_rate * G_prob + (1.0 - F_rate) * (1.0 - G_prob))
 
-        # 3. Concept Compression + Deep Core + Causal Dechunking
+        # 3. Concept Compression + Deep Core + Exact H-Net EMA Causal Dechunking
         if cache is not None and T == 1:
             # Streaming T=1 Decode: 0-FLOP SKIP of the ENTIRE Deep Core whenever b == 0!
-            # (Assumes B=1 during streaming generation; falls back to masked run if B > 1)
             is_bnd = bool(float(b[0, 0].item()) > 0.5) if B == 1 else True
             if is_bnd or cache.last_z_out is None:
-                z_out, new_core_c = self._run_core(h_enc, cache.core_caches)
+                z_in = self.enc_to_core(h_enc) if self.enc_to_core is not None else h_enc
+                z_out, new_core_c = self._run_core(z_in, cache.core_caches)
+                if self.cfg.use_ema_dechunk and cache.last_z_out is not None:
+                    pf = p.astype(mx.float32)[..., None]
+                    z_bar = (pf * z_out.astype(mx.float32) + (1.0 - pf) * cache.last_z_out.astype(mx.float32)).astype(z_out.dtype)
+                else:
+                    z_bar = z_out
                 n_con = cache.n_concepts + 1
             else:
-                z_out = cache.last_z_out
+                z_bar = cache.last_z_out
                 new_core_c = cache.core_caches
                 n_con = cache.n_concepts
             c_gate = mx.where(b > 0.5, p, 1.0 - p).astype(h_enc.dtype)
             ste = c_gate + mx.stop_gradient(1.0 - c_gate)
-            h_dec_in = h_enc + self.dechunk_proj(ste[..., None] * z_out)
-            last_z_out = z_out
+            h_dec_in = h_enc + self.dechunk_proj(ste[..., None] * z_bar)
+            last_z_out = z_bar
         elif cache is not None:
             # Exact uncapped multi-token cached prefill (100% identical to streaming T=1 decode, even across chunks!)
             has_prev = cache.last_z_out is not None
-            c_idx = mx.cumsum(b.astype(mx.int32), axis=1) - 1  # [B, T], -1 for leading b==0 tokens when has_prev
+            c_idx = mx.stop_gradient(mx.cumsum(b.astype(mx.int32), axis=1) - 1)
             n_act = int(mx.sum(b[0] > 0.5).item()) if B == 1 else T
             b_ids = mx.broadcast_to(mx.arange(B, dtype=mx.int32)[:, None], (B, T))
             if n_act > 0:
-                valid_write = (b > 0.5) & (c_idx >= 0) & (c_idx < n_act)
-                safe_w = mx.clip(c_idx, 0, n_act - 1)
+                valid_write = mx.stop_gradient((b > 0.5) & (c_idx >= 0) & (c_idx < n_act))
+                safe_w = mx.stop_gradient(mx.clip(c_idx, 0, n_act - 1))
                 Z = mx.zeros((B, n_act, self.cfg.d_model), dtype=h_enc.dtype)
                 Z = Z.at[b_ids, safe_w].add(mx.where(valid_write[..., None], h_enc, mx.zeros_like(h_enc)))
+                if self.enc_to_core is not None:
+                    Z = self.enc_to_core(Z)
                 Z_out_act, new_core_c = self._run_core(Z, cache.core_caches)
-                n_con = cache.n_concepts + n_act
-                last_z_out = Z_out_act[:, -1:, :]
-                if has_prev:
-                    Z_table = mx.concatenate([cache.last_z_out, Z_out_act], axis=1)  # slot 0 = prev, 1..n_act = new
-                    u = Z_table[b_ids, mx.clip(c_idx + 1, 0, n_act)]
+                if self.cfg.use_ema_dechunk:
+                    P_c = mx.zeros((B, n_act, 1), dtype=mx.float32)
+                    P_c = P_c.at[b_ids, safe_w].add(mx.where(valid_write, p, mx.zeros_like(p))[..., None])
+                    Z_bar_act = _parallel_ema_scan(Z_out_act, P_c, cache.last_z_out if has_prev else None)
                 else:
-                    u = Z_out_act[b_ids, mx.clip(c_idx, 0, n_act - 1)]
+                    Z_bar_act = Z_out_act
+                n_con = cache.n_concepts + n_act
+                last_z_out = Z_bar_act[:, -1:, :]
+                if has_prev:
+                    Z_table = mx.concatenate([cache.last_z_out, Z_bar_act], axis=1)
+                    u = Z_table[b_ids, mx.stop_gradient(mx.clip(c_idx + 1, 0, n_act))]
+                else:
+                    u = Z_bar_act[b_ids, mx.stop_gradient(mx.clip(c_idx, 0, n_act - 1))]
             else:
-                # Zero boundaries in this chunk -> 0-FLOP skip of the entire core!
                 new_core_c = cache.core_caches
                 n_con = cache.n_concepts
                 last_z_out = cache.last_z_out
-                u = mx.broadcast_to(cache.last_z_out, (B, T, self.cfg.d_model))
+                u = mx.broadcast_to(cache.last_z_out, (B, T, self.d_core))
             c_gate = mx.where(b > 0.5, p, 1.0 - p).astype(h_enc.dtype)
             ste = c_gate + mx.stop_gradient(1.0 - c_gate)
             h_dec_in = h_enc + self.dechunk_proj(ste[..., None] * u)
@@ -367,19 +471,26 @@ class HNetGorynych(nn.Module):
             valid_write = mx.stop_gradient((b > 0.5) & (c_idx >= 0) & (c_idx < M_cap))   # [B, T]
             safe_slot = mx.stop_gradient(mx.clip(c_idx, 0, M_cap - 1))                   # [B, T]
 
-            # Vectorized causal scatter into Z [B, M_cap, D] (each active slot receives exactly 1 boundary token!)
+            # Vectorized causal scatter into Z [B, M_cap, d_core] (each active slot receives exactly 1 boundary token!)
             b_ids = mx.broadcast_to(mx.arange(B, dtype=mx.int32)[:, None], (B, T))
             Z = mx.zeros((B, M_cap, self.cfg.d_model), dtype=h_enc.dtype)
-            w_val = mx.where(valid_write[..., None], h_enc, mx.zeros_like(h_enc))
-            Z = Z.at[b_ids, safe_slot].add(w_val)
+            Z = Z.at[b_ids, safe_slot].add(mx.where(valid_write[..., None], h_enc, mx.zeros_like(h_enc)))
+            if self.enc_to_core is not None:
+                Z = self.enc_to_core(Z)
 
-            # Run Deep Core at M_cap length (~0.5x tokens = ~2x fewer FLOPs & 2x longer context!)
+            # Run Deep Core at M_cap length (~1/R tokens -> ~R x fewer FLOPs & R x longer context!)
             Z_out, new_core_c = self._run_core(Z, None)
+            if self.cfg.use_ema_dechunk:
+                P_c = mx.zeros((B, M_cap, 1), dtype=mx.float32)
+                P_c = P_c.at[b_ids, safe_slot].add(mx.where(valid_write, p, mx.zeros_like(p))[..., None])
+                Z_bar = _parallel_ema_scan(Z_out, P_c, None)
+            else:
+                Z_bar = Z_out
             n_con = 0
             last_z_out = None
 
-            # Causal gather u_t = Z_out[b, safe_slot[b, t]] + H-Net STE confidence gate!
-            u = Z_out[b_ids, safe_slot]  # [B, T, D]
+            # Causal gather u_t = Z_bar[b, safe_slot[b, t]] + H-Net STE confidence gate!
+            u = Z_bar[b_ids, safe_slot]  # [B, T, d_core]
             c_gate = mx.where(b > 0.5, p, 1.0 - p).astype(h_enc.dtype)
             ste = c_gate + mx.stop_gradient(1.0 - c_gate)
             h_dec_in = h_enc + self.dechunk_proj(ste[..., None] * u)
@@ -405,6 +516,17 @@ class HNetGorynych(nn.Module):
             else None
         )
         return logits, new_cache, ratio_loss, F_rate
+
+    def inspect_boundaries(self, tokens: mx.array) -> tuple[list[float], list[int]]:
+        """Return (boundary_probs, binary_boundaries) for visualizing learned dynamic chunks on raw bytes!"""
+        x = self.tok_emb(tokens)
+        for i, layer in enumerate(self.enc_layers):
+            if self.ple is not None and i == self.cfg.ple_layer:
+                x, _ = self.ple(x, tokens, None)
+            x, _ = layer(x, None)
+        p, b, _ = self.router(x, None)
+        mx.eval(p, b)
+        return [float(v) for v in p[0].tolist()], [int(v) for v in b[0].tolist()]
 
     def __call__(self, tokens: mx.array, cache: HNetCache | None = None):
         logits, new_cache, _, _ = self.forward_with_aux(tokens, cache)

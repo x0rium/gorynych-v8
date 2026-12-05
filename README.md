@@ -37,7 +37,8 @@ Surgical 1-to-1 Metal transplants (`Qwen4-35B-A3B-4bit` `2,221/2,221` keys & `Qw
   - **Nonlinear 2-Layer `Titans-MLP + Surprise Momentum` (13th Metal Kernel `titans_chunk_scan_fast` — `3.29×` faster Fwd+VJP, `30/30` invariants):** shatters the linear-rank ceiling on **Overloaded MQAR** (`96–128` KV pairs > `DK=32/64`, 0 Attn) — **`88.4%` @ `96` pairs / `76.6%` @ `128` pairs** (`2.24×` higher than `DeltaNet-2x` with `8%` fewer params, running faster than `DeltaNet-2x` at `32.5s` vs `33.0s`!); **`Горыныч v5 Trinity`** (`44.89M`: `DeltaNet + Cayley-K12b + Titans-K13 + BSA`) runs at **`45.6k` train / `549.6 tok/s` decode**, ties **`HellaSwag 34.0%`**, hits **`NIAH 512 +9.76 (93.3%)`** and beats `v2` & `Hybrid` on `8K` (`65.69`) / `NIAH 4K @ 10%` (`+1.12`).
 - **`HYDRA-Ω v6 128M` (`128M` FineWeb-Edu tok in `95m`, `8.83 MB` O(1) RAM, `386–390 tok/s` decode):** **`34.4%` HellaSwag**, **`39.6%` ARC-Easy**, **`25.0%` ARC-Challenge**, **`59.0%` PIQA** (`8K` zero-shot `ppl 32.39` vs `35.24` at `1K`).
 - **Showdown 26 — 2026 Frontier Arena: `Горыныч v6 + mHC` (14th Metal Kernel `sinkhorn_knopp_4x4`, `VJP_err=5.07e-7`, `4.1×` decode speedup `83 → 344 tok/s`) vs `DeepSeek-V4-Mini` (`MLA + mHC + Engram`, `49.0M`):** with **`7–8%` FEWER active params (`45.1–45.6M`)**, **`Горыныч v6 Hybrid + mHC`** crushes `DeepSeek-V4-Mini` by **`-6.49 ppl` @ `1K` (`72.63` vs `79.12`)**, **`4.65×` @ `8K` (all-time record `64.57` vs `300.04`)**, **`100%` vs `86.7%` NIAH 512**, **`+2.5%` ARC-C**, and **`100.0% / 93.4%` vs `5.1% / 4.8%` on `S_4` `8× / 16×`**; **`Горыныч v6 Trinity + mHC`** drops `-2.22 ppl` (`74.90 → 72.68`), sets all-time 45M records on **`LAMBADA` (`6.5%, ppl 1414.9`)** and **`NIAH 512 / 1024` (`100% / 93.3%`)**!
-- **Showdowns 27–28 — Honest Falsifications (`35/35` GPU invariants):** **Thinking Machines `Stiefel Manifold Muon`** (`W ∈ s_0·Stiefel`) hurts LM (`99.33` vs `72.68 ppl`, `-9%` slower) because flat singular values block spectrum learning (standard `MuonAdamW` stays champion); **BPE `H-Net` Dynamic `~2×` Chunking** (`10L = 2E + 6C@0.5T + 2D`, `44.98M`) accelerates train `+20%` (`45.2k tok/s`) & 0-FLOP-skip decode `+37%` (`471.0 tok/s`, `3.98×` vs `DeepSeek-V4-Mini`), but loses `+16.12 ppl` (`88.75` vs `72.63`) & collapses `NIAH` (`73%/7%`) on already-compressed BPE tokens (viable only for byte-level models).
+- **Showdowns 27–28 — Honest Falsifications (`35/35` GPU invariants):** **Thinking Machines `Stiefel Manifold Muon`** (`W ∈ s_0·Stiefel`) hurts LM (`99.33` vs `72.68 ppl`, `-9%` slower) because flat singular values block spectrum learning (standard `MuonAdamW` stays champion); **BPE `H-Net` Dynamic `~2×` Chunking** (`10L = 2E + 6C@0.5T + 2D`, `44.98M`) accelerates train `+20%` (`45.2k tok/s`) & 0-FLOP-skip decode `+37%` (`471.0 tok/s`, `3.98×` vs `DeepSeek-V4-Mini`), but loses `+16.12 ppl` (`88.75` vs `72.63`) & collapses `NIAH` (`73%/7%`) on already-compressed BPE tokens.
+- **Showdown 29 — Raw UTF-8 Byte-Level Arena (`enwik8`, `V=256`, ZERO Tokenizer, `32.8 MB`, `23.2M` active, `36/36` GPU invariants):** **`Горыныч v6 Hybrid + mHC Byte`** crushes `DeepSeek-V4-Mini Byte` (`8L MLA`) by **`-0.0937 bpb` @ `2K` (`1.3941` vs `1.4878`)** (beating `DeepSeek-V4`'s final BPB with `25%` fewer bytes & `14%` less wall-clock time!), improves monotonically to **`1.3753 bpb` @ `16K` (`8×`, vs `DeepSeek-V4` collapse `2.9901` = `3.06×` lower byte-ppl!)**, and doubles **`Byte-NIAH 2K` (`88.9%` vs `44.4%`)**; **Byte `H-Net` (`14L`, `R=4.0`, exact `O(log M)` parallel EMA)** learns organic EN (`4.00×`) & zero-shot RU (`4.31×`) morpheme chunks and hits **`57.9 kB/s` train / `511.6 B/s` decode (`3.40×` faster via `76.6%` 0-FLOP Core skip)** with `1.5855 bpb @ 16K`, while flat $O(T)$ `Горыныч v6 Byte` still wins BPB (`1.3941` vs `1.5966`) & Byte-NIAH (`88.9%` vs `11.1%`).
 
 ### Quickstart (`omega/`)
 
@@ -46,7 +47,7 @@ cd omega
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python mlx numpy tiktoken tokenizers pyarrow requests
 
-# 1. Verify all 35 mathematical, Metal VJP, INT8 Flash-BSA, Sparse Padé-MoE, DP-2, Cayley SO(d), Titans K13, Sinkhorn mHC K14, Stiefel Muon, H-Net & DeepSeek-V4-Mini invariants
+# 1. Verify all 36 mathematical, Metal VJP, INT8 Flash-BSA, Sparse Padé-MoE, DP-2, Cayley SO(d), Titans K13, Sinkhorn mHC K14, Stiefel Muon, Byte H-Net EMA & DeepSeek-V4-Mini invariants
 .venv/bin/python tests/test_invariants.py
 
 # 2. Run «Горыныч 35B-A3B v4» interactive chat, OpenAI-compatible API server, or 1M RU Wiki NIAH
@@ -62,7 +63,7 @@ uv pip install --python .venv/bin/python mlx numpy tiktoken tokenizers pyarrow r
 .venv/bin/python generate.py checkpoints/fineweb_edu/hydra_v6_128m.safetensors --prompt "Black holes are" --tokens 128
 ```
 
-Full GPU benchmark tables (`Showdowns 1–28`) live in [`omega/README.md`](omega/README.md).
+Full GPU benchmark tables (`Showdowns 1–29`) live in [`omega/README.md`](omega/README.md).
 
 ---
 
