@@ -19,11 +19,12 @@ import mlx.nn as nn
 
 
 class MTPHead(nn.Module):
-    """Single stateless Multi-Token Prediction head (zero KV/state RAM, <0.15ms draft latency)."""
+    """Single stateless Multi-Token Prediction head (zero KV/state RAM, <0.3ms draft latency)."""
 
-    def __init__(self, d_model: int, hidden_dim: int | None = None, res_scale: float = 0.5):
+    def __init__(self, d_model: int, hidden_dim: int | None = None, res_scale: float = 0.5, residual_h: bool = False):
         super().__init__()
         h_dim = hidden_dim if hidden_dim is not None else d_model * 2
+        self.residual_h = residual_h
         self.h_norm = nn.RMSNorm(d_model, eps=1e-5)
         self.e_norm = nn.RMSNorm(d_model, eps=1e-5)
         self.proj = nn.Linear(2 * d_model, d_model, bias=False)
@@ -41,4 +42,5 @@ class MTPHead(nn.Module):
     def __call__(self, h_prev: mx.array, tok_emb_next: mx.array) -> mx.array:
         """h_prev: [B, T, D], tok_emb_next: [B, T, D] -> h_next: [B, T, D]."""
         z = self.proj(mx.concatenate([self.h_norm(h_prev), self.e_norm(tok_emb_next)], axis=-1))
-        return z + self.w2(nn.silu(self.w1(self.ln(z))))
+        out = z + self.w2(nn.silu(self.w1(self.ln(z))))
+        return (h_prev + out) if self.residual_h else out

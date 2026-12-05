@@ -147,6 +147,22 @@ class PagedINT8BSACache:
         else:
             self.k_sem_tail = buf
 
+    def rollback(self, new_pos: int, old_tail: mx.array | None = None, k_sem_accepted: mx.array | None = None) -> None:
+        """O(1) zero-copy rollback for lossless MTP speculative decoding (works even at 1M tokens!)."""
+        self.pos = new_pos
+        self.n_blk = new_pos // self.block_size
+        rem = new_pos % self.block_size
+        if rem == 0:
+            B, H_kv, _, HD = self.k_q.shape
+            self.k_sem_tail = mx.zeros((B, H_kv, 0, HD), dtype=mx.float16)
+        elif k_sem_accepted is not None and old_tail is not None:
+            buf = mx.concatenate([old_tail, k_sem_accepted.astype(mx.float16)], axis=2) if old_tail.shape[2] > 0 else k_sem_accepted.astype(mx.float16)
+            self.k_sem_tail = mx.contiguous(buf[:, :, -rem:, :])
+        else:
+            # Fallback: dequantize the last `rem` tokens' NoPE dims cleanly
+            s = new_pos - rem
+            self.k_sem_tail = dequantize_int8_per_token(self.k_q[:, :, s:new_pos, :], self.k_s[:, :, s:new_pos], mx.float16)
+
     def memory_bytes(self) -> int:
         """Exact allocated bytes of valid prefix (pos tokens + n_blk mean-key entries)."""
         B, H_kv, _, HD = self.k_q.shape

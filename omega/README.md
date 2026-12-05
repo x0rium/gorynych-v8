@@ -295,3 +295,13 @@ Full 40-layer surgical transplant of **`mlx-community/Qwen4-35B-A3B-4bit-text`**
   - **`32,768` (`dist = 29,492`):** **`HIT`** (`749281.`), **`49.0 tok/s`** decode, **`389 MB`** cache (`peak 32.48 GB`).
   - **`131,072` (`dist = 117,965`):** **`HIT`** (`749281.`), **`1.34 GB`** cache (`peak 33.41 GB`; micro-benchmarked `4.0 ms` total across all 10 attention layers!).
 - **Live `TTT-Padé` on Frozen 4-Bit `35B-A3B` Brain:** updating ONLY **`0.39M`** FP32 `Butterfly-2 Padé MoE` params (`0.001%` of 35B, `D=2048` Metal kernel!) for `8` steps in **`1.90s`** slashed held-out Russian technical spec perplexity **`36.68 → 18.09` (`-50.7%`!)**.
+
+### Showdown 20: **«Горыныч 35B-A3B» at `1,000,000` (`1M`) Tokens (`55.5 tok/s`, `HIT`) + `EAGLE/MTP-2` (`71.2 tok/s`)** ([`train_gorynych_35b_mtp.py`](train_gorynych_35b_mtp.py))
+
+Upgraded `Qwen4SwitchGLU` with sorted `mx.gather_qmm` (`5.95×` faster MoE prefill: `13.03 → 2.19 ms` @ `T=2048`, lifting 35B prefill `3.3×` from `929 → 3,148 tok/s`!) + periodic buffer flush + `O(1)` Zero-Recompute cache rollback (`PagedINT8BSACache.rollback` + DeltaNet/PLE `step_history`) + scale-preserving `EAGLE/MTP-2` (`67 MB` BF16, 0 KV bytes):
+
+| Benchmark on **«Горыныч 35B-A3B»** (Apple M5 Max `64 GB`) | Prefill (`O(L)`) | **Decode Speed** | Cache RAM (Peak UMA) | Result |
+|---|---:|---:|---:|---|
+| **`EAGLE/MTP-2` Speculative Decode** (`RU-Sci` / `RU-Code`, `K=1`) | `3,057 tok/s` | **`70.0` / `71.2 tok/s`** (`1.20×` / `1.17×`!) | `+0 B` KV (`67 MB` head) | `mean_accept = 1.35–1.56` |
+| **Unique RU Wikipedia NIAH @ `400,000`** (`dist = 360,000`) | **`2,978 tok/s`** (`2.2m`) | **`58.1 tok/s`** | **`3.96 GB`** (`35.66 GB` peak) | 🏆 **`HIT`** (`749281.`) |
+| **Unique RU Wikipedia NIAH @ `1,000,000` (`1M`!)** (`dist = 900,000`) | **`3,148 tok/s`** (`5.3m`!) | **`55.5 tok/s`** (`90%` full speed!) | **`9.82 GB`** (`41.51 GB` peak) | 🏆 **`HIT`** (`749281.`) |

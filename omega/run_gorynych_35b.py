@@ -116,11 +116,13 @@ def run_wiki_niah_35b(
 
     t_pre0 = time.perf_counter()
     body_len = L - len(q_ids)
-    for s in range(0, body_len, chunk_size):
+    for ci, s in enumerate(range(0, body_len, chunk_size)):
         e = min(s + chunk_size, body_len)
         logits, caches = model(mx.array([ids[s:e]], dtype=mx.int32), caches)
         mx.eval(logits)
         _eval_caches(caches)
+        if (ci + 1) % 32 == 0:
+            mx.clear_cache()
     logits, caches = model(mx.array([ids[body_len:]], dtype=mx.int32), caches)
     mx.eval(logits)
     _eval_caches(caches)
@@ -212,11 +214,14 @@ def main() -> None:
     p.add_argument("--ttt-layers", type=int, default=0, help="Attach zero-init FP32 Butterfly-2 Padé MoE on top N layers")
     p.add_argument("--niah-lens", type=int, nargs="*", default=[])
     p.add_argument("--eval-ttt", action="store_true")
+    p.add_argument("--skip-demos", action="store_true")
+    p.add_argument("--mtp-path", type=Path, default=None, help="Optional trained MTP-2 heads for Speculative Decoding")
     p.add_argument("--chat", action="store_true", help="Interactive Russian/English chat mode")
     args = p.parse_args()
 
     t0 = time.perf_counter()
     tok = Tokenizer.from_file(str(args.donor / "tokenizer.json"))
+    use_mtp = args.mtp_path is not None and args.mtp_path.exists()
     model = load_gorynych_35b(
         args.donor,
         bsa_int8_paged=True,
@@ -224,6 +229,8 @@ def main() -> None:
         bsa_window=args.bsa_window,
         rope_yarn_factor=args.yarn_factor,
         ttt_butterfly_layers=args.ttt_layers,
+        n_mtp_heads=2 if use_mtp else 0,
+        mtp_path=args.mtp_path if use_mtp else None,
     )
     print(f"Ready in {time.perf_counter()-t0:.1f}s | Active UMA: {mx.get_active_memory()/1024**3:.2f} GB\n", flush=True)
 
@@ -241,26 +248,26 @@ def main() -> None:
             print(f"  [{pre:.0f} prefill / {dec:.1f} tok/s decode]")
         return
 
-    print("=== Live Russian & English Demos (Горыныч 35B-A3B on Apple Metal!) ===")
-    for tag, q in [
-        ("RU-His", "Кто написал роман «Евгений Онегин», в каком веке, и кто главные герои? Ответь кратко."),
-        ("RU-Sci", "Объясни простыми словами в 2–3 предложениях, почему небо голубое, а закат красный."),
-        ("RU-Code", "Напиши на Python функцию быстрой сортировки (quicksort) с комментариями на русском."),
-        ("EN-CS", "In two crisp sentences, explain why hybrid DeltaNet + Block-Sparse Attention beats pure Transformers at 1M context."),
-    ]:
-        out, pre, dec = generate(model, tok, format_chat(q), max_new=120)
-        print(f"\n[{tag} | {pre:.0f} pre / {dec:.1f} tok/s]\n{out.strip()}", flush=True)
+    if not args.skip_demos:
+        print("=== Live Russian & English Demos (Горыныч 35B-A3B on Apple Metal!) ===")
+        for tag, q in [
+            ("RU-His", "Кто написал роман «Евгений Онегин», в каком веке, и кто главные герои? Ответь кратко."),
+            ("RU-Sci", "Объясни простыми словами в 2–3 предложениях, почему небо голубое, а закат красный."),
+            ("RU-Code", "Напиши на Python функцию быстрой сортировки (quicksort) с комментариями на русском."),
+            ("EN-CS", "In two crisp sentences, explain why hybrid DeltaNet + Block-Sparse Attention beats pure Transformers at 1M context."),
+        ]:
+            out, pre, dec = generate(model, tok, format_chat(q), max_new=120)
+            print(f"\n[{tag} | {pre:.0f} pre / {dec:.1f} tok/s]\n{out.strip()}", flush=True)
 
     if args.niah_lens:
-        print("\n=== Real Russian Wikipedia NIAH on Горыныч 35B-A3B (1M INT8 NoPE Flash-BSA!) ===")
-        # Note: wiki_arr was tokenized with Qwen3.5 pruned vocab -> re-tokenize cleanly on the fly if needed!
+        print("\n=== Real Russian Wikipedia NIAH on Горыныч 35B-A3B (1M INT8 NoPE Flash-BSA!) ===", flush=True)
         import pyarrow.parquet as pq
         ru_pq = args.donor.parents[1] / "ru_corpus" / "20231101.ru" / "train-00000-of-00021.parquet"
         q4_cache = args.donor.parents[1] / "ru_corpus" / "tok_cache" / "ru_wiki_qwen4_u32.npy"
-        if q4_cache.exists():
-            wiki_q4 = np.load(q4_cache)
-        else:
-            need = max(args.niah_lens) + 4096
+        need = max(args.niah_lens) + 4096
+        wiki_q4 = np.load(q4_cache) if q4_cache.exists() else None
+        if wiki_q4 is None or len(wiki_q4) < need:
+            print(f"Tokenizing {need:,} unique Russian Wikipedia tokens with Qwen4 tokenizer...", flush=True)
             pf = pq.ParquetFile(ru_pq)
             chunks, tot = [], 0
             for rg in range(pf.num_row_groups):
