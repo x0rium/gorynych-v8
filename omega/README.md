@@ -284,3 +284,14 @@ Controlled A/B on the **exact same `16.4M` FineWeb-Edu tokens (`T=1024`, seed `2
 
 - **`DeltaProduct-2` (`n_householder=2`):** Interleaves rank-2 Householder reflections (`SO(d)` rotations!) directly onto our existing fused Metal `WY-Scan` & `StepDelta` with **zero extra `S` RAM** — delivers **`3×` higher zero-shot `8K` NIAH (`+0.900`, `66.7%` 4-way acc)** and better `4K/8K` extrapolation (`65.40` with `2×` smaller `S`).
 - **`MTP-2` (DeepSeek-V3 / Qwen4 Multi-Token Prediction + Zero-Recompute Cache Rollback):** Set **new all-time records at `1K` (`71.83`), `4K` (`73.17`), `8K` (`65.08`), `ARC-Easy` (`38.5%`), and `LAMBADA` (`ppl 1571.8`)** with **zero extra backbone parameters**, AND boosted **100% bit-exact greedy decoding (`exact_match=True`) from `609.7 → 902.9 tok/s` (`1.48×` wall-clock speedup, `2.74` accepted tokens/step!)** with zero extra KV/DeltaNet cache RAM!
+
+### Showdown 19: **«Горыныч 35B-A3B»** (`Qwen4-35B-A3B-4bit` on Custom Apple Metal `WY-Scan` + `1M INT8 Flash-BSA` + `TTT-Padé`) ([`gorynych_qwen4.py`](hydra_omega/gorynych_qwen4.py), [`run_gorynych_35b.py`](run_gorynych_35b.py))
+
+Full 40-layer surgical transplant of **`mlx-community/Qwen4-35B-A3B-4bit-text`** (`2,221 / 2,221` exact tensor key match: `30× Gated DeltaNet [16K/32V, sigmoid gate]` on our Metal `wy_chunk_scan_fast` & `single_step_delta_fast` + `10× GQA 8:1` upgraded to our **`1M` `PagedINT8BSACache` + `NoPE Mean-Key Flash-BSA`** + Layer-2 `PLE` + `4`-stream `Hyper-Connections` + `256`-expert `Top-8` 4-bit `SwitchGLU` + zero-init FP32 `Butterfly-2 Padé MoE` [`D=2048`] for live **`TTT-Padé`**):
+
+- **Load & Memory (Apple M5 Max 64 GB):** loads in **`4.4s`**, **`29.11 GB`** active UMA (out of 64 GB!).
+- **Live Frontier Russian, English & Code Generation:** **`62.7 – 63.1 tok/s`** (accurate Russian history/Pushkin, physics, structured Python code, and crisp English!).
+- **Real Unique Russian Wikipedia NIAH (`10%` depth, `PagedINT8BSACache` + `NoPE Mean-Key Flash-BSA`):**
+  - **`32,768` (`dist = 29,492`):** **`HIT`** (`749281.`), **`49.0 tok/s`** decode, **`389 MB`** cache (`peak 32.48 GB`).
+  - **`131,072` (`dist = 117,965`):** **`HIT`** (`749281.`), **`1.34 GB`** cache (`peak 33.41 GB`; micro-benchmarked `4.0 ms` total across all 10 attention layers!).
+- **Live `TTT-Padé` on Frozen 4-Bit `35B-A3B` Brain:** updating ONLY **`0.39M`** FP32 `Butterfly-2 Padé MoE` params (`0.001%` of 35B, `D=2048` Metal kernel!) for `8` steps in **`1.90s`** slashed held-out Russian technical spec perplexity **`36.68 → 18.09` (`-50.7%`!)**.

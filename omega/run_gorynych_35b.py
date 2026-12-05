@@ -125,6 +125,7 @@ def run_wiki_niah_35b(
     mx.eval(logits)
     _eval_caches(caches)
     t_pre = time.perf_counter() - t_pre0
+    mx.clear_cache()  # release temporary prefill activation buffers before streaming decode!
 
     gen = []
     nxt = mx.argmax(logits[:, -1:, :], axis=-1).astype(mx.int32)
