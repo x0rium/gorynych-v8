@@ -20,8 +20,11 @@ Surgical 1-to-1 Metal transplants (`Qwen4-35B-A3B-4bit` `2,221/2,221` keys & `Qw
 | **«Горыныч 35B-A3B»** (`4-bit`, `3B` active) | **`400,000`** | `360,000` | `2,978 tok/s` (`2.2m`) | **`58.1 tok/s`** | `3.96 GB` (`35.66 GB`) | 🏆 **`HIT`** |
 | **«Горыныч 35B-A3B»** (`4-bit`, YaRN `4×`) | **`1,000,000`** | **`900,000`** | **`3,148 tok/s`** (`5.3m`) | **`55.5 tok/s`** (`90%`!) | **`9.82 GB`** (`41.51 GB`) | 🏆 **`HIT`** |
 
-- **`EAGLE/MTP-2` Speculative Decoding on «Горыныч 35B-A3B» (`+0 B` KV):** **`70.0–71.2 tok/s`** (`1.17–1.20×` speedup) via `O(1)` Zero-Recompute rollback across all 40 layers.
-- **Live `TTT-Padé` on Frozen 4-Bit `35B-A3B` (`0.39M` FP32 `Butterfly-2 Padé MoE`, `1.90s`):** unseen Russian technical spec PPL **`36.68 → 18.09` (`-50.7%`)**.
+- **«Горыныч 35B-A3B v4» (4 Zero-Drift Architectural Upgrades on M5 Max, `29.23 GB` UMA):** `10,240×` Per-Expert `Padé(3,2)-SwiGLU` + `4× Butterfly-2 Padé MoE` + `30× Residual DeltaProduct-2` (`Rank-2 SO(d)`, 0 extra `S` RAM) + `EAGLE-3 / MTP-2` (`L=10,25,40` fusion):
+  - **Held-Out Val PPL vs Stock `Qwen4-35B-4bit`:** RU **`10.79 → 5.57` (`-48.4%`)**, EN **`13.20 → 9.80` (`-25.7%`)**, Code **`3.71 → 2.46` (`-33.6%`)**;
+  - **Zero-Shot IQ & State Tracking:** **`HellaSwag 58.3% → 65.0%` (`+6.7%`)**, `AVG-4 IQ` `70.42% → 70.83%`, **Multi-Variable State Tracking (`8 vars × 20 ops`) `66.7% → 79.2%` (`+12.5%`, `-39%` NLL)**;
+  - **Live `TTT-Padé` (`1.38s`):** `-52.5%` unseen RU spec PPL (`19.72 → 9.38`) with `0.0000` snapshot rollback; **`EAGLE-3` on `RU-Code`: `62.5 tok/s` (`1.23×`)**; **`128K` RU Wiki NIAH `HIT` (`34.13 GB` peak)**.
+- **`EAGLE/MTP-2` Speculative Decoding on Stock «Горыныч 35B-A3B» (`+0 B` KV):** **`70.0–71.2 tok/s`** (`1.17–1.20×` speedup) via `O(1)` Zero-Recompute rollback across all 40 layers.
 
 ### 2. From-Scratch Post-Transformer Scaling (`45M–128M`, FineWeb-Edu & `enwik8`)
 
@@ -36,13 +39,13 @@ cd omega
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python mlx numpy tiktoken tokenizers pyarrow requests
 
-# 1. Verify all 24 mathematical, Metal VJP, INT8 Flash-BSA, Sparse Padé-MoE, DeltaProduct-2, MTP-2 & Gorynych35B invariants
+# 1. Verify all 25 mathematical, Metal VJP, INT8 Flash-BSA, Sparse Padé-MoE, DeltaProduct-2, MTP-2 & Gorynych35B v4 invariants
 .venv/bin/python tests/test_invariants.py
 
-# 2. Run «Горыныч 35B-A3B» (requires local Qwen4-35B-A3B-4bit weights in ../data/donors/qwen4_35b_4bit)
-.venv/bin/python run_gorynych_35b.py --prompt "Объясни простыми словами, как работает квантовая запутанность." --tokens 160
-.venv/bin/python run_gorynych_35b.py --niah-len 400000 --yarn 2.0 --no-ttt
-.venv/bin/python run_gorynych_35b.py --niah-len 1000000 --yarn 4.0 --no-ttt
+# 2. Run «Горыныч 35B-A3B v4» interactive chat (with live /ttt <text> & /rollback) or 1M RU Wiki NIAH
+.venv/bin/python run_gorynych_35b.py --v4 --chat
+.venv/bin/python run_gorynych_35b.py --v4 --niah-lens 131072
+.venv/bin/python run_gorynych_35b.py --niah-lens 1000000 --yarn-factor 4.0 --skip-demos
 
 # 3. Train & evaluate from-scratch 128M HYDRA-Ω / Горыныч on FineWeb-Edu
 .venv/bin/python fetch_iq_data.py --shards 2
@@ -51,7 +54,7 @@ uv pip install --python .venv/bin/python mlx numpy tiktoken tokenizers pyarrow r
 .venv/bin/python generate.py checkpoints/fineweb_edu/hydra_v6_128m.safetensors --prompt "Black holes are" --tokens 128
 ```
 
-Full GPU benchmark tables (`Showdowns 1–20`) live in [`omega/README.md`](omega/README.md).
+Full GPU benchmark tables (`Showdowns 1–21`) live in [`omega/README.md`](omega/README.md).
 
 ---
 

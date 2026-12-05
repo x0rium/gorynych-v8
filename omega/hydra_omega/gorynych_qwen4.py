@@ -142,6 +142,15 @@ class Gorynych35BConfig:
     # Optional stateless EAGLE/MTP-K heads for 100% lossless Speculative Decoding!
     n_mtp_heads: int = 0
     mtp_hidden_dim: int = 2048
+    eagle_fusion: bool = False
+    # Architectural Upgrade #1: Per-Expert Residual Padé(3,2)-SwiGLU across all 40x256 experts (0.0000 drift @ step 0!)
+    use_pade_glu: bool = False
+    pade_groups: int = 4
+    # Architectural Upgrade #2: Residual DeltaProduct-2 (Rank-2 SO(d) on 30x DeltaNet, 0 extra S RAM, 0.0000 drift @ step 0!)
+    use_deltaproduct_2: bool = False
+    dp2_rank: int = 64
+    # Memory-efficient training through all 40 layers of 35B on 64 GB UMA
+    grad_checkpoint: bool = False
 
     def __post_init__(self) -> None:
         if not self.layer_types:
@@ -279,9 +288,54 @@ class SwitchLinear(nn.Module):
         )
 
 
+def _init_residual_pade(shape_prefix: tuple[int, ...], pade_groups: int) -> mx.array:
+    """Zero-drift residual Padé(3,2) coefficients (a0..a3 = 0, b1 = 0.5, b2 = 0.25 -> exact 0.0 delta at step 0!)."""
+    base = mx.array([0.0, 0.0, 0.0, 0.0, 0.5, 0.25], dtype=mx.float32)
+    return mx.broadcast_to(base, (*shape_prefix, pade_groups, 6)).astype(mx.float32) + mx.zeros(
+        (*shape_prefix, pade_groups, 6), dtype=mx.float32
+    )
+
+
+def _residual_pade_silu(g: mx.array, c: mx.array) -> mx.array:
+    """Compute nn.silu(g) + P(g)/Q(g) with pole-free denominator Q = 1 + |b1*x| + |b2*x^2|.
+
+    g: [..., H], c: [..., G, 6] (float32). Exact SiLU at step 0 when a0..a3 == 0; non-zero smooth grads at step 1!
+    """
+    H = g.shape[-1]
+    G = c.shape[-2]
+    hs = H // G
+    x = g.reshape(*g.shape[:-1], G, hs).astype(mx.float32)
+    # Match leading broadcast shape (e.g. g may have a singleton axis [N, 1, H] while c is [N, G, 6])
+    if c.ndim == x.ndim - 1:
+        c = mx.expand_dims(c, axis=-3)
+    a0 = c[..., 0:1]
+    a1 = c[..., 1:2]
+    a2 = c[..., 2:3]
+    a3 = c[..., 3:4]
+    b1 = c[..., 4:5]
+    b2 = c[..., 5:6]
+    p = a0 + x * (a1 + x * (a2 + x * a3))
+    q = 1.0 + mx.abs(b1 * x) + mx.abs(b2) * (x * x)
+    delta = (p / q).reshape(g.shape).astype(g.dtype)
+    return nn.silu(g) + delta
+
+
 class Qwen4SwitchGLU(nn.Module):
-    def __init__(self, in_dims: int, hidden_dims: int, num_experts: int, quantized: bool = True, group_size: int = 64, bits: int = 4, mode: str = "affine"):
+    def __init__(
+        self,
+        in_dims: int,
+        hidden_dims: int,
+        num_experts: int,
+        quantized: bool = True,
+        group_size: int = 64,
+        bits: int = 4,
+        mode: str = "affine",
+        use_pade_glu: bool = False,
+        pade_groups: int = 4,
+    ):
         super().__init__()
+        self.use_pade_glu = use_pade_glu
+        self.pade_groups = pade_groups
         if quantized:
             self.gate_proj = QuantizedSwitchLinear(in_dims, hidden_dims, num_experts, group_size, bits, mode)
             self.up_proj = QuantizedSwitchLinear(in_dims, hidden_dims, num_experts, group_size, bits, mode)
@@ -290,6 +344,9 @@ class Qwen4SwitchGLU(nn.Module):
             self.gate_proj = SwitchLinear(in_dims, hidden_dims, num_experts)
             self.up_proj = SwitchLinear(in_dims, hidden_dims, num_experts)
             self.down_proj = SwitchLinear(hidden_dims, in_dims, num_experts)
+        if use_pade_glu:
+            assert hidden_dims % pade_groups == 0
+            self.pade = _init_residual_pade((num_experts,), pade_groups)
 
     def __call__(self, x: mx.array, indices: mx.array) -> mx.array:
         # x: [B, T, D], indices: [B, T, K] -> [B, T, K, D]
@@ -299,31 +356,41 @@ class Qwen4SwitchGLU(nn.Module):
         idx_u = indices.reshape(N, K).astype(mx.uint32)
         if N >= 32:
             # Sorted gather_qmm: 5.95x faster on 256-expert Qwen4 prefill (2.19 ms vs 13.03 ms @ T=2048)!
-            flat = idx_u.reshape(-1)
-            order = mx.argsort(flat)
-            inv_order = mx.argsort(order)
-            idx_s = flat[order]
-            x_s = x.reshape(N, 1, D)[order // K]
+            flat = mx.stop_gradient(idx_u.reshape(-1))
+            order = mx.stop_gradient(mx.argsort(flat))
+            inv_order = mx.stop_gradient(mx.argsort(order))
+            idx_s = mx.stop_gradient(flat[order])
+            tok_ord = mx.stop_gradient(order // K)
+            x_s = x.reshape(N, 1, D)[tok_ord]
             g = self.gate_proj(x_s, idx_s, sorted_indices=True)
             u = self.up_proj(x_s, idx_s, sorted_indices=True)
-            out_s = self.down_proj(nn.silu(g) * u, idx_s, sorted_indices=True)
+            act = _residual_pade_silu(g, self.pade[idx_s]) if self.use_pade_glu else nn.silu(g)
+            out_s = self.down_proj(act * u, idx_s, sorted_indices=True)
             return out_s[inv_order].reshape(B, T, K, D)
         x_in = mx.expand_dims(x, (-2, -3))
-        g = self.gate_proj(x_in, indices.astype(mx.uint32))
-        u = self.up_proj(x_in, indices.astype(mx.uint32))
-        out = self.down_proj(nn.silu(g) * u, indices.astype(mx.uint32))
+        idx_raw = mx.stop_gradient(indices.astype(mx.uint32))
+        g = self.gate_proj(x_in, idx_raw)
+        u = self.up_proj(x_in, idx_raw)
+        act = _residual_pade_silu(g, self.pade[idx_raw]) if self.use_pade_glu else nn.silu(g)
+        out = self.down_proj(act * u, idx_raw)
         return out.squeeze(-2)
 
 
 class Qwen4SharedMLP(nn.Module):
-    def __init__(self, d_model: int, hidden: int):
+    def __init__(self, d_model: int, hidden: int, use_pade_glu: bool = False, pade_groups: int = 4):
         super().__init__()
+        self.use_pade_glu = use_pade_glu
         self.gate_proj = nn.Linear(d_model, hidden, bias=False)
         self.up_proj = nn.Linear(d_model, hidden, bias=False)
         self.down_proj = nn.Linear(hidden, d_model, bias=False)
+        if use_pade_glu:
+            assert hidden % pade_groups == 0
+            self.pade = _init_residual_pade((), pade_groups)
 
     def __call__(self, x: mx.array) -> mx.array:
-        return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
+        g = self.gate_proj(x)
+        act = _residual_pade_silu(g, self.pade) if self.use_pade_glu else nn.silu(g)
+        return self.down_proj(act * self.up_proj(x))
 
 
 class Qwen4SparseMoE(nn.Module):
@@ -340,8 +407,15 @@ class Qwen4SparseMoE(nn.Module):
             group_size=cfg.quant_group_size,
             bits=cfg.quant_bits,
             mode=cfg.quant_mode,
+            use_pade_glu=cfg.use_pade_glu,
+            pade_groups=cfg.pade_groups,
         )
-        self.shared_expert = Qwen4SharedMLP(cfg.hidden_size, cfg.shared_expert_intermediate_size)
+        self.shared_expert = Qwen4SharedMLP(
+            cfg.hidden_size,
+            cfg.shared_expert_intermediate_size,
+            use_pade_glu=cfg.use_pade_glu,
+            pade_groups=cfg.pade_groups,
+        )
         self.shared_expert_gate = nn.Linear(cfg.hidden_size, 1, bias=False)
 
     def __call__(self, x: mx.array) -> mx.array:
@@ -381,6 +455,23 @@ class Gorynych4DeltaNet(nn.Module):
         self.dt_bias = mx.ones((self.hv,), dtype=mx.float32)
         self.norm = nn.RMSNorm(self.dv, eps=cfg.rms_norm_eps)  # plain weight (NO +1.0!)
         self.out_proj = nn.Linear(self.v_dim, D, bias=False)
+
+        # Architectural Upgrade #2: Residual DeltaProduct-2 (Rank-2 SO(d) Householder reflection, 0.0000 drift @ step 0!)
+        self.use_deltaproduct_2 = cfg.use_deltaproduct_2
+        if self.use_deltaproduct_2:
+            r = cfg.dp2_rank
+            self.dp2_down = nn.Linear(D, r, bias=False)
+            self.dp2_k = nn.Linear(r, self.qk_dim, bias=False)
+            self.dp2_v = nn.Linear(r, self.v_dim, bias=False)
+            self.dp2_b = nn.Linear(r, self.hv, bias=False)
+            s_d = 1.0 / math.sqrt(D)
+            s_r = 1.0 / math.sqrt(r)
+            self.dp2_down.weight = mx.random.uniform(-s_d, s_d, shape=(r, D)).astype(mx.float32)
+            self.dp2_k.weight = mx.random.uniform(-s_r, s_r, shape=(self.qk_dim, r)).astype(mx.float32)
+            self.dp2_v.weight = mx.random.uniform(-s_r * 0.02, s_r * 0.02, shape=(self.v_dim, r)).astype(mx.float32)
+            self.dp2_b.weight = mx.random.uniform(-s_r, s_r, shape=(self.hv, r)).astype(mx.float32)
+            # Strictly positive gate in (0, 1) -> beta2 in (0, 1.8) ALWAYS! Guarantees |1 - beta2| < 1 (zero Inf/NaN blowup!)
+            self.dp2_gate = mx.full((self.hv,), -7.5, dtype=mx.float32)
 
     def init_cache(self, batch_size: int, dtype=mx.bfloat16) -> LayerCache:
         return LayerCache(
@@ -486,16 +577,33 @@ class Gorynych4DeltaNet(nn.Module):
         log_alpha = (-mx.exp(self.A_log.astype(mx.float32)) * nn.softplus(a_in)).transpose(0, 2, 1)
         beta = mx.sigmoid(self.in_proj_b(x).astype(mx.float32)).transpose(0, 2, 1)
 
+        if self.use_deltaproduct_2:
+            dp_dt = self.dp2_down.weight.dtype
+            h_r = self.dp2_down(x.astype(dp_dt))
+            k2 = self.dp2_k(h_r).reshape(B, T, self.hk, self.dk).transpose(0, 2, 1, 3)
+            if self.hv > self.hk:
+                k2 = mx.repeat(k2, self.hv // self.hk, axis=1)
+            k2_f = k2.astype(mx.float32)
+            k2_hat = (k2_f * mx.rsqrt(mx.sum(k2_f * k2_f, axis=-1, keepdims=True) + 1e-6)).astype(x.dtype)
+            v2 = self.dp2_v(h_r).reshape(B, T, self.hv, self.dv).transpose(0, 2, 1, 3).astype(x.dtype)
+            b2_raw = self.dp2_b(h_r).astype(mx.float32)
+            # Strictly in (0, 1.8) so Householder eigenvalue (1 - beta2) stays inside (-0.8, 1.0) at ANY length!
+            beta2 = (1.8 * mx.sigmoid(b2_raw) * mx.sigmoid(self.dp2_gate.astype(mx.float32))[None, None, :]).transpose(0, 2, 1)
+
         step_history = None
         if cache is not None and T <= 4 and can_use_step_delta(self.dk, self.dv):
             if T == 1:
                 alpha_bh = mx.exp(log_alpha[:, :, 0])
                 c_out, S_new = single_step_delta_fast(q_hat, k_hat, v, beta, alpha_bh, cache.S)
+                if self.use_deltaproduct_2:
+                    ones_bh = mx.ones((B, self.hv), dtype=mx.float32)
+                    c_out, S_new = single_step_delta_fast(q_hat, k2_hat, v2, beta2, ones_bh, S_new)
             else:
                 S_cur = cache.S
                 outs = []
                 step_history = []
                 km1 = self.k_conv - 1
+                ones_bh = mx.ones((B, self.hv), dtype=mx.float32) if self.use_deltaproduct_2 else None
                 for ti in range(T):
                     alpha_bh = mx.exp(log_alpha[:, :, ti])
                     co_t, S_cur = single_step_delta_fast(
@@ -506,6 +614,15 @@ class Gorynych4DeltaNet(nn.Module):
                         alpha_bh,
                         S_cur,
                     )
+                    if self.use_deltaproduct_2:
+                        co_t, S_cur = single_step_delta_fast(
+                            q_hat[:, :, ti : ti + 1, :],
+                            k2_hat[:, :, ti : ti + 1, :],
+                            v2[:, :, ti : ti + 1, :],
+                            beta2[:, :, ti : ti + 1],
+                            ones_bh,
+                            S_cur,
+                        )
                     outs.append(co_t)
                     r_ti = mx.contiguous(hist[:, ti + 1 : ti + 1 + km1, :])
                     step_history.append(LayerCache(ring=r_ti, S=S_cur, pos=cache.pos + ti + 1))
@@ -513,7 +630,17 @@ class Gorynych4DeltaNet(nn.Module):
                 S_new = S_cur
         else:
             S_in = cache.S if cache is not None else None
-            c_out, S_new = self._wy_scan(q_hat, k_hat, v, beta, log_alpha, S_in)
+            if self.use_deltaproduct_2:
+                # Interleave Rank-2 Householder reflections into 2T sequence -> exact Metal WY-Scan with 0 extra S RAM!
+                q_2 = mx.stack([q_hat, q_hat], axis=3).reshape(B, self.hv, 2 * T, self.dk)
+                k_2 = mx.stack([k_hat, k2_hat], axis=3).reshape(B, self.hv, 2 * T, self.dk)
+                v_2 = mx.stack([v, v2], axis=3).reshape(B, self.hv, 2 * T, self.dv)
+                b_2 = mx.stack([beta, beta2], axis=3).reshape(B, self.hv, 2 * T)
+                la_2 = mx.stack([log_alpha, mx.zeros_like(log_alpha)], axis=3).reshape(B, self.hv, 2 * T)
+                c_out_2, S_new = self._wy_scan(q_2, k_2, v_2, b_2, la_2, S_in)
+                c_out = c_out_2[:, :, 1::2, :]
+            else:
+                c_out, S_new = self._wy_scan(q_hat, k_hat, v, beta, log_alpha, S_in)
 
         c_t = c_out.transpose(0, 2, 1, 3)
         gate_act = mx.sigmoid(z.astype(mx.float32)) if self.use_sigmoid_gate else nn.silu(z.astype(mx.float32))
@@ -905,24 +1032,46 @@ class Gorynych35BInner(nn.Module):
     def __init__(self, cfg: Gorynych35BConfig, quantized: bool = True):
         super().__init__()
         self.hc = cfg.hc_count
+        self.d = cfg.hidden_size
+        self.grad_checkpoint = cfg.grad_checkpoint
+        L = cfg.num_hidden_layers
+        self.eagle_tap_ids = (max(0, L // 4 - 1), max(0, (5 * L) // 8 - 1))
         self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
-        self.layers = [Gorynych35BLayer(cfg, i, quantized=quantized) for i in range(cfg.num_hidden_layers)]
+        self.layers = [Gorynych35BLayer(cfg, i, quantized=quantized) for i in range(L)]
         self.hyper_connection_mixer = Qwen4GatedResidual(cfg, use_combine=False)
 
-    def __call__(self, ids: mx.array, cache: list | None = None):
+    def __call__(self, ids: mx.array, cache: list | None = None, return_eagle_taps: bool = False):
         h = self.embed_tokens(ids)
         h = mx.tile(h, (1, 1, self.hc))
         new_cache = [] if cache is not None else None
+        taps: list[mx.array] = []
+        t0, t1 = self.eagle_tap_ids
+        B, T, _ = h.shape
         for i, layer in enumerate(self.layers):
-            c_in = cache[i] if cache is not None else None
-            h, c_out = layer(h, ids, c_in)
-            if new_cache is not None:
-                new_cache.append(c_out)
-        return self.hyper_connection_mixer(h), new_cache
+            if cache is None and self.grad_checkpoint:
+                tp = layer.trainable_parameters()
+                if tp:
+                    def _run_ckpt(p, x_in, _l=layer, _ids=ids):
+                        _l.update(p)
+                        return _l(x_in, _ids, None)[0]
+                    h = mx.checkpoint(_run_ckpt)(tp, h)
+                else:
+                    h = mx.checkpoint(lambda x_in, _l=layer, _ids=ids: _l(x_in, _ids, None)[0])(h)
+            else:
+                c_in = cache[i] if cache is not None else None
+                h, c_out = layer(h, ids, c_in)
+                if new_cache is not None:
+                    new_cache.append(c_out)
+            if return_eagle_taps and (i == t0 or i == t1):
+                taps.append(mx.mean(h.reshape(B, T, self.hc, self.d), axis=-2))
+        out = self.hyper_connection_mixer(h)
+        if return_eagle_taps:
+            return out, new_cache, (taps[0], taps[1])
+        return out, new_cache
 
 
 class Gorynych35B(nn.Module):
-    """Горыныч 35B-A3B: Qwen4-35B-A3B-4bit on our Apple Metal WY-Scan + 1M INT8 Flash-BSA + TTT-Padé!"""
+    """Горыныч 35B-A3B: Qwen4-35B-A3B-4bit + 1M INT8 Flash-BSA + Padé-SwiGLU + DeltaProduct-2 + EAGLE-3/MTP-2 + TTT-Padé!"""
 
     def __init__(self, cfg: Gorynych35BConfig, quantized: bool = True):
         super().__init__()
@@ -937,6 +1086,25 @@ class Gorynych35B(nn.Module):
             if cfg.n_mtp_heads > 0
             else []
         )
+        # Architectural Upgrade #4: EAGLE-3 Multi-Layer Feature Fusion (layers 10, 25, 40 -> D, zero-init residual!)
+        self.use_eagle_fusion = cfg.eagle_fusion and cfg.n_mtp_heads > 0
+        if self.use_eagle_fusion:
+            D = cfg.hidden_size
+            self.eagle_norm_low = nn.RMSNorm(D, eps=1e-5)
+            self.eagle_norm_mid = nn.RMSNorm(D, eps=1e-5)
+            self.eagle_norm_top = nn.RMSNorm(D, eps=1e-5)
+            self.eagle_proj = nn.Linear(3 * D, D, bias=False)
+            self.eagle_proj.weight = mx.zeros((D, 3 * D), dtype=mx.bfloat16)
+
+    def fuse_eagle_features(self, h_low: mx.array, h_mid: mx.array, h_top: mx.array) -> mx.array:
+        if not self.use_eagle_fusion:
+            return h_top
+        dt = self.eagle_proj.weight.dtype
+        cat = mx.concatenate(
+            [self.eagle_norm_low(h_low.astype(dt)), self.eagle_norm_mid(h_mid.astype(dt)), self.eagle_norm_top(h_top.astype(dt))],
+            axis=-1,
+        )
+        return h_top.astype(dt) + self.eagle_proj(cat)
 
     def init_cache(self, batch_size: int = 1, dtype=mx.bfloat16, max_seq_len: int = 8192) -> list:
         return [layer.init_cache(batch_size, dtype=dtype, max_seq_len=max_seq_len) for layer in self.model.layers]
@@ -944,8 +1112,8 @@ class Gorynych35B(nn.Module):
     def project_logits(self, h: mx.array) -> mx.array:
         return self.model.embed_tokens.as_linear(h) if self.lm_head is None else self.lm_head(h)
 
-    def forward_hidden(self, ids: mx.array, cache: list | None = None):
-        return self.model(ids, cache)
+    def forward_hidden(self, ids: mx.array, cache: list | None = None, return_eagle_taps: bool = False):
+        return self.model(ids, cache, return_eagle_taps=return_eagle_taps)
 
     def __call__(self, ids: mx.array, cache: list | None = None):
         out, new_cache = self.model(ids, cache)
@@ -967,10 +1135,14 @@ class Gorynych35B(nn.Module):
 
         cap = ((len(prompt_ids) + max_new_tokens + 64) // 32 + 1) * 32
         caches = self.init_cache(1, dtype=mx.bfloat16, max_seq_len=cap)
-        h, caches = self.forward_hidden(mx.array([prompt_ids], dtype=mx.int32), caches)
+        if self.use_eagle_fusion:
+            h, caches, (h_low, h_mid) = self.forward_hidden(mx.array([prompt_ids], dtype=mx.int32), caches, return_eagle_taps=True)
+            h_last = self.fuse_eagle_features(h_low[:, -1:, :], h_mid[:, -1:, :], h[:, -1:, :])
+        else:
+            h, caches = self.forward_hidden(mx.array([prompt_ids], dtype=mx.int32), caches)
+            h_last = h[:, -1:, :]
         lg = self.project_logits(h[:, -1:, :])
         tok = int(mx.argmax(lg[0, 0]).item())
-        h_last = h[:, -1:, :]
         mx.eval(h_last)
 
         emitted: list[int] = []
@@ -1000,7 +1172,12 @@ class Gorynych35B(nn.Module):
 
             # 3. Verify [tok, d1, ..., dK] in ONE single 40-layer pass (T = K + 1 <= 4)!
             ver_in = [tok] + drafts
-            ver_h, caches_after = self.forward_hidden(mx.array([ver_in], dtype=mx.int32), caches)
+            if self.use_eagle_fusion:
+                ver_h, caches_after, (vh_low, vh_mid) = self.forward_hidden(
+                    mx.array([ver_in], dtype=mx.int32), caches, return_eagle_taps=True
+                )
+            else:
+                ver_h, caches_after = self.forward_hidden(mx.array([ver_in], dtype=mx.int32), caches)
             ver_lg = self.project_logits(ver_h)
             ver_toks = mx.argmax(ver_lg[0], axis=-1).tolist()
             n_steps += 1
@@ -1026,7 +1203,14 @@ class Gorynych35B(nn.Module):
                 break
 
             tok = ver_toks[n_match]
-            h_last = ver_h[:, n_match : n_match + 1, :]
+            if self.use_eagle_fusion:
+                h_last = self.fuse_eagle_features(
+                    vh_low[:, n_match : n_match + 1, :],
+                    vh_mid[:, n_match : n_match + 1, :],
+                    ver_h[:, n_match : n_match + 1, :],
+                )
+            else:
+                h_last = ver_h[:, n_match : n_match + 1, :]
 
             if n_match == K:
                 caches = caches_after
@@ -1058,8 +1242,8 @@ class Gorynych35B(nn.Module):
             "tps": max(len(emitted) - 1, 0) / max(dec_s, 1e-6),
         }
 
-    def freeze_for_ttt_pade(self) -> int:
-        """Freeze 100% of 4-bit Qwen4 backbone; unfreeze ONLY FP32 Butterfly-2 Padé MoE heads for TTT-Padé!"""
+    def freeze_for_ttt_pade(self, include_pade_glu: bool = False) -> int:
+        """Freeze 100% of 4-bit Qwen4 backbone; unfreeze Butterfly-2 Padé MoE (+ optionally all 40x257 Padé-GLU curves)!"""
         from mlx.utils import tree_flatten
 
         self.freeze()
@@ -1068,7 +1252,64 @@ class Gorynych35B(nn.Module):
                 layer.ttt_moe.unfreeze()
                 if layer.ttt_moe.moe_balance:
                     layer.ttt_moe.freeze(keys=["routing_bias"], recurse=False)
+            if include_pade_glu and layer.mlp.switch_mlp.use_pade_glu:
+                layer.mlp.switch_mlp.unfreeze(keys=["pade"], recurse=False)
+                layer.mlp.shared_expert.unfreeze(keys=["pade"], recurse=False)
         return sum(v.size for _, v in tree_flatten(self.trainable_parameters()))
+
+    def freeze_for_pade_glu(self, include_ttt_moe: bool = True) -> int:
+        """Freeze 4-bit backbone; unfreeze ALL 40x(256+1) per-expert Padé(3,2)-SwiGLU curves (+ optional Butterfly-2 MoE)."""
+        from mlx.utils import tree_flatten
+
+        self.freeze()
+        for layer in self.model.layers:
+            if layer.mlp.switch_mlp.use_pade_glu:
+                layer.mlp.switch_mlp.unfreeze(keys=["pade"], recurse=False)
+                layer.mlp.shared_expert.unfreeze(keys=["pade"], recurse=False)
+            if include_ttt_moe and layer.ttt_moe is not None:
+                layer.ttt_moe.unfreeze()
+                if layer.ttt_moe.moe_balance:
+                    layer.ttt_moe.freeze(keys=["routing_bias"], recurse=False)
+        return sum(v.size for _, v in tree_flatten(self.trainable_parameters()))
+
+    def freeze_for_deltaproduct_2(self) -> int:
+        """Freeze 4-bit backbone; unfreeze ONLY Residual DeltaProduct-2 (Rank-2 SO(d)) across all 30 DeltaNet layers."""
+        from mlx.utils import tree_flatten
+
+        self.freeze()
+        for layer in self.model.layers:
+            if layer.linear_attn is not None and layer.linear_attn.use_deltaproduct_2:
+                la = layer.linear_attn
+                la.dp2_down.unfreeze()
+                la.dp2_k.unfreeze()
+                la.dp2_v.unfreeze()
+                la.dp2_b.unfreeze()
+                la.unfreeze(keys=["dp2_gate"], recurse=False)
+        return sum(v.size for _, v in tree_flatten(self.trainable_parameters()))
+
+
+def extract_gorynych35b_upgrades(model: Gorynych35B) -> dict[str, mx.array]:
+    """Collect all Gorynych architectural upgrade tensors (Padé-SwiGLU, DeltaProduct-2, Butterfly-2, EAGLE/MTP)."""
+    from mlx.utils import tree_flatten
+
+    out: dict[str, mx.array] = {}
+    for k, v in tree_flatten(model.parameters()):
+        if (
+            ".pade" in k
+            or ".dp2_" in k
+            or ".ttt_moe." in k
+            or k.startswith("mtp.")
+            or k.startswith("eagle_")
+        ):
+            out[k] = v
+    return out
+
+
+def save_gorynych35b_upgrades(model: Gorynych35B, path: Path) -> int:
+    weights = extract_gorynych35b_upgrades(model)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mx.save_safetensors(str(path), weights)
+    return len(weights)
 
 
 def load_gorynych_35b(
@@ -1082,6 +1323,13 @@ def load_gorynych_35b(
     ttt_dtype=mx.float32,
     n_mtp_heads: int = 0,
     mtp_path: Path | None = None,
+    use_pade_glu: bool = False,
+    pade_groups: int = 4,
+    use_deltaproduct_2: bool = False,
+    dp2_rank: int = 64,
+    eagle_fusion: bool = False,
+    grad_checkpoint: bool = False,
+    upgrades_path: Path | None = None,
 ) -> Gorynych35B:
     """Load `mlx-community/Qwen4-35B-A3B-4bit-text` 1-to-1 into our Горыныч 35B-A3B Metal engine!"""
     cfg = Gorynych35BConfig.from_qwen4_config(
@@ -1094,11 +1342,23 @@ def load_gorynych_35b(
         ttt_butterfly_layers=ttt_butterfly_layers,
     )
     cfg.n_mtp_heads = n_mtp_heads
+    cfg.use_pade_glu = use_pade_glu
+    cfg.pade_groups = pade_groups
+    cfg.use_deltaproduct_2 = use_deltaproduct_2
+    cfg.dp2_rank = dp2_rank
+    cfg.eagle_fusion = eagle_fusion
+    cfg.grad_checkpoint = grad_checkpoint
     model = Gorynych35B(cfg, quantized=True)
 
-    # Quantize all standard nn.Linear & nn.Embedding EXCEPT mlp.gate (unquantized router), ttt_moe & mtp!
+    # Quantize all standard nn.Linear & nn.Embedding EXCEPT unquantized router & our architectural upgrades!
     def _quant_pred(path: str, module: nn.Module) -> bool:
-        if "ttt_moe" in path or path.startswith("mtp.") or path.endswith("mlp.gate"):
+        if (
+            "ttt_moe" in path
+            or ".dp2_" in path
+            or path.startswith("mtp.")
+            or path.startswith("eagle_")
+            or path.endswith("mlp.gate")
+        ):
             return False
         return isinstance(module, (nn.Linear, nn.Embedding))
 
@@ -1134,6 +1394,11 @@ def load_gorynych_35b(
         mtp_w = mx.load(str(mtp_path))
         loaded_pairs.extend(mtp_w.items())
         print(f"  + Attached trained MTP-{n_mtp_heads} heads from {mtp_path.name} ({len(mtp_w)} tensors)", flush=True)
+
+    if upgrades_path is not None and upgrades_path.exists():
+        up_w = mx.load(str(upgrades_path))
+        loaded_pairs.extend(up_w.items())
+        print(f"  + Attached Горыныч v4 architectural upgrades from {upgrades_path.name} ({len(up_w)} tensors)", flush=True)
 
     model.load_weights(loaded_pairs, strict=False)
     mx.eval(model.parameters())

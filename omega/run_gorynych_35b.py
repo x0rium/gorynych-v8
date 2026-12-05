@@ -22,7 +22,12 @@ import numpy as np
 from tokenizers import Tokenizer
 
 from hydra_omega.bsa_kernels import PagedINT8BSACache
-from hydra_omega.gorynych_qwen4 import Gorynych35B, Qwen4PLECache, load_gorynych_35b
+from hydra_omega.gorynych_qwen4 import (
+    Gorynych35B,
+    Qwen4PLECache,
+    extract_gorynych35b_upgrades,
+    load_gorynych_35b,
+)
 
 
 def _eval_caches(caches: list) -> None:
@@ -217,26 +222,41 @@ def main() -> None:
     p.add_argument("--eval-ttt", action="store_true")
     p.add_argument("--skip-demos", action="store_true")
     p.add_argument("--mtp-path", type=Path, default=None, help="Optional trained MTP-2 heads for Speculative Decoding")
-    p.add_argument("--chat", action="store_true", help="Interactive Russian/English chat mode")
+    p.add_argument("--v4", action="store_true", help="Enable Горыныч 35B-A3B v4 (10,240x Padé-SwiGLU + DeltaProduct-2 + 4x Butterfly-2 + EAGLE-3/MTP-2)")
+    p.add_argument("--upgrades", type=Path, default=None, help="Optional safetensors path for v4 architectural upgrades")
+    p.add_argument("--spec", action="store_true", help="Use EAGLE-3/MTP-2 Speculative Decoding in chat mode")
+    p.add_argument("--chat", action="store_true", help="Interactive Russian/English chat mode (supports /ttt <text> and /rollback)")
     args = p.parse_args()
 
     t0 = time.perf_counter()
     tok = Tokenizer.from_file(str(args.donor / "tokenizer.json"))
-    use_mtp = args.mtp_path is not None and args.mtp_path.exists()
+    default_v4 = args.donor / "gorynych_35b_v4_upgrades.safetensors"
+    upgrades_path = args.upgrades if args.upgrades is not None else (default_v4 if args.v4 and default_v4.exists() else None)
+    use_mtp = args.v4 or (args.mtp_path is not None and args.mtp_path.exists())
+    ttt_layers = max(args.ttt_layers, 4 if args.v4 else 0)
     model = load_gorynych_35b(
         args.donor,
         bsa_int8_paged=True,
         bsa_top_blocks=args.bsa_top_blocks,
         bsa_window=args.bsa_window,
         rope_yarn_factor=args.yarn_factor,
-        ttt_butterfly_layers=args.ttt_layers,
+        ttt_butterfly_layers=ttt_layers,
         n_mtp_heads=2 if use_mtp else 0,
-        mtp_path=args.mtp_path if use_mtp else None,
+        mtp_path=args.mtp_path if (args.mtp_path is not None and args.mtp_path.exists()) else None,
+        use_pade_glu=args.v4,
+        pade_groups=4,
+        use_deltaproduct_2=args.v4,
+        dp2_rank=64,
+        eagle_fusion=args.v4,
+        upgrades_path=upgrades_path,
     )
     print(f"Ready in {time.perf_counter()-t0:.1f}s | Active UMA: {mx.get_active_memory()/1024**3:.2f} GB\n", flush=True)
 
     if args.chat:
-        print("Горыныч 35B-A3B готов! Введи вопрос (Ctrl+C для выхода):")
+        eos_ids = {i for s in ("<|endoftext|>", "<|im_end|>") if (i := tok.token_to_id(s)) is not None}
+        ttt_snap = {k: mx.array(v) for k, v in extract_gorynych35b_upgrades(model).items()} if ttt_layers > 0 else None
+        ver = "v4 (Padé-SwiGLU + DeltaProduct-2 + EAGLE-3 + 1M Flash-BSA)" if args.v4 else "35B-A3B"
+        print(f"Горыныч {ver} готов! Команды: /ttt <текст> (адаптация весов за ~1.4с), /rollback, Ctrl+C выход.")
         while True:
             try:
                 user_msg = input("\nВы: ").strip()
@@ -244,9 +264,38 @@ def main() -> None:
                 break
             if not user_msg:
                 continue
+            if user_msg.startswith("/ttt ") and ttt_layers > 0:
+                doc = user_msg[5:].strip()
+                ids = tok.encode(doc).ids
+                if len(ids) < 8:
+                    print("  [TTT] Нужен текст подлиннее (>= 8 токенов).")
+                    continue
+                n_p = model.freeze_for_ttt_pade(include_pade_glu=False)
+                x_c = mx.array([ids[:-1]], dtype=mx.int32)
+                y_c = mx.array([ids[1:]], dtype=mx.int32)
+                vg = nn.value_and_grad(model, lambda m: nn.losses.cross_entropy(m(x_c, None)[0].astype(mx.float32), y_c, reduction="mean"))
+                opt = optim.AdamW(learning_rate=1.2e-2, weight_decay=0.0)
+                t_a = time.perf_counter()
+                for _ in range(8):
+                    l, g = vg(model)
+                    opt.update(model, g)
+                    mx.eval(l, model.trainable_parameters(), opt.state)
+                print(f"  [TTT-Padé] Адаптировано {n_p:,} весов за {time.perf_counter() - t_a:.2f}s (loss={float(l.item()):.3f}). Используй /rollback для сброса.")
+                continue
+            if user_msg == "/rollback" and ttt_snap is not None:
+                model.load_weights(list(ttt_snap.items()), strict=False)
+                mx.eval(model.parameters())
+                print("  [TTT-Padé] Веса откачены к базовому состоянию (0.0000 drift).")
+                continue
             print("Горыныч: ", end="", flush=True)
-            _, pre, dec = generate(model, tok, format_chat(user_msg), max_new=512, stream=True)
-            print(f"  [{pre:.0f} prefill / {dec:.1f} tok/s decode]")
+            if args.spec and len(model.mtp) > 0:
+                p_ids = tok.encode(format_chat(user_msg)).ids
+                out_ids, st = model.speculative_generate(p_ids, max_new_tokens=512, draft_k=1, eos_ids=eos_ids)
+                print(tok.decode(out_ids))
+                print(f"  [EAGLE-3 K=1: {st['tps']:.1f} tok/s | accept={st['mean_accept']:.2f}]")
+            else:
+                _, pre, dec = generate(model, tok, format_chat(user_msg), max_new=512, stream=True)
+                print(f"  [{pre:.0f} prefill / {dec:.1f} tok/s decode]")
         return
 
     if not args.skip_demos:

@@ -12,7 +12,13 @@ from .gorynych_qwen import (
     save_gorynych_adapters,
     save_gorynych_checkpoint,
 )
-from .gorynych_qwen4 import Gorynych35B, Gorynych35BConfig, load_gorynych_35b
+from .gorynych_qwen4 import (
+    Gorynych35B,
+    Gorynych35BConfig,
+    extract_gorynych35b_upgrades,
+    load_gorynych_35b,
+    save_gorynych35b_upgrades,
+)
 from .llama_baseline import LlamaBaseline, LlamaConfig
 from .memory import HouseholderPadeMemory, LayerCache, SWACache, SlidingWindowAttention
 from .model import Gorynych, GorynychBlock, HydraOmega, HydraOmegaBlock

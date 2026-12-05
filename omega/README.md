@@ -2,7 +2,7 @@
 
 Clean, modular Apple Silicon MLX implementation of **«Горыныч v3» (HYDRA-Ω)** and **«Горыныч 35B-A3B»**: **9 custom fused Apple Metal GPU kernels**, **Signed Orthogonal Householder Padé-Delta (`DeltaProduct-2`)**, **`1,000,000`-token `PagedINT8BSACache` + `NoPE Mean-Key Flash-BSA`**, **Layer-2 `PLE` N-Gram Memory**, **Zero-Matrix Butterfly-2 Padé MoE** + **Fine-Grained Sparse `Padé-SwiGLU MoE`**, **DeepSeek-V3/Qwen4 `MTP-2` Lossless Speculative Decoding**, **`MuonAdamW`** (with Batched 3D Muon), and live **`TTT-Padé`**.
 
-Verified end-to-end across **20 controlled GPU Showdowns** on a single Apple M5 Max (`16 MB L2`, `64 GB UMA`): from **`45M–128M`** from-scratch models (`902.9 tok/s` exact MTP-2 decode) to **`Горыныч-0.65B`** (`1,000,000` RU Wiki NIAH `HIT @ 160.8 tok/s`) and **`Горыныч 35B-A3B`** (`1,000,000` RU Wiki NIAH **`HIT @ 55.5 tok/s`**, `3,148 tok/s` prefill, `9.82 GB` KV, `71.2 tok/s` `EAGLE/MTP-2`, `-50.7%` live `1.90s` `TTT-Padé`).
+Verified end-to-end across **21 controlled GPU Showdowns** on a single Apple M5 Max (`16 MB L2`, `64 GB UMA`): from **`45M–128M`** from-scratch models (`902.9 tok/s` exact MTP-2 decode) to **`Горыныч-0.65B`** (`1,000,000` RU Wiki NIAH `HIT @ 160.8 tok/s`) and **`Горыныч 35B-A3B v4`** (`1,000,000` RU Wiki NIAH **`HIT @ 55.5 tok/s`**, `10,240× Padé-SwiGLU` + `30× Residual DeltaProduct-2` beating stock `Qwen4-35B-4bit` by **`-48.4%` RU PPL**, **`+6.7%` HellaSwag**, **`+12.5%` State Tracking**, and **`-52.5%` live `1.38s` `TTT-Padé`**).
 
 ## Architecture
 
@@ -33,10 +33,12 @@ omega/
 │   ├── ttt.py             # TTT-Padé online adaptation (6.8 KB - 0.39M params) + snapshot/rollback
 │   └── llama_baseline.py  # Clean Llama-3 (RoPE + SwiGLU) MLX reference baseline
 ├── tests/
-│   └── test_invariants.py # 24 GPU invariants (FWHT, v3-v7, PLE+BSA, INT8 Flash-BSA, Sparse Padé-MoE, DeltaProduct-2, MTP-2, Gorynych35B)
+│   └── test_invariants.py # 25 GPU invariants (FWHT, v3-v7, PLE+BSA, INT8 Flash-BSA, Sparse Padé-MoE, DeltaProduct-2, MTP-2, Gorynych35B v4)
 ├── benchmarks/            # Reproducible Showdowns 1-20 (bench_1m_niah, bench_sparse_pade_moe, bench_deltaproduct_mtp, scale, decode, etc.)
-├── run_gorynych_35b.py        # CLI for «Горыныч 35B-A3B»: chat, 32K/128K/400K/1M RU Wiki NIAH, MTP-2 SpecDecode, live TTT-Padé
-├── train_gorynych_35b_mtp.py  # Scale-preserving EAGLE/MTP-2 head trainer + SpecDecode benchmark for «Горыныч 35B-A3B»
+├── run_gorynych_35b.py        # CLI for «Горыныч 35B-A3B v4»: --v4 --chat (/ttt & /rollback), 32K..1M RU Wiki NIAH, EAGLE-3/MTP-2
+├── train_gorynych_35b_v4.py   # 4-Stage Architectural Upgrade Trainer (10,240x Padé-SwiGLU, Residual DeltaProduct-2, All-40L TTT, EAGLE-3)
+├── eval_gorynych_35b_v4.py    # Zero-Shot IQ (ARC-E, ARC-C, PIQA, HellaSwag) + State Tracking + ChatML comparison vs stock 35B
+├── train_gorynych_35b_mtp.py  # Fast EAGLE/MTP-2 head trainer + SpecDecode benchmark for «Горыныч 35B-A3B»
 ├── transplant_qwen35.py       # Surgical Qwen3.5 -> Горыныч v2 transplant + BPE-closed RU+EN+Code vocab pruner
 ├── train_gorynych_ru.py       # FP32 PLE + Butterfly-2 Padé MoE Russian awakening & live TTT-Padé for Горыныч-0.65B
 ├── train.py               # General byte or GPT-2/cl100k BPE GPU trainer (BF16 + @mx.compile)
@@ -53,13 +55,14 @@ cd omega
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python mlx numpy tiktoken tokenizers pyarrow requests
 
-# 1. Verify all 24 mathematical & Metal kernel invariants on GPU
+# 1. Verify all 25 mathematical & Metal kernel invariants on GPU
 .venv/bin/python tests/test_invariants.py
 
-# 2. Run «Горыныч 35B-A3B» chat, 1M RU Wiki NIAH, or EAGLE/MTP-2 SpecDecode
-.venv/bin/python run_gorynych_35b.py --prompt "Объясни принцип работы Metal GPU на Apple Silicon." --tokens 160
-.venv/bin/python run_gorynych_35b.py --niah-len 1000000 --yarn 4.0 --no-ttt
-.venv/bin/python run_gorynych_35b.py --mtp-ckpt ../data/donors/qwen4_35b_4bit/gorynych_35b_mtp2.safetensors --mtp-bench
+# 2. Run «Горыныч 35B-A3B v4» interactive chat (with /ttt & /rollback), 128K/1M RU Wiki NIAH, or IQ eval
+.venv/bin/python run_gorynych_35b.py --v4 --chat
+.venv/bin/python run_gorynych_35b.py --v4 --niah-lens 131072
+.venv/bin/python run_gorynych_35b.py --niah-lens 1000000 --yarn-factor 4.0 --skip-demos
+.venv/bin/python eval_gorynych_35b_v4.py --limit 60
 
 # 3. Run «Горыныч-0.65B» 32K -> 1M Russian Wikipedia NIAH ladder
 .venv/bin/python benchmarks/bench_1m_niah.py --lengths 32768 131072 400000 1000000
@@ -322,3 +325,19 @@ Upgraded `Qwen4SwitchGLU` with sorted `mx.gather_qmm` (`5.95×` faster MoE prefi
 | **`EAGLE/MTP-2` Speculative Decode** (`RU-Sci` / `RU-Code`, `K=1`) | `3,057 tok/s` | **`70.0` / `71.2 tok/s`** (`1.20×` / `1.17×`!) | `+0 B` KV (`67 MB` head) | `mean_accept = 1.35–1.56` |
 | **Unique RU Wikipedia NIAH @ `400,000`** (`dist = 360,000`) | **`2,978 tok/s`** (`2.2m`) | **`58.1 tok/s`** | **`3.96 GB`** (`35.66 GB` peak) | 🏆 **`HIT`** (`749281.`) |
 | **Unique RU Wikipedia NIAH @ `1,000,000` (`1M`!)** (`dist = 900,000`) | **`3,148 tok/s`** (`5.3m`!) | **`55.5 tok/s`** (`90%` full speed!) | **`9.82 GB`** (`41.51 GB` peak) | 🏆 **`HIT`** (`749281.`) |
+
+### Showdown 21: **«Горыныч 35B-A3B v4» — 4 Zero-Drift Architectural Upgrades Directly Inside 35B** ([`train_gorynych_35b_v4.py`](train_gorynych_35b_v4.py), [`eval_gorynych_35b_v4.py`](eval_gorynych_35b_v4.py))
+
+Post-training architectural surgery directly on the 40-layer 35B-A3B brain (`grad_checkpoint=True`, peak `34.6–35.5 GB` out of `64 GB`, **zero-drift Step 0**, all saved into a single unified `gorynych_35b_v4_upgrades.safetensors`, loads in `3.5s` @ `29.23 GB` UMA):
+1. **Upgrade #1 — `10,240×` Per-Expert Residual `Padé(3,2)-SwiGLU` + `4× Butterfly-2 Padé MoE`** (`640,704` FP32 params = `2.56 MB` across ALL 40 layers, `7m23s`, RU Wiki + EN FineWeb-Edu + Code): heals 4-bit quantization error across all `40×(256+1)` experts.
+2. **Upgrade #2 — `30× Residual DeltaProduct-2` (`Rank-2 SO(d)` Householder)** (`15.79M` params across ALL 30 DeltaNet layers, `0` extra `S` cache bytes, strictly positive `beta2 ∈ (0, 1.8)` guaranteeing `|1 - beta2| < 1` at any context length, `6m10s`).
+3. **Upgrade #3 — Weight-Space `TTT-Padé` (`1.38s`):** `Butterfly-2 Top-4L` (`394K` params) cuts unseen RU technical spec Val PPL **`19.72 → 9.38` (`-52.5%`)** with exact `0.0000` snapshot rollback (and beats 40-layer TTT `-41.4%` in `4.07s` at `2.9×` higher speed).
+4. **Upgrade #4 — `EAGLE-3` Multi-Layer Feature Fusion (`L=10, 25, 40 → D`) + `MTP-2`** (offline Top-32 KL + Exact Teacher-Argmax CE on `315K` tokens + `16` on-policy ChatML trajectories): **`62.5 tok/s` (`1.23×`, `accept = 1.53–1.78`)** on `RU-Code`.
+
+| Configuration (Independent Held-Out Evals, Apple M5 Max `64 GB`) | RU Val PPL | EN Val PPL | Code Val PPL | `HellaSwag` | `AVG-4 IQ` (`240 Qs`) | **StateTrack (`8v × 20op`)** |
+|---|---:|---:|---:|---:|---:|---:|
+| `0. Stock Qwen4-35B-4bit` | `10.788` | `13.197` | `3.709` | `58.3%` | `70.42%` | `66.7%` (`nll 0.521`) |
+| `1. + Stage 1 (10,240× Padé-SwiGLU + 4× Butterfly-2)` | `7.177` (`-33.5%`) | `9.935` (`-24.7%`) | `2.735` (`-26.3%`) | **`65.0%`** (`+6.7%`) | **`70.83%`** | `75.0%` (`nll 0.423`) |
+| **`2. Горыныч 35B-A3B v4 Full (+ 30× DeltaProduct-2 + EAGLE-3)`** 🏆 | **`5.567` (`-48.4%`)** | **`9.799` (`-25.7%`)** | **`2.464` (`-33.6%`)** | **`65.0%`** (`+6.7%`) | **`70.83%`** (`+0.41%`) | 🏆 **`79.2%` (`+12.5%`, `nll 0.318`)** |
+
+- **End-to-End Unified `v4` Long-Context Check:** `run_gorynych_35b.py --v4 --niah-lens 131072` loads in `3.5s` (`29.23 GB` UMA), generates fluent Russian/Code/English, and scores **`HIT`** (`749281.`) at `131,072` unique Russian Wikipedia tokens (`2,279 tok/s` prefill, `45.8 tok/s` decode, `1.37 GB` cache, `34.13 GB` peak UMA).

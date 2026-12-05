@@ -301,6 +301,9 @@ def main():
     # Showdowns 19-20: Synthetic Gorynych 35B-A3B (DeltaNet + INT8 Flash-BSA + PLE + 4-Stream HC + Sorted MoE + MTP-2 + TTT-Padé)
     test_gorynych_35b_synthetic()
 
+    # Architectural Upgrades #1-#4 on Gorynych 35B-A3B (Padé-SwiGLU + Residual DeltaProduct-2 + EAGLE-3 + GradCheckpointing)
+    test_gorynych_35b_v4_upgrades()
+
     print("\nALL MATHEMATICAL INVARIANTS PASSED!")
 
 
@@ -515,6 +518,107 @@ def test_gorynych_35b_synthetic():
     print(
         f"[TEST] Showdowns 19-20 Gorynych35B  | Causal={causal_leak:.2e} | Pre==Dec={dec_mean:.2e} "
         f"| INT8-BSA+MTP exact=True (acc={spec_st['mean_accept']:.2f}) | TTT-Padé grad=OK"
+    )
+
+
+def test_gorynych_35b_v4_upgrades():
+    mx.random.seed(2026)
+    base_kw = dict(
+        vocab_size=256, hidden_size=256, num_hidden_layers=4, full_attention_interval=4,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=128, partial_rotary_factor=0.25,
+        linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=64, linear_value_head_dim=64,
+        num_experts=8, num_experts_per_tok=2, moe_intermediate_size=64, shared_expert_intermediate_size=64,
+        hc_count=4, hc_lowrank=64, ngram_size=3, heads_per_ngram=4, ngram_vocab_size_base=2000,
+        ple_embed_dim=256, ple_layer_ids=[2], ple_conv_kernel_size=4,
+        bsa_int8_paged=False, bsa_window=64, bsa_block_size=8, bsa_top_blocks=2,
+        ttt_butterfly_layers=1, ttt_n_experts=8, ttt_top_k=2, n_mtp_heads=2, mtp_hidden_dim=256,
+    )
+    m_base = Gorynych35B(Gorynych35BConfig(**base_kw), quantized=False)
+    for layer in m_base.model.layers:
+        sw = layer.mlp.switch_mlp
+        sw.gate_proj.weight = mx.random.normal(sw.gate_proj.weight.shape).astype(mx.bfloat16) * 0.05
+        sw.up_proj.weight = mx.random.normal(sw.up_proj.weight.shape).astype(mx.bfloat16) * 0.05
+        sw.down_proj.weight = mx.random.normal(sw.down_proj.weight.shape).astype(mx.bfloat16) * 0.05
+    mx.eval(m_base.parameters())
+
+    m_v4 = Gorynych35B(
+        Gorynych35BConfig(**base_kw, use_pade_glu=True, pade_groups=4, use_deltaproduct_2=True, dp2_rank=32, eagle_fusion=True, grad_checkpoint=True),
+        quantized=False,
+    )
+    # Copy exact base weights into v4 (zero-drift architectural upgrades!)
+    m_v4.load_weights(list(tree_flatten(m_base.parameters())), strict=False)
+    mx.eval(m_v4.parameters())
+
+    tokens = mx.random.randint(0, 256, shape=(1, 64), dtype=mx.int32)
+    lg_b, _ = m_base(tokens)
+    lg_v4, _ = m_v4(tokens)
+    mx.eval(lg_b, lg_v4)
+    step0_drift = float(mx.max(mx.abs(lg_b.astype(mx.float32) - lg_v4.astype(mx.float32))).item())
+    assert step0_drift < 1e-3, f"Step-0 upgrade drift too high: {step0_drift}"
+
+    # 1. Padé-SwiGLU gradients through ALL 4 layers WITH grad_checkpoint=True!
+    n_pade_p = m_v4.freeze_for_pade_glu(include_ttt_moe=False)
+    l_p, g_p = nn.value_and_grad(
+        m_v4, lambda m, x: mx.mean(nn.losses.cross_entropy(m(x[:, :-1])[0].astype(mx.float32), x[:, 1:]))
+    )(m_v4, tokens)
+    mx.eval(l_p, g_p)
+    flat_gp = tree_flatten(g_p)
+    pade_nz = sum(1 for k, g in flat_gp if ".pade" in k and float(mx.max(mx.abs(g)).item()) > 0.0)
+    assert pade_nz == 8, f"Expected all 8 Padé tensors (4 switch + 4 shared) to have non-zero grad, got {pade_nz}"
+
+    # 2. Residual DeltaProduct-2: activate gate != 0 -> verify Causality, WY-Scan(2T) == 2x StepDelta, & Grads!
+    for layer in m_v4.model.layers:
+        if layer.linear_attn is not None:
+            layer.linear_attn.dp2_gate = mx.full((layer.linear_attn.hv,), 0.4, dtype=mx.float32)
+        layer.mlp.switch_mlp.pade = layer.mlp.switch_mlp.pade + mx.array([0.0, 0.05, 0.0, 0.0, 0.0, 0.0], dtype=mx.float32)
+    mx.eval(m_v4.parameters())
+
+    m_v4.model.grad_checkpoint = False
+    lg_full, _ = m_v4(tokens)
+    p_full = mx.softmax(lg_full.astype(mx.float32), axis=-1)
+    half = 32
+    pert = mx.concatenate([tokens[:, :half], (tokens[:, half : half + 1] + 9) % 256, tokens[:, half + 1 :]], axis=1)
+    lg_pert, _ = m_v4(pert)
+    causal_leak = float(mx.max(mx.abs(mx.softmax(lg_pert.astype(mx.float32), axis=-1)[:, :half, :] - p_full[:, :half, :])).item())
+    assert causal_leak < 1e-5, f"DeltaProduct-2 + Padé causality leak: {causal_leak}"
+
+    cache = m_v4.init_cache(batch_size=1, dtype=mx.bfloat16, max_seq_len=96)
+    step_p = []
+    for t in range(64):
+        lt, cache = m_v4(tokens[:, t : t + 1], cache)
+        step_p.append(mx.softmax(lt.astype(mx.float32), axis=-1))
+    dec_mean = float(mx.mean(mx.abs(mx.concatenate(step_p, axis=1) - p_full)).item())
+    assert dec_mean < 1e-3, f"DeltaProduct-2 + Padé Prefill != Decode: mean={dec_mean}"
+
+    m_v4.model.grad_checkpoint = True
+    n_dp_p = m_v4.freeze_for_deltaproduct_2()
+    l_dp, g_dp = nn.value_and_grad(
+        m_v4, lambda m, x: mx.mean(nn.losses.cross_entropy(m(x[:, :-1])[0].astype(mx.float32), x[:, 1:]))
+    )(m_v4, tokens)
+    mx.eval(l_dp, g_dp)
+    flat_dp = tree_flatten(g_dp)
+    dp_nz = sum(1 for k, g in flat_dp if ".dp2_" in k and float(mx.max(mx.abs(g)).item()) > 0.0)
+    assert dp_nz == len(flat_dp) and dp_nz == 15, f"Expected all 15 dp2 tensors (3 layers x 5) non-zero grad, got {dp_nz}/{len(flat_dp)}"
+
+    # 3. EAGLE-3 Multi-Layer Fusion + DeltaProduct-2 + Padé-SwiGLU exact Speculative Decode!
+    m_v4.model.grad_checkpoint = False
+    m_v4.eagle_proj.weight = mx.random.normal(m_v4.eagle_proj.weight.shape).astype(mx.bfloat16) * 0.02
+    m_v4.cfg.bsa_int8_paged = True
+    m_v4.model.layers[3].self_attn.bsa_int8_paged = True
+    prompt = [int(v) for v in tokens[0, :36].tolist()]
+    c_b = m_v4.init_cache(batch_size=1, dtype=mx.bfloat16, max_seq_len=96)
+    lg_r, c_b = m_v4(mx.array([prompt], dtype=mx.int32), c_b)
+    nxt = mx.argmax(lg_r[:, -1:, :], axis=-1).astype(mx.int32)
+    base_out = [int(nxt.item())]
+    for _ in range(15):
+        lg_r, c_b = m_v4(nxt, c_b)
+        nxt = mx.argmax(lg_r[:, -1:, :], axis=-1).astype(mx.int32)
+        base_out.append(int(nxt.item()))
+    spec_out, _ = m_v4.speculative_generate(prompt, max_new_tokens=16, draft_k=2)
+    assert spec_out == base_out, f"EAGLE-3 + DP2 + Padé SpecDecode mismatch"
+    print(
+        f"[TEST] Gorynych 35B v4 Upgrades     | Step0Drift={step0_drift:.2e} | PadéG=8/8 ({n_pade_p}) "
+        f"| DP2 Causal={causal_leak:.2e} Pre==Dec={dec_mean:.2e} G={dp_nz}/15 ({n_dp_p}) | EAGLE-3 exact=True OK"
     )
 
 
