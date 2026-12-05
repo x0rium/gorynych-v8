@@ -8,6 +8,7 @@ import mlx.nn as nn
 from .config import OmegaConfig
 from .fwht import Butterfly2PadeMoE
 from .memory import HouseholderPadeMemory, LayerCache, SWACache, SlidingWindowAttention
+from .mhc import ManifoldHyperConnection
 from .mtp import MTPHead
 from .ple import PLECache, PatternLookupEmbedding
 from .sparse_moe import FineGrainedSparseMoE
@@ -168,10 +169,30 @@ class HydraOmegaBlock(nn.Module):
         self.implicit_pade_res = cfg.implicit_pade_res
         if cfg.implicit_pade_res:
             self.imp_res_logits = mx.full((cfg.d_model,), -2.0, dtype=mx.float32)
+        self.use_mhc = cfg.mhc_streams > 1
+        if self.use_mhc:
+            self.mhc1 = ManifoldHyperConnection(cfg.d_model, n_streams=cfg.mhc_streams)
+            self.mhc2 = ManifoldHyperConnection(cfg.d_model, n_streams=cfg.mhc_streams)
 
     def __call__(
         self, x: mx.array, cache: LayerCache | None = None, loop_idx: int = 0
     ) -> tuple[mx.array, LayerCache | None]:
+        if self.use_mhc:
+            x_in1, g1 = self.mhc1.read(x)
+            xn1 = self.ln1(x_in1)
+            gla_out, conv_delta, new_cache = self.memory(xn1, cache, loop_idx=loop_idx)
+            mid = self.mhc1.write(x, conv_delta + gla_out, g1)
+
+            x_in2, g2 = self.mhc2.read(mid)
+            xm = self.ln2(x_in2)
+            ffn_delta = self.moe(xm, loop_idx=loop_idx)
+            if self.butterfly is not None:
+                ffn_delta = ffn_delta + self.butterfly(xm, loop_idx=loop_idx)
+            if self.shared_ffn is not None:
+                ffn_delta = ffn_delta + self.shared_ffn(xm)
+            out = self.mhc2.write(mid, ffn_delta, g2)
+            return out, new_cache
+
         xn1 = self.ln1(x)
         gla_out, conv_delta, new_cache = self.memory(xn1, cache, loop_idx=loop_idx)
         mid = x + conv_delta + gla_out
@@ -195,6 +216,7 @@ class HydraOmega(nn.Module):
     def __init__(self, cfg: OmegaConfig):
         super().__init__()
         self.cfg = cfg
+        self.use_mhc = cfg.mhc_streams > 1
         n_eff = cfg.n_effective_layers
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
         if cfg.embed_scale:
@@ -294,7 +316,16 @@ class HydraOmega(nn.Module):
             total += layer_bytes(layer)
         return batch_size * total
 
+    def _apply_ple_streams(self, x: mx.array, tokens: mx.array, ple_in):
+        if self.use_mhc:
+            h_mean = mx.mean(x, axis=2)
+            h_ple, ple_out = self.ple(h_mean, tokens, ple_in)
+            return x + (h_ple - h_mean)[:, :, None, :], ple_out
+        return self.ple(x, tokens, ple_in)
+
     def _project_logits(self, x: mx.array) -> mx.array:
+        if x.ndim == 4:
+            x = mx.mean(x, axis=2)
         xf = self.ln_f(x)
         return self.tok_emb.as_linear(xf) if self.tie_embeddings else self.lm_head(xf)
 
@@ -321,6 +352,8 @@ class HydraOmega(nn.Module):
         x = self.tok_emb(tokens)
         if self.embed_scale != 1.0:
             x = x * mx.array(self.embed_scale, dtype=x.dtype)
+        if self.use_mhc:
+            x = mx.repeat(x[:, :, None, :], self.cfg.mhc_streams, axis=2)
         new_cache = [] if cache is not None else None
         ple_in = cache[-1] if (cache is not None and self.ple is not None) else None
         ple_out = None
@@ -329,7 +362,7 @@ class HydraOmega(nn.Module):
         # 1. Prelude (unlooped encoder into latent reasoning space)
         for layer in self._prelude_layers():
             if self.ple is not None and step == self.ple_layer:
-                x, ple_out = self.ple(x, tokens, ple_in)
+                x, ple_out = self._apply_ple_streams(x, tokens, ple_in)
             c_in = cache[step] if cache is not None else None
             x, c_out = layer(x, c_in, loop_idx=0)
             if new_cache is not None:
@@ -352,7 +385,7 @@ class HydraOmega(nn.Module):
                 x = (1.0 - g) * h_anchor + g * x
             for layer in core:
                 if self.ple is not None and loop_idx == 0 and step == self.ple_layer:
-                    x, ple_out = self.ple(x, tokens, ple_in)
+                    x, ple_out = self._apply_ple_streams(x, tokens, ple_in)
                 c_in = cache[step] if cache is not None else None
                 x, c_out = layer(x, c_in, loop_idx=loop_idx)
                 if new_cache is not None:
@@ -387,6 +420,8 @@ class HydraOmega(nn.Module):
         x = self.tok_emb(tokens)
         if self.embed_scale != 1.0:
             x = x * mx.array(self.embed_scale, dtype=x.dtype)
+        if self.use_mhc:
+            x = mx.repeat(x[:, :, None, :], self.cfg.mhc_streams, axis=2)
         new_cache = [] if cache is not None else None
         ple_in = cache[-1] if (cache is not None and self.ple is not None) else None
         ple_out = None
@@ -394,7 +429,7 @@ class HydraOmega(nn.Module):
 
         for layer in self._prelude_layers():
             if self.ple is not None and step == self.ple_layer:
-                x, ple_out = self.ple(x, tokens, ple_in)
+                x, ple_out = self._apply_ple_streams(x, tokens, ple_in)
             c_in = cache[step] if cache is not None else None
             x, c_out = layer(x, c_in, loop_idx=0)
             if new_cache is not None:
@@ -413,7 +448,7 @@ class HydraOmega(nn.Module):
                 x = (1.0 - g) * h_anchor + g * x
             for layer in core:
                 if self.ple is not None and loop_idx == 0 and step == self.ple_layer:
-                    x, ple_out = self.ple(x, tokens, ple_in)
+                    x, ple_out = self._apply_ple_streams(x, tokens, ple_in)
                 c_in = cache[step] if cache is not None else None
                 x, c_out = layer(x, c_in, loop_idx=loop_idx)
                 if new_cache is not None:
@@ -425,6 +460,8 @@ class HydraOmega(nn.Module):
             new_cache.extend(coda_caches)
             if self.ple is not None:
                 new_cache.append(ple_out)
+        if self.use_mhc:
+            x = mx.mean(x, axis=2)
         return x, new_cache
 
     def loss_with_mtp(self, seq_full: mx.array, mtp_lambda: float = 0.3) -> mx.array:
@@ -632,16 +669,26 @@ class HydraOmega(nn.Module):
         x = self.tok_emb(tokens)
         if self.embed_scale != 1.0:
             x = x * mx.array(self.embed_scale, dtype=x.dtype)
+        if self.use_mhc:
+            x = mx.repeat(x[:, :, None, :], self.cfg.mhc_streams, axis=2)
         E = self.cfg.n_experts
         K = self.cfg.top_k
         target = 1.0 / E
         for idx, blk in enumerate(self.layers):
             if self.ple is not None and idx == self.ple_layer:
-                x, _ = self.ple(x, tokens)
-            xn1 = blk.ln1(x)
-            gla_out, conv_delta, _ = blk.memory(xn1)
-            mid = x + conv_delta + gla_out
-            xm = blk.ln2(mid)
+                x, _ = self._apply_ple_streams(x, tokens, None)
+            if self.use_mhc:
+                x_in1, g1 = blk.mhc1.read(x)
+                xn1 = blk.ln1(x_in1)
+                gla_out, conv_delta, _ = blk.memory(xn1)
+                mid = blk.mhc1.write(x, conv_delta + gla_out, g1)
+                x_in2, g2 = blk.mhc2.read(mid)
+                xm = blk.ln2(x_in2)
+            else:
+                xn1 = blk.ln1(x)
+                gla_out, conv_delta, _ = blk.memory(xn1)
+                mid = x + conv_delta + gla_out
+                xm = blk.ln2(mid)
             scores = blk.moe.router(xm).astype(mx.float32)
             sel = scores + blk.moe.routing_bias
             top_idx = mx.argpartition(-sel, kth=K - 1, axis=-1)[..., :K]
@@ -650,11 +697,12 @@ class HydraOmega(nn.Module):
             load = mx.mean(oh.astype(mx.float32), axis=(0, 1, 2))  # sums to 1.0
             delta = mx.where(load > target, -gamma, mx.where(load < target, gamma, 0.0))
             blk.moe.routing_bias = mx.clip(blk.moe.routing_bias + delta, -4.0, 4.0)
-            x = mid + blk.moe(xm)
+            ffn_d = blk.moe(xm)
             if blk.butterfly is not None:
-                x = x + blk.butterfly(xm)
+                ffn_d = ffn_d + blk.butterfly(xm)
             if blk.shared_ffn is not None:
-                x = x + blk.shared_ffn(xm)
+                ffn_d = ffn_d + blk.shared_ffn(xm)
+            x = blk.mhc2.write(mid, ffn_d, g2) if self.use_mhc else (mid + ffn_d)
         mx.eval([blk.moe.routing_bias for blk in self.layers])
 
 

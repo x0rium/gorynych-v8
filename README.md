@@ -1,8 +1,8 @@
 # Горыныч v3 / HYDRA-Ω & HYDRA-UMA
 
-**L2-Cache-First Post-Transformer & `1,000,000`-Token Apple Silicon Engine** co-designed for **Apple Silicon (M-series)** and Unified Memory Architectures (UMA): **Signed Orthogonal Householder Padé-Delta (`DeltaProduct-2`, Trig-Free Cayley `Givens SO(d)`, & Nonlinear `Titans-MLP`)** + **`1M` `PagedINT8BSACache` & Fused Metal `NoPE Mean-Key Flash-BSA`** + **Layer-2 `PLE` N-Gram Memory** + **Zero-Matrix Butterfly-2 Padé MoE & Fine-Grained Sparse `Padé-SwiGLU MoE`** + **13 Custom Fused Apple Metal GPU Kernels** + **1-Layer Attention `EAGLE-3 / MTP-2`** + **`MuonAdamW`** + **`TTT-Padé`**.
+**L2-Cache-First Post-Transformer & `1,000,000`-Token Apple Silicon Engine** co-designed for **Apple Silicon (M-series)** and Unified Memory Architectures (UMA): **Signed Orthogonal Householder Padé-Delta (`DeltaProduct-2`, Trig-Free Cayley `Givens SO(d)`, & Nonlinear `Titans-MLP`)** + **4-Stream Sinkhorn–Knopp `mHC`** + **`1M` `PagedINT8BSACache` & Fused Metal `NoPE Mean-Key Flash-BSA`** + **Layer-2 `PLE` N-Gram Memory** + **Zero-Matrix Butterfly-2 Padé MoE & Fine-Grained Sparse `Padé-SwiGLU MoE`** + **14 Custom Fused Apple Metal GPU Kernels** + **1-Layer Attention `EAGLE-3 / MTP-2`** + **`MuonAdamW`** + **`TTT-Padé`**.
 
-> **Main active implementation:** [`omega/`](omega/README.md) (clean Apple Silicon MLX + 13 custom Metal GPU kernels, from **`45M–128M` trained from scratch** to **`Горыныч-0.65B`** and **`Горыныч 35B-A3B v4.5`** beating stock `Qwen4-35B-4bit` by **`+3.25%` AVG-4 IQ**, **`+5.0%` ARC-Challenge**, **`+15.0%` State Tracking** with **`1,000,000`-token context**).  
+> **Main active implementation:** [`omega/`](omega/README.md) (clean Apple Silicon MLX + 14 custom Metal GPU kernels, from **`45M–128M` trained from scratch** beating **`DeepSeek-V4-Mini`** by `-6.49 ppl @ 1K`, `4.65× @ 8K`, and `100% vs 5.1%` on `S_4 8×` to **`Горыныч-0.65B`** and **`Горыныч 35B-A3B v4.5`**).  
 > **Mathematical specification & falsification ledger:** [`docs/GORYNYCH_MATH_SPEC.md`](docs/GORYNYCH_MATH_SPEC.md) (and Phase-1 archive [`docs/HYDRA_OMEGA_SPEC.md`](docs/HYDRA_OMEGA_SPEC.md)).
 > **Phase-1 C/AMX research prototypes:** `blocks/`, `engine/`, `harness/`, `docs/` (archived below).
 
@@ -36,7 +36,7 @@ Surgical 1-to-1 Metal transplants (`Qwen4-35B-A3B-4bit` `2,221/2,221` keys & `Qw
   - **`Горыныч v5 Hybrid` (`45.35M`, `4× DeltaNet DK=128 + 2× Givens [L1,L5] + 2× BSA`, `-17%` `S` RAM):** sets all-time 45M records on **`HellaSwag 34.0%`**, **`ARC-Challenge 26.0%`**, **`NIAH 2K +7.29 (86.7%)`** and **`NIAH 8K +0.813 (66.7%, 2.7× vs v2)`** at `44.7k/494 tok/s`.
   - **Nonlinear 2-Layer `Titans-MLP + Surprise Momentum` (13th Metal Kernel `titans_chunk_scan_fast` — `3.29×` faster Fwd+VJP, `30/30` invariants):** shatters the linear-rank ceiling on **Overloaded MQAR** (`96–128` KV pairs > `DK=32/64`, 0 Attn) — **`88.4%` @ `96` pairs / `76.6%` @ `128` pairs** (`2.24×` higher than `DeltaNet-2x` with `8%` fewer params, running faster than `DeltaNet-2x` at `32.5s` vs `33.0s`!); **`Горыныч v5 Trinity`** (`44.89M`: `DeltaNet + Cayley-K12b + Titans-K13 + BSA`) runs at **`45.6k` train / `549.6 tok/s` decode**, ties **`HellaSwag 34.0%`**, hits **`NIAH 512 +9.76 (93.3%)`** and beats `v2` & `Hybrid` on `8K` (`65.69`) / `NIAH 4K @ 10%` (`+1.12`).
 - **`HYDRA-Ω v6 128M` (`128M` FineWeb-Edu tok in `95m`, `8.83 MB` O(1) RAM, `386–390 tok/s` decode):** **`34.4%` HellaSwag**, **`39.6%` ARC-Easy**, **`25.0%` ARC-Challenge**, **`59.0%` PIQA** (`8K` zero-shot `ppl 32.39` vs `35.24` at `1K`).
-- **Head-to-Head vs `Llama-3` (`enwik8` GPT-2 BPE, same `Muon + BF16 + @mx.compile`):** `HYDRA-Ω v5 8L` (`42.98M`, `2.94 MB` RAM @ 64K) beats `Llama-3 8L` (`53.00M`, `1,024 MB` KV) by **`-19.7%` `ppl@512`**, **`4.04×` better `ppl@8K`**, **`1.11×` faster training @ `4K`**, and **`12.5×` faster decode @ `64K` (`876` vs `70 tok/s`)**.
+- **Showdown 26 — 2026 Frontier Arena: `Горыныч v6 + mHC` (14th Metal Kernel `sinkhorn_knopp_4x4`, `VJP_err=5.07e-7`, `4.1×` decode speedup `83 → 344 tok/s`) vs `DeepSeek-V4-Mini` (`MLA + mHC + Engram`, `49.0M`):** with **`7–8%` FEWER active params (`45.1–45.6M`)**, **`Горыныч v6 Hybrid + mHC`** crushes `DeepSeek-V4-Mini` by **`-6.49 ppl` @ `1K` (`72.63` vs `79.12`)**, **`4.65×` @ `8K` (all-time record `64.57` vs `300.04`)**, **`100%` vs `86.7%` NIAH 512**, **`+2.5%` ARC-C**, and **`100.0% / 93.4%` vs `5.1% / 4.8%` on `S_4` `8× / 16×`**; **`Горыныч v6 Trinity + mHC`** drops `-2.22 ppl` (`74.90 → 72.68`), sets all-time 45M records on **`LAMBADA` (`6.5%, ppl 1414.9`)** and **`NIAH 512 / 1024` (`100% / 93.3%`)**!
 
 ### Quickstart (`omega/`)
 
@@ -45,7 +45,7 @@ cd omega
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python mlx numpy tiktoken tokenizers pyarrow requests
 
-# 1. Verify all 30 mathematical, Metal VJP, INT8 Flash-BSA, Sparse Padé-MoE, DeltaProduct-2, Cayley Givens SO(d), Titans-MLP K13, EAGLE-3 & Gorynych35B invariants
+# 1. Verify all 33 mathematical, Metal VJP, INT8 Flash-BSA, Sparse Padé-MoE, DP-2, Cayley SO(d), Titans K13, Sinkhorn mHC K14, DeepSeek-V4-Mini & Gorynych35B invariants
 .venv/bin/python tests/test_invariants.py
 
 # 2. Run «Горыныч 35B-A3B v4» interactive chat, OpenAI-compatible API server, or 1M RU Wiki NIAH
@@ -61,7 +61,7 @@ uv pip install --python .venv/bin/python mlx numpy tiktoken tokenizers pyarrow r
 .venv/bin/python generate.py checkpoints/fineweb_edu/hydra_v6_128m.safetensors --prompt "Black holes are" --tokens 128
 ```
 
-Full GPU benchmark tables (`Showdowns 1–25`) live in [`omega/README.md`](omega/README.md).
+Full GPU benchmark tables (`Showdowns 1–26`) live in [`omega/README.md`](omega/README.md).
 
 ---
 

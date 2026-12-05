@@ -313,9 +313,13 @@ def main():
     # Showdown 23: Trig-Free Cayley/Weierstrass Rational SO(2) Kernel #12b (Exact Isometry across t in [1e-6, 1e4]!)
     test_cayley_givens_so()
 
-    # Showdown 24: Nonlinear 2-Layer Titans-MLP Fast-Weight Memory (13th Metal Kernel Fwd+VJP, Causality==0, Prefill==Decode!)
+    # Showdown 24-25: Nonlinear 2-Layer Titans-MLP Fast-Weight Memory (13th Metal Kernel Fwd+VJP)
     test_titans_mlp_memory()
     test_titans_metal_kernel_vjp()
+
+    # Showdown 26: DeepSeek-V4 mHC (Sinkhorn-Knopp Birkhoff Polytope) + Gorynych v6 Trinity-mHC + DeepSeek-V4-Mini Baseline!
+    test_mhc_and_gorynych_v6()
+    test_deepseek_v4_mini_baseline()
 
     print("\nALL MATHEMATICAL INVARIANTS PASSED!")
 
@@ -879,6 +883,89 @@ def test_titans_metal_kernel_vjp():
     fwd_rel = abs(float(lf.item()) - float(lr.item())) / (abs(float(lr.item())) + 1e-8)
     assert fwd_rel < 5e-3 and max_rel < 5e-3, f"Metal Titans K13 VJP mismatch: fwd={fwd_rel}, grad={max_rel}"
     print(f"[TEST] Kernel #13 Titans Metal VJP  | D=64 12/12 Grads Exact | fwd_rel={fwd_rel:.2e} | max_grad_rel={max_rel:.2e} OK")
+
+
+def test_mhc_and_gorynych_v6():
+    from hydra_omega.mhc import sinkhorn_knopp
+
+    mx.random.seed(2626)
+    # 1. Exact Birkhoff polytope doubly-stochastic check + 14th Metal Kernel Sinkhorn-4x4 VJP!
+    lg_sk = mx.random.normal((2, 16, 4, 4)) * 1.0
+    w_sk = mx.random.normal((2, 16, 4, 4))
+    P = sinkhorn_knopp(lg_sk, n_iters=20)
+    mx.eval(P)
+    row_err = float(mx.max(mx.abs(mx.sum(P, axis=-1) - 1.0)).item())
+    col_err = float(mx.max(mx.abs(mx.sum(P, axis=-2) - 1.0)).item())
+    min_val = float(mx.min(P).item())
+    assert row_err < 1e-3 and col_err < 1e-4 and min_val >= 0.0, f"Sinkhorn-Knopp failed: row={row_err}, col={col_err}"
+
+    def _sk_ref(x):
+        x = x.astype(mx.float32)
+        p = mx.exp(x - mx.max(x, axis=-1, keepdims=True))
+        for _ in range(20):
+            p = p / (mx.sum(p, axis=-1, keepdims=True) + 1e-6)
+            p = p / (mx.sum(p, axis=-2, keepdims=True) + 1e-6)
+        return p
+
+    _, g_fast = mx.value_and_grad(lambda x: mx.sum(sinkhorn_knopp(x, 20) * w_sk))(lg_sk)
+    _, g_ref = mx.value_and_grad(lambda x: mx.sum(_sk_ref(x) * w_sk))(lg_sk)
+    mx.eval(g_fast, g_ref)
+    sk_vjp_err = float(mx.max(mx.abs(g_fast - g_ref)).item())
+    assert sk_vjp_err < 1e-4, f"Kernel #14 Sinkhorn-4x4 VJP mismatch: {sk_vjp_err}"
+
+    # 2. Full Gorynych v6 Trinity + 4-stream mHC (DeltaNet + Cayley SO(d) + Titans-MLP K13 + Pre-RoPE BSA + PLE + mHC!)
+    cfg_v6 = OmegaConfig(
+        vocab_size=256, d_model=256, n_layers=4, n_heads=4, key_expand=1,
+        givens_layers=(1,), titans_layers=(2,), titans_hidden_mult=1.0, titans_chunk_size=16, titans_momentum=True,
+        mhc_streams=4, swa_every=4, swa_window=16, swa_kv_heads=2, qk_norm=True, rope_base=1_000_000.0,
+        bsa_block_size=8, bsa_top_blocks=2, ple_layer=2, ple_table_size=4096, ple_dim=64,
+        n_experts=8, moe_balance=True, shared_ffn_dim=256,
+        gated_decay=True, signed_keys=True, tie_embeddings=True,
+    )
+    test_causality_and_prefill_decode_equivalence(cfg_v6, "Showdown 26 Gorynych v6+mHC", seq_len=64)
+    print(f"[TEST] Kernel #14 mHC Sinkhorn-4x4  | row={row_err:.2e} | col={col_err:.2e} | VJP_err={sk_vjp_err:.2e} OK")
+
+
+def test_deepseek_v4_mini_baseline():
+    from hydra_omega.deepseek_v4_baseline import DeepSeekV4Config, DeepSeekV4Mini
+
+    mx.random.seed(2640)
+    cfg = DeepSeekV4Config(
+        vocab_size=256, d_model=256, n_layers=4, n_heads=4,
+        kv_lora_rank=64, q_lora_rank=128, qk_nope_head_dim=48, qk_rope_head_dim=16, v_head_dim=64,
+        ffn_hidden_dim=512, mhc_streams=4, ple_layer=2, ple_table_size=4096, ple_dim=64,
+    )
+    m = DeepSeekV4Mini(cfg); mx.eval(m.parameters())
+    tok = mx.random.randint(0, 256, shape=(1, 64), dtype=mx.int32)
+    lg_full, _ = m(tok)
+    pert = mx.concatenate([tok[:, :32], (tok[:, 32:33] + 7) % 256, tok[:, 33:]], axis=1)
+    lg_pert, _ = m(pert)
+    causal = float(mx.max(mx.abs(lg_pert[:, :32] - lg_full[:, :32])).item())
+    assert causal == 0.0, f"DeepSeek-V4-Mini causality leak: {causal}"
+
+    c = m.init_cache(1, dtype=mx.float32)
+    steps = []
+    for t in range(64):
+        lt, c = m(tok[:, t : t + 1], c)
+        steps.append(lt)
+    cat_steps = mx.concatenate(steps, axis=1)
+    dec_err = float(mx.max(mx.abs(cat_steps - lg_full)).item())
+    dec_mean = float(mx.mean(mx.abs(cat_steps - lg_full)).item())
+    assert dec_err < 1e-2 and dec_mean < 1e-3, f"DeepSeek-V4-Mini Prefill != Decode: max={dec_err}, mean={dec_mean}"
+
+    opt = MuonAdamW(m, lr=3e-3)
+    seq = mx.random.randint(0, 256, shape=(2, 65), dtype=mx.int32)
+    lg_fn = nn.value_and_grad(m, lambda mod, s: mx.mean(nn.losses.cross_entropy(mod(s[:, :-1])[0].astype(mx.float32), s[:, 1:])))
+    l0 = None
+    for _ in range(3):
+        l, g = lg_fn(m, seq)
+        opt.update(m, g)
+        mx.eval(l, m.parameters(), opt.state)
+        if l0 is None:
+            l0 = float(l.item())
+    l1 = float(l.item())
+    assert l1 < l0, f"DeepSeek-V4-Mini loss did not drop: {l0} -> {l1}"
+    print(f"[TEST] Showdown 26 DeepSeek-V4-Mini | Causal={causal:.2e} | Pre==Dec={dec_err:.2e} | Loss {l0:.3f}->{l1:.3f} OK")
 
 
 if __name__ == "__main__":

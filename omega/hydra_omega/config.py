@@ -43,6 +43,7 @@ class OmegaConfig:
     titans_hidden_mult: float = 1.0      # m / d (1.0 -> exact same 8192 floats/head as DK=128 DeltaNet!)
     titans_chunk_size: int = 16          # Chunkwise closed-form TTT-MLP update size C
     titans_momentum: bool = True         # Titans surprise momentum (M1, M2)
+    mhc_streams: int = 1                 # DeepSeek-V4 Manifold-Constrained Hyper-Connections (1=standard, 4=Sinkhorn Birkhoff!)
     beta_bias: float = -0.5       # Initial write/reflection gate bias (-0.5 v3-v6; -1.2 v7 sparser writes)
     gla_pade: bool = True         # Learnable Padé(3,2) key/query kernel
     signed_keys: bool = False     # v6+: Full signed S^{DK-1} orthogonal Padé keys
