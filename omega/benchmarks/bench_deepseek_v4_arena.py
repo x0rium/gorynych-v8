@@ -28,8 +28,7 @@ from benchmarks.bench_deltaproduct_mtp import bench_decode_tps
 from benchmarks.train_iq_v5 import eval_windows, load_or_tokenize_fineweb
 from eval_iq import eval_needle_haystack, run_full_iq_suite
 from hydra_omega import Gorynych, GorynychConfig, MuonAdamW
-from hydra_omega.deepseek_v4_baseline import DeepSeekV4Config, DeepSeekV4Mini
-from hydra_omega.hnet import HNetConfig, HNetGorynych
+from hydra_omega.baselines import DeepSeekV4Config, DeepSeekV4Mini, HNetConfig, HNetGorynych
 
 
 def run_lm_model(tag: str, label: str, model, tr: np.ndarray, va: np.ndarray, enc, steps: int, batch_size: int, seq_len: int, peak_lr: float, iq_limit: int, stiefel: bool = False):

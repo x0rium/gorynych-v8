@@ -1,39 +1,56 @@
 """«Горыныч v7» / HYDRA-Ω — Clean Modular Post-Transformer LLM on Apple Silicon MLX."""
 
-from .bsa_kernels import PagedINT8BSACache, bsa_int8_flash_decode_fast, bsa_mean_score_fast
-from .config import GorynychConfig, OmegaConfig
-from .fwht import Butterfly2PadeMoE, fwht
-from .llama_baseline import LlamaBaseline, LlamaConfig
-from .memory import HouseholderPadeMemory, LayerCache, SWACache, SlidingWindowAttention
-from .mhc import ManifoldHyperConnection, sinkhorn_knopp
-from .model import (
+from .baselines import DeepSeekV4Config, DeepSeekV4Mini, HNetConfig, HNetGorynych, LlamaBaseline, LlamaConfig
+from .blocks import (
+    PADE_ARCHETYPES,
+    Butterfly2PadeMoE,
     CausalCanonConv1D,
     DepthAttnRes,
-    Gorynych,
-    GorynychBlock,
-    HydraOmega,
-    HydraOmegaBlock,
+    Eagle3DraftModel,
+    FineGrainedSparseMoE,
     InklingCrossPassGate,
+    ManifoldHyperConnection,
+    MTPHead,
+    PatternLookupEmbedding,
+    PLECache,
+    SharedDenseFFN,
+    fwht,
+    pade_positive_kernel,
+    pade_rational,
+    sinkhorn_knopp,
 )
-from .mtp import Eagle3DraftModel, MTPHead
-from .muon import MuonAdamW, newton_schulz_5
-from .pade import PADE_ARCHETYPES, pade_positive_kernel, pade_rational
-from .ple import PLECache, PatternLookupEmbedding
-from .sparse_moe import FineGrainedSparseMoE
-from .titans_memory import TitansCache, TitansMLPMemory
-from .ttt import count_ttt_params, restore_ttt_params, snapshot_ttt_params, ttt_adapt
+from .config import GorynychConfig, OmegaConfig
+from .kernels import PagedINT8BSACache, bsa_int8_flash_decode_fast, bsa_mean_score_fast
+from .mixers import (
+    HouseholderPadeMemory,
+    LayerCache,
+    SlidingWindowAttention,
+    SWACache,
+    TitansCache,
+    TitansMLPMemory,
+)
+from .model import Gorynych, GorynychBlock, HydraOmega, HydraOmegaBlock
+from .optim import MuonAdamW, count_ttt_params, newton_schulz_5, restore_ttt_params, snapshot_ttt_params, ttt_adapt
 
 __all__ = [
     "GorynychConfig",
     "Gorynych",
     "GorynychBlock",
+    "OmegaConfig",
+    "HydraOmega",
+    "HydraOmegaBlock",
     "CausalCanonConv1D",
     "DepthAttnRes",
     "InklingCrossPassGate",
+    "SharedDenseFFN",
     "ManifoldHyperConnection",
     "sinkhorn_knopp",
-    "TitansCache",
+    "HouseholderPadeMemory",
+    "SlidingWindowAttention",
     "TitansMLPMemory",
+    "LayerCache",
+    "SWACache",
+    "TitansCache",
     "MTPHead",
     "Eagle3DraftModel",
     "PagedINT8BSACache",
@@ -41,25 +58,22 @@ __all__ = [
     "bsa_int8_flash_decode_fast",
     "PLECache",
     "PatternLookupEmbedding",
-    "FineGrainedSparseMoE",
-    "OmegaConfig",
-    "HydraOmega",
-    "HydraOmegaBlock",
-    "HouseholderPadeMemory",
-    "SlidingWindowAttention",
-    "LayerCache",
-    "SWACache",
     "Butterfly2PadeMoE",
+    "FineGrainedSparseMoE",
     "fwht",
     "pade_rational",
     "pade_positive_kernel",
     "PADE_ARCHETYPES",
     "MuonAdamW",
     "newton_schulz_5",
-    "LlamaConfig",
-    "LlamaBaseline",
     "ttt_adapt",
     "snapshot_ttt_params",
     "restore_ttt_params",
     "count_ttt_params",
+    "DeepSeekV4Config",
+    "DeepSeekV4Mini",
+    "LlamaConfig",
+    "LlamaBaseline",
+    "HNetConfig",
+    "HNetGorynych",
 ]

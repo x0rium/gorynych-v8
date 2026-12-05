@@ -14,7 +14,7 @@ from hydra_omega import HydraOmega, LlamaBaseline, LlamaConfig, OmegaConfig
 
 def bench_hydra_decode(model: HydraOmega, ctx_len: int, n_gen: int = 64) -> tuple[float, float]:
     """Measure compiled O(1) single-token decode tok/s and cache MB at context length `ctx_len`."""
-    from hydra_omega.memory import LayerCache
+    from hydra_omega.mixers import LayerCache
     init_c = model.init_cache(batch_size=1)
     rings = [c.ring for c in init_c]
     states = [c.S for c in init_c]

@@ -1,118 +1,37 @@
-"""Gorynych (HYDRA-Omega v7) Block and Language Model:
-Signed Orthogonal Householder Padé-Delta + GQA QK-Norm O(1) SWA + Balanced Butterfly-2 Padé MoE + SwiGLU."""
+"""«Горыныч v7» (HYDRA-Omega) Block and Unified Language Model Backbone.
+
+Canonical v7 Stack:
+  - 4-Stream Birkhoff Sinkhorn-Knopp mHC (K14) + ResFormer Value-Residual + Allen-Zhu Canon-AC
+  - 3:1 Heterogeneous Sequence Mixers:
+      DeltaNet DK=128 (K4/K6/K10) + Cayley Givens SO(d) (K12b) + Titans-MLP (K13) + Pre-RoPE BSA (K8/K9)
+  - Layer-2 Context-Gated PLE + Butterfly-2 Padé MoE (K5) || SharedDenseFFN (or FineGrainedSparseMoE)
+  - Optional Inkling-Looped Core (DepthAttnRes + InklingCrossPassGate) & Lossless MTP-2 SpecDecode
+"""
+
+from __future__ import annotations
 
 import math
+import time
+
 import mlx.core as mx
 import mlx.nn as nn
 
+from .blocks.attn_res import DepthAttnRes, InklingCrossPassGate
+from .blocks.canon import CausalCanonConv1D
+from .blocks.ffn import SharedDenseFFN
+from .blocks.fwht import Butterfly2PadeMoE
+from .blocks.mhc import ManifoldHyperConnection
+from .blocks.mtp import MTPHead
+from .blocks.ple import PLECache, PatternLookupEmbedding
+from .blocks.sparse_moe import FineGrainedSparseMoE
 from .config import OmegaConfig
-from .fwht import Butterfly2PadeMoE
-from .memory import HouseholderPadeMemory, LayerCache, SWACache, SlidingWindowAttention
-from .mhc import ManifoldHyperConnection
-from .mtp import MTPHead
-from .ple import PLECache, PatternLookupEmbedding
-from .sparse_moe import FineGrainedSparseMoE
-from .titans_memory import TitansCache, TitansMLPMemory
-
-
-class DepthAttnRes(nn.Module):
-    """Kimi / Inkling 2 Mini Block Attention Residual across depth (0 KV cache, 100% pointwise causal!)."""
-
-    def __init__(self, d_model: int):
-        super().__init__()
-        self.norm = nn.RMSNorm(d_model, eps=1e-5)
-        self.q = mx.random.normal((d_model,), dtype=mx.float32) * 0.02
-        self.g = mx.array(0.05, dtype=mx.float32)
-        self.inv_sqrt_d = 1.0 / math.sqrt(d_model)
-
-    def __call__(self, hist: list[mx.array]) -> mx.array:
-        H = mx.stack(hist, axis=2)  # [B, T, S, D]
-        Hn = self.norm(H).astype(mx.float32)
-        scores = mx.sum(Hn * self.q, axis=-1) * self.inv_sqrt_d  # [B, T, S]
-        alpha = mx.softmax(scores, axis=-1).astype(H.dtype)      # [B, T, S]
-        mixed = mx.sum(alpha[..., None] * H, axis=2)             # [B, T, D]
-        return self.g.astype(H.dtype) * mixed
-
-
-class InklingCrossPassGate(nn.Module):
-    """Inkling 2 Mini (Thinking Machines 2026) fresh-prelude + near-closed cross-pass message reader."""
-
-    def __init__(self, d_model: int):
-        super().__init__()
-        self.norm = nn.RMSNorm(d_model, eps=1e-5)
-        self.w_msg = nn.Linear(d_model, d_model, bias=False)
-        s = 0.6 / math.sqrt(d_model)
-        self.w_msg.weight = mx.random.uniform(-s, s, shape=(d_model, d_model))
-        # Starts ~98% closed (tanh(0.02) = 0.02) for smooth looped training + non-zero step-1 grads!
-        self.gate = mx.full((d_model,), 0.02, dtype=mx.float32)
-
-    def __call__(self, h_anchor: mx.array, h_prev: mx.array) -> mx.array:
-        msg = self.norm(self.w_msg(h_prev))
-        return h_anchor + mx.tanh(self.gate.astype(h_anchor.dtype)) * msg
-
-
-class CausalCanonConv1D(nn.Module):
-    """Allen-Zhu (2025) Canon-A/C residual causal depthwise Conv1D (k=4, <0.02M params, exact O(1) ring cache)."""
-
-    def __init__(self, d_model: int, kernel_size: int = 4):
-        super().__init__()
-        self.d_model = d_model
-        self.k = kernel_size
-        self.w = mx.random.uniform(-0.05, 0.05, shape=(kernel_size, d_model))
-
-    def __call__(self, x: mx.array, ring: mx.array | None = None) -> tuple[mx.array, mx.array | None]:
-        B, T, D = x.shape
-        k = self.k
-        w = self.w.astype(x.dtype)
-        if ring is None:
-            hist = mx.pad(x, [(0, 0), (k - 1, 0), (0, 0)])
-            new_ring = None
-        else:
-            hist = mx.concatenate([ring.astype(x.dtype), x], axis=1)
-            new_ring = hist[:, -(k - 1) :, :]
-        delta = hist[:, k - 1 : k - 1 + T, :] * w[0]
-        for j in range(1, k):
-            delta = delta + hist[:, k - 1 - j : k - 1 - j + T, :] * w[j]
-        return x + delta, new_ring
-
-
-class SharedDenseFFN(nn.Module):
-    """Compact dense FFN anchor (SiLU or v7 param-matched SwiGLU, 2D weights optimized by Muon)."""
-
-    def __init__(self, d_model: int, hidden_dim: int, res_scale: float = 1.0, use_swiglu: bool = False):
-        super().__init__()
-        self.use_swiglu = use_swiglu
-        if use_swiglu:
-            # Param-matched SwiGLU: 3 * D * h_g ~ 2 * D * hidden_dim
-            h_g = max(64, ((int(round(hidden_dim * 2.0 / 3.0)) + 31) // 64) * 64)
-            self.w1 = nn.Linear(d_model, h_g, bias=False)
-            self.w3 = nn.Linear(d_model, h_g, bias=False)
-            self.w2 = nn.Linear(h_g, d_model, bias=False)
-            s1 = 1.0 / math.sqrt(d_model)
-            s2 = (1.0 / math.sqrt(h_g * 4)) * res_scale
-            self.w1.weight = mx.random.uniform(-s1, s1, shape=(h_g, d_model))
-            self.w3.weight = mx.random.uniform(-s1, s1, shape=(h_g, d_model))
-            self.w2.weight = mx.random.uniform(-s2, s2, shape=(d_model, h_g))
-        else:
-            self.w1 = nn.Linear(d_model, hidden_dim, bias=False)
-            self.w2 = nn.Linear(hidden_dim, d_model, bias=False)
-            s1 = 1.0 / math.sqrt(d_model)
-            s2 = (1.0 / math.sqrt(hidden_dim * 4)) * res_scale
-            self.w1.weight = mx.random.uniform(-s1, s1, shape=(hidden_dim, d_model))
-            self.w2.weight = mx.random.uniform(-s2, s2, shape=(d_model, hidden_dim))
-
-    def __call__(self, x: mx.array) -> mx.array:
-        if self.use_swiglu:
-            return self.w2(nn.silu(self.w1(x)) * self.w3(x))
-        return self.w2(nn.silu(self.w1(x)))
+from .mixers.bsa import SWACache, SlidingWindowAttention
+from .mixers.deltanet import HouseholderPadeMemory, LayerCache
+from .mixers.titans import TitansCache, TitansMLPMemory
 
 
 class HydraOmegaBlock(nn.Module):
-    """Single HYDRA-Omega v3 layer:
-        1. Pre-RMSNorm -> DilConv + Multi-Scale Householder Padé-Delta (O(1) RAM)
-        2. Pre-RMSNorm -> Parallel [Butterfly-2 Padé MoE (0 dense mats) || Shared Dense FFN]
-        3. Optional Implicit Padé (1,1) rational depth contraction
-    """
+    """Single «Горыныч v7» layer with unified mHC / standard residual sublayer pipeline."""
 
     def __init__(
         self,
@@ -132,6 +51,7 @@ class HydraOmegaBlock(nn.Module):
         self.canon_a = CausalCanonConv1D(cfg.d_model, 4) if (cfg.canon_conv and use_swa) else None
         self.canon_c = CausalCanonConv1D(cfg.d_model, 4) if cfg.canon_conv else None
         self.ln1 = nn.RMSNorm(cfg.d_model, eps=1e-5)
+
         if use_swa:
             self.memory = SlidingWindowAttention(
                 d_model=cfg.d_model,
@@ -164,8 +84,7 @@ class HydraOmegaBlock(nn.Module):
                 )
             else:
                 use_giv = cfg.use_givens_so if use_givens_override is None else use_givens_override
-                # In hybrid mode (givens_layers set & key_expand > 1), use key_expand=1 on Givens layers
-                # so Givens (wq,wk,wv,wu,ww = 5 D^2) is EXACTLY param-matched to DeltaNet (DK=2*DV -> 5 D^2)!
+                # In hybrid mode, key_expand=1 on Givens layers param-matches DeltaNet DK=2*DV (5 D^2 each)
                 ke = 1 if (use_giv and len(cfg.givens_layers) > 0 and cfg.key_expand > 1) else cfg.key_expand
                 self.memory = HouseholderPadeMemory(
                     d_model=cfg.d_model,
@@ -189,6 +108,7 @@ class HydraOmegaBlock(nn.Module):
                     n_pade_banks=n_pade_banks,
                     use_value_residual=has_v_res,
                 )
+
         self.ln2 = nn.RMSNorm(cfg.d_model, eps=1e-5)
         if cfg.sparse_moe:
             self.moe = FineGrainedSparseMoE(
@@ -235,18 +155,28 @@ class HydraOmegaBlock(nn.Module):
                 if cfg.shared_ffn_dim > 0
                 else None
             )
+
         self.implicit_pade_res = cfg.implicit_pade_res
         if cfg.implicit_pade_res:
             self.imp_res_logits = mx.full((cfg.d_model,), -2.0, dtype=mx.float32)
+
         self.use_mhc = cfg.mhc_streams > 1
         if self.use_mhc:
             self.mhc1 = ManifoldHyperConnection(cfg.d_model, n_streams=cfg.mhc_streams)
             self.mhc2 = ManifoldHyperConnection(cfg.d_model, n_streams=cfg.mhc_streams)
 
+    def _ffn_delta(self, xm: mx.array, loop_idx: int = 0) -> mx.array:
+        delta = self.moe(xm, loop_idx=loop_idx)
+        if self.butterfly is not None:
+            delta = delta + self.butterfly(xm, loop_idx=loop_idx)
+        if self.shared_ffn is not None:
+            delta = delta + self.shared_ffn(xm)
+        return delta
+
     def __call__(
         self,
         x: mx.array,
-        cache: LayerCache | None = None,
+        cache: LayerCache | SWACache | TitansCache | None = None,
         loop_idx: int = 0,
         v0: mx.array | None = None,
         x0: mx.array | None = None,
@@ -254,38 +184,18 @@ class HydraOmegaBlock(nn.Module):
     ):
         if x0 is not None and self.x0_scale is not None:
             x = x + self.x0_scale.astype(x.dtype) * x0
+
         ca_in = getattr(cache, "canon_a", None) if cache is not None else None
         cc_in = getattr(cache, "canon_c", None) if cache is not None else None
         ca_out = None
         cc_out = None
+
+        # 1. Sequence Mixer Sublayer
         if self.use_mhc:
             x_in1, g1 = self.mhc1.read(x)
-            xn1 = self.ln1(x_in1)
-            if self.canon_a is not None:
-                xn1, ca_out = self.canon_a(xn1, ca_in)
-            mem_res = self.memory(xn1, cache, loop_idx=loop_idx, v0=v0, return_v=return_v)
-            if return_v:
-                gla_out, conv_delta, new_cache, v_raw = mem_res
-            else:
-                gla_out, conv_delta, new_cache = mem_res
-            mid = self.mhc1.write(x, conv_delta + gla_out, g1)
-
-            x_in2, g2 = self.mhc2.read(mid)
-            xm = self.ln2(x_in2)
-            if self.canon_c is not None:
-                xm, cc_out = self.canon_c(xm, cc_in)
-            ffn_delta = self.moe(xm, loop_idx=loop_idx)
-            if self.butterfly is not None:
-                ffn_delta = ffn_delta + self.butterfly(xm, loop_idx=loop_idx)
-            if self.shared_ffn is not None:
-                ffn_delta = ffn_delta + self.shared_ffn(xm)
-            out = self.mhc2.write(mid, ffn_delta, g2)
-            if new_cache is not None:
-                new_cache.canon_a = ca_out
-                new_cache.canon_c = cc_out
-            return (out, new_cache, v_raw) if return_v else (out, new_cache)
-
-        xn1 = self.ln1(x)
+        else:
+            x_in1 = x
+        xn1 = self.ln1(x_in1)
         if self.canon_a is not None:
             xn1, ca_out = self.canon_a(xn1, ca_in)
         mem_res = self.memory(xn1, cache, loop_idx=loop_idx, v0=v0, return_v=return_v)
@@ -293,18 +203,21 @@ class HydraOmegaBlock(nn.Module):
             gla_out, conv_delta, new_cache, v_raw = mem_res
         else:
             gla_out, conv_delta, new_cache = mem_res
-        mid = x + conv_delta + gla_out
+        mem_delta = conv_delta + gla_out
+        mid = self.mhc1.write(x, mem_delta, g1) if self.use_mhc else (x + mem_delta)
 
-        xm = self.ln2(mid)
+        # 2. Channel Mixer Sublayer
+        if self.use_mhc:
+            x_in2, g2 = self.mhc2.read(mid)
+        else:
+            x_in2 = mid
+        xm = self.ln2(x_in2)
         if self.canon_c is not None:
             xm, cc_out = self.canon_c(xm, cc_in)
-        out = mid + self.moe(xm, loop_idx=loop_idx)
-        if self.butterfly is not None:
-            out = out + self.butterfly(xm, loop_idx=loop_idx)
-        if self.shared_ffn is not None:
-            out = out + self.shared_ffn(xm)
+        ffn_delta = self._ffn_delta(xm, loop_idx=loop_idx)
+        out = self.mhc2.write(mid, ffn_delta, g2) if self.use_mhc else (mid + ffn_delta)
 
-        if self.implicit_pade_res:
+        if not self.use_mhc and self.implicit_pade_res:
             cd = 0.25 * mx.sigmoid(self.imp_res_logits)
             out = out / (1.0 + cd * mx.sqrt(out * out + 1e-4))
         if new_cache is not None:
@@ -314,19 +227,17 @@ class HydraOmegaBlock(nn.Module):
 
 
 class HydraOmega(nn.Module):
-    """HYDRA-Omega v4 Language Model (NoPE, strict O(1) RAM, optional Ouro/Huginn Looped Sandwich)."""
+    """«Горыныч v7» Language Model (Unified Backbone, Strict O(1) Recurrent RAM, Optional Looped Core & MTP)."""
 
     def __init__(self, cfg: OmegaConfig):
         super().__init__()
         self.cfg = cfg
         self.use_mhc = cfg.mhc_streams > 1
         n_eff = cfg.n_effective_layers
+
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
-        if cfg.embed_scale:
-            # Gemma-style tied embedding scaling: std=0.02 keeps logits clean while x = E*sqrt(D) balances Layer 0!
-            self.tok_emb.weight = mx.random.uniform(-0.035, 0.035, shape=(cfg.vocab_size, cfg.d_model))
-        else:
-            self.tok_emb.weight = mx.random.uniform(-0.04, 0.04, shape=(cfg.vocab_size, cfg.d_model))
+        emb_range = 0.035 if cfg.embed_scale else 0.04
+        self.tok_emb.weight = mx.random.uniform(-emb_range, emb_range, shape=(cfg.vocab_size, cfg.d_model))
         self.embed_scale = math.sqrt(cfg.d_model) if cfg.embed_scale else 1.0
 
         # Partition physical layers into [Prelude | Looped Core | Coda]
@@ -350,13 +261,11 @@ class HydraOmega(nn.Module):
             if cfg.inkling_loop:
                 self.inkling_gates = [InklingCrossPassGate(cfg.d_model) for _ in range(cfg.n_loops - 1)]
             else:
-                # Anchor injection gate: h_in = (1 - g) * h_anchor + g * h_prev (sigmoid(1.0) ~ 0.73)
                 self.loop_gates = mx.ones((cfg.n_loops - 1, cfg.d_model), dtype=mx.float32)
 
-        if cfg.attn_res:
-            self.attn_res_blocks = [DepthAttnRes(cfg.d_model) for _ in range(max(1, n_eff - 1))]
-        else:
-            self.attn_res_blocks = []
+        self.attn_res_blocks = (
+            [DepthAttnRes(cfg.d_model) for _ in range(max(1, n_eff - 1))] if cfg.attn_res else []
+        )
 
         self.ple_layer = cfg.ple_layer
         if 0 <= cfg.ple_layer < cfg.n_layers:
@@ -369,7 +278,11 @@ class HydraOmega(nn.Module):
         else:
             self.ple = None
 
-        self.mtp = [MTPHead(cfg.d_model, hidden_dim=cfg.d_model * 2, res_scale=0.5) for _ in range(cfg.n_mtp_heads)] if cfg.n_mtp_heads > 0 else []
+        self.mtp = (
+            [MTPHead(cfg.d_model, hidden_dim=cfg.d_model * 2, res_scale=0.5) for _ in range(cfg.n_mtp_heads)]
+            if cfg.n_mtp_heads > 0
+            else []
+        )
 
         self.ln_f = nn.RMSNorm(cfg.d_model, eps=1e-5)
         self.tie_embeddings = cfg.tie_embeddings
@@ -381,17 +294,17 @@ class HydraOmega(nn.Module):
         return self.layers[: self.cfg.n_prelude]
 
     def _core_layers(self) -> list[HydraOmegaBlock]:
-        end = self.cfg.n_layers - self.cfg.n_coda
-        return self.layers[self.cfg.n_prelude : end]
+        return self.layers[self.cfg.n_prelude : self.cfg.n_layers - self.cfg.n_coda]
 
     def _coda_layers(self) -> list[HydraOmegaBlock]:
         return self.layers[self.cfg.n_layers - self.cfg.n_coda :] if self.cfg.n_coda > 0 else []
 
-    def init_cache(self, batch_size: int = 1, dtype=None, n_loops: int | None = None) -> list[LayerCache]:
-        """Allocate strict O(1) streaming cache (supports dynamic test-time `n_loops`!)."""
+    def init_cache(self, batch_size: int = 1, dtype=None, n_loops: int | None = None) -> list:
+        """Allocate strict O(1) streaming cache (supports dynamic test-time `n_loops`)."""
         if dtype is None:
             dtype = self.tok_emb.weight.dtype
         K = self.cfg.n_loops if n_loops is None else n_loops
+
         def _init_layer_c(layer: HydraOmegaBlock):
             c = layer.memory.init_cache(batch_size, dtype=dtype)
             if layer.canon_a is not None:
@@ -400,9 +313,7 @@ class HydraOmega(nn.Module):
                 c.canon_c = mx.zeros((batch_size, layer.canon_c.k - 1, self.cfg.d_model), dtype=dtype)
             return c
 
-        caches: list[LayerCache] = []
-        for layer in self._prelude_layers():
-            caches.append(_init_layer_c(layer))
+        caches = [_init_layer_c(layer) for layer in self._prelude_layers()]
         for _ in range(K):
             for layer in self._core_layers():
                 caches.append(_init_layer_c(layer))
@@ -413,19 +324,30 @@ class HydraOmega(nn.Module):
         return caches
 
     def cache_bytes(self, batch_size: int = 1, dtype_bytes: int = 2, n_loops: int | None = None) -> int:
-        """Exact maximum O(1) cache bytes at ANY sequence length (including SWA rolling window!)."""
+        """Exact maximum O(1) recurrent + SWA window cache bytes at ANY sequence length."""
         K = self.cfg.n_loops if n_loops is None else n_loops
         total = 0
         if self.cfg.qkv_shortconv:
             ring_b = 3 * (2 * self.cfg.n_heads * self.cfg.key_dim + self.cfg.d_model) * dtype_bytes
         else:
             ring_b = (max(self.cfg.conv_taps) + 1) * self.cfg.d_model * dtype_bytes
-        s_b = self.cfg.n_heads * self.cfg.key_dim * self.cfg.head_dim * 4  # S kept in fp32
         kv_h = self.cfg.swa_kv_heads if self.cfg.swa_kv_heads > 0 else self.cfg.n_heads
         swa_b = 2 * self.cfg.swa_window * kv_h * self.cfg.head_dim * dtype_bytes
 
         def layer_bytes(layer: HydraOmegaBlock) -> int:
-            return swa_b if layer.use_swa else (ring_b + s_b)
+            canon_b = (
+                ((layer.canon_a.k - 1) if layer.canon_a is not None else 0)
+                + ((layer.canon_c.k - 1) if layer.canon_c is not None else 0)
+            ) * self.cfg.d_model * dtype_bytes
+            if layer.use_swa:
+                return swa_b + canon_b
+            if isinstance(layer.memory, TitansMLPMemory):
+                m_dim = layer.memory.mem_hidden
+                d_h = layer.memory.head_dim
+                n_mat = 4 if layer.memory.use_momentum else 2  # W1, W2 (+ M1, M2) in fp32
+                return ring_b + n_mat * self.cfg.n_heads * m_dim * d_h * 4 + canon_b
+            s_b = self.cfg.n_heads * layer.memory.key_dim * self.cfg.head_dim * 4  # S in fp32
+            return ring_b + s_b + canon_b
 
         for layer in self._prelude_layers():
             total += layer_bytes(layer)
@@ -435,6 +357,12 @@ class HydraOmega(nn.Module):
         for layer in self._coda_layers():
             total += layer_bytes(layer)
         return batch_size * total
+
+    def _embed_tokens(self, tokens: mx.array) -> mx.array:
+        x = self.tok_emb(tokens)
+        if self.embed_scale != 1.0:
+            x = x * mx.array(self.embed_scale, dtype=x.dtype)
+        return x
 
     def _apply_ple_streams(self, x: mx.array, tokens: mx.array, ple_in):
         if self.use_mhc:
@@ -471,9 +399,14 @@ class HydraOmega(nn.Module):
         return (1.0 - g) * h_anchor + g * x
 
     def _run_coda(
-        self, x: mx.array, cache: list[LayerCache] | None, step_offset: int,
-        v0: mx.array | None = None, x0: mx.array | None = None, depth_hist: list[mx.array] | None = None,
-    ) -> tuple[mx.array, list[LayerCache]]:
+        self,
+        x: mx.array,
+        cache: list | None,
+        step_offset: int,
+        v0: mx.array | None = None,
+        x0: mx.array | None = None,
+        depth_hist: list[mx.array] | None = None,
+    ) -> tuple[mx.array, list]:
         out_c = []
         step = step_offset
         for layer in self._coda_layers():
@@ -486,18 +419,16 @@ class HydraOmega(nn.Module):
             step += 1
         return x, out_c
 
-    def __call__(
+    def _forward_backbone(
         self,
         tokens: mx.array,
-        cache: list[LayerCache] | None = None,
+        cache: list | None = None,
         n_loops: int | None = None,
         return_all_exits: bool = False,
     ):
-        """tokens: [B, T] int32 -> (logits [B, T, V], new_cache) or (list[logits_k], new_cache)."""
+        """Single unified backbone execution used by BOTH `__call__` and `forward_hidden`."""
         K = self.cfg.n_loops if n_loops is None else n_loops
-        x = self.tok_emb(tokens)
-        if self.embed_scale != 1.0:
-            x = x * mx.array(self.embed_scale, dtype=x.dtype)
+        x = self._embed_tokens(tokens)
         depth_hist = [x] if self.cfg.attn_res else None
         if self.use_mhc:
             x = mx.repeat(x[:, :, None, :], self.cfg.mhc_streams, axis=2)
@@ -523,11 +454,9 @@ class HydraOmega(nn.Module):
                 new_cache.append(c_out)
             step += 1
 
-        # Anchor input for recurrent depth injection
+        # 2. Looped Core x K (supports dynamic test-time K > train K)
         h_anchor = x
         all_exits = []
-
-        # 2. Looped Core x K (supports dynamic test-time K > train K!)
         core = self._core_layers()
         for loop_idx in range(K):
             if loop_idx > 0:
@@ -547,87 +476,50 @@ class HydraOmega(nn.Module):
                 step += 1
 
             if return_all_exits:
-                # Ouro-style multi-exit readout at every loop step k = 1..K (training: cache is None)
-                x_exit, _ = self._run_coda(x, None, step, v0=v0, x0=x0, depth_hist=list(depth_hist) if depth_hist is not None else None)
+                exit_hist = list(depth_hist) if depth_hist is not None else None
+                x_exit, _ = self._run_coda(x, None, step, v0=v0, x0=x0, depth_hist=exit_hist)
                 all_exits.append(self._project_logits(x_exit))
 
-        # 3. Coda (unlooped decoder from latent reasoning space to vocab logits)
         if return_all_exits:
             return all_exits, new_cache
 
+        # 3. Coda (unlooped decoder)
         x, coda_caches = self._run_coda(x, cache, step, v0=v0, x0=x0, depth_hist=depth_hist)
         if new_cache is not None:
             new_cache.extend(coda_caches)
             if self.ple is not None:
                 new_cache.append(ple_out)
+        return x, new_cache
 
-        return self._project_logits(x), new_cache
+    def __call__(
+        self,
+        tokens: mx.array,
+        cache: list | None = None,
+        n_loops: int | None = None,
+        return_all_exits: bool = False,
+    ):
+        """tokens: [B, T] int32 -> (logits [B, T, V], new_cache) or (list[logits_k], new_cache)."""
+        out, new_cache = self._forward_backbone(
+            tokens, cache=cache, n_loops=n_loops, return_all_exits=return_all_exits
+        )
+        if return_all_exits:
+            return out, new_cache
+        return self._project_logits(out), new_cache
 
     def forward_hidden(
         self,
         tokens: mx.array,
-        cache: list[LayerCache] | None = None,
+        cache: list | None = None,
         n_loops: int | None = None,
-    ) -> tuple[mx.array, list[LayerCache] | None]:
+    ) -> tuple[mx.array, list | None]:
         """Run full backbone and return pre-LM-head hidden states [B, T, D] + updated cache."""
-        K = self.cfg.n_loops if n_loops is None else n_loops
-        x = self.tok_emb(tokens)
-        if self.embed_scale != 1.0:
-            x = x * mx.array(self.embed_scale, dtype=x.dtype)
-        depth_hist = [x] if self.cfg.attn_res else None
-        if self.use_mhc:
-            x = mx.repeat(x[:, :, None, :], self.cfg.mhc_streams, axis=2)
-        x0 = x if self.cfg.x0_residual else None
-        v0 = None
-        new_cache = [] if cache is not None else None
-        ple_in = cache[-1] if (cache is not None and self.ple is not None) else None
-        ple_out = None
-        step = 0
-
-        for layer in self._prelude_layers():
-            x = self._apply_depth_attn_res(x, depth_hist, step)
-            if self.ple is not None and step == self.ple_layer:
-                x, ple_out = self._apply_ple_streams(x, tokens, ple_in)
-            c_in = cache[step] if cache is not None else None
-            if self.cfg.value_residual and v0 is None:
-                x, c_out, v0 = layer(x, c_in, loop_idx=0, x0=x0, return_v=True)
-            else:
-                x, c_out = layer(x, c_in, loop_idx=0, v0=v0, x0=x0)
-            self._record_depth(depth_hist, x)
-            if new_cache is not None:
-                new_cache.append(c_out)
-            step += 1
-
-        h_anchor = x
-        core = self._core_layers()
-        for loop_idx in range(K):
-            if loop_idx > 0:
-                x = self._apply_loop_inject(h_anchor, x, loop_idx)
-            for layer in core:
-                x = self._apply_depth_attn_res(x, depth_hist, step)
-                if self.ple is not None and loop_idx == 0 and step == self.ple_layer:
-                    x, ple_out = self._apply_ple_streams(x, tokens, ple_in)
-                c_in = cache[step] if cache is not None else None
-                if self.cfg.value_residual and v0 is None:
-                    x, c_out, v0 = layer(x, c_in, loop_idx=loop_idx, x0=x0, return_v=True)
-                else:
-                    x, c_out = layer(x, c_in, loop_idx=loop_idx, v0=v0, x0=x0)
-                self._record_depth(depth_hist, x)
-                if new_cache is not None:
-                    new_cache.append(c_out)
-                step += 1
-
-        x, coda_caches = self._run_coda(x, cache, step, v0=v0, x0=x0, depth_hist=depth_hist)
-        if new_cache is not None:
-            new_cache.extend(coda_caches)
-            if self.ple is not None:
-                new_cache.append(ple_out)
+        x, new_cache = self._forward_backbone(tokens, cache=cache, n_loops=n_loops, return_all_exits=False)
         if self.use_mhc:
             x = mx.mean(x, axis=2)
         return x, new_cache
 
     def loss_with_mtp(self, seq_full: mx.array, mtp_lambda: float = 0.3) -> mx.array:
-        """DeepSeek-V3 / Qwen4 Multi-Token Prediction loss on seq_full [B, T + 1 + n_mtp]."""
+        """Multi-Token Prediction loss on seq_full [B, T + 1 + n_mtp]."""
         K = len(self.mtp)
         T = seq_full.shape[1] - 1 - K
         h0, _ = self.forward_hidden(seq_full[:, :T])
@@ -638,9 +530,7 @@ class HydraOmega(nn.Module):
         h_cur = h0
         l_mtp = mx.array(0.0, dtype=mx.float32)
         for k, head in enumerate(self.mtp):
-            e_nxt = self.tok_emb(seq_full[:, 1 + k : T + 1 + k])
-            if self.embed_scale != 1.0:
-                e_nxt = e_nxt * mx.array(self.embed_scale, dtype=e_nxt.dtype)
+            e_nxt = self._embed_tokens(seq_full[:, 1 + k : T + 1 + k])
             h_cur = head(h_cur, e_nxt)
             lg_k = self._project_logits(h_cur)
             l_mtp = l_mtp + mx.mean(nn.losses.cross_entropy(lg_k.astype(mx.float32), seq_full[:, 2 + k : T + 2 + k]))
@@ -652,7 +542,7 @@ class HydraOmega(nn.Module):
         max_new_tokens: int = 128,
         draft_k: int | None = None,
     ) -> tuple[list[int], dict]:
-        """100% EXACT lossless greedy speculative decoding using built-in MTP heads!"""
+        """100% EXACT lossless greedy speculative decoding using built-in MTP heads."""
         K = len(self.mtp) if draft_k is None else min(draft_k, len(self.mtp))
         assert K >= 1, "MTP heads required for speculative_generate"
         cache = self.init_cache(batch_size=1, dtype=self.tok_emb.weight.dtype)
@@ -665,32 +555,26 @@ class HydraOmega(nn.Module):
         emitted = [tok]
         n_steps = 0
         total_accepted = 0
-        import time as _time
-        t_dec0 = _time.perf_counter()
+        t_dec0 = time.perf_counter()
 
         while len(emitted) < max_new_tokens:
-            # 1. Draft K tokens with stateless MTP heads (<0.2ms!)
             h_d = h_last
             t_d = tok
             drafts: list[int] = []
             for ki in range(K):
-                e_d = self.tok_emb(mx.array([[t_d]], dtype=mx.int32))
-                if self.embed_scale != 1.0:
-                    e_d = e_d * mx.array(self.embed_scale, dtype=e_d.dtype)
+                e_d = self._embed_tokens(mx.array([[t_d]], dtype=mx.int32))
                 h_d = self.mtp[ki](h_d, e_d)
                 lg_d = self._project_logits(h_d)
                 t_d = int(mx.argmax(lg_d[0, 0]).item())
                 drafts.append(t_d)
 
-            # 2. Verify [tok, d1, ..., dK] in ONE T=(K+1) pass (O(1) shallow snapshot of cache!)
             cache_snap = list(cache)
             ver_in = [tok] + drafts
             ver_h, cache_after_all = self.forward_hidden(mx.array([ver_in], dtype=mx.int32), cache_snap)
             ver_lg = self._project_logits(ver_h)
-            ver_toks = mx.argmax(ver_lg[0], axis=-1).tolist()  # [v0, v1, ..., vK]
+            ver_toks = mx.argmax(ver_lg[0], axis=-1).tolist()
             n_steps += 1
 
-            # 3. Count exact consecutive draft matches
             n_match = 0
             for ki in range(K):
                 if ver_toks[ki] == drafts[ki]:
@@ -698,7 +582,6 @@ class HydraOmega(nn.Module):
                 else:
                     break
 
-            # Emit matched drafts + exact verified next token!
             new_toks = drafts[:n_match] + [ver_toks[n_match]]
             emitted.extend(new_toks)
             total_accepted += len(new_toks)
@@ -706,10 +589,8 @@ class HydraOmega(nn.Module):
             h_last = ver_h[:, n_match : n_match + 1, :]
 
             if n_match == K:
-                # All K drafts accepted -> keep cache_after_all directly (ZERO rollback!)
                 cache = cache_after_all
             else:
-                # Zero-recompute O(1) rollback using already-computed intermediate states!
                 keep_steps = n_match + 1
                 rolled = []
                 can_zero_rollback = True
@@ -728,13 +609,15 @@ class HydraOmega(nn.Module):
                         k_tr = c_new.k[:, :, :-n_trim, :] if n_trim > 0 else c_new.k
                         v_tr = c_new.v[:, :, :-n_trim, :] if n_trim > 0 else c_new.v
                         if c_new.k_sum is not None:
-                            # Trim BSA k_sum/k_sem_tail consistently to exact position (c_old.pos + keep_steps)
                             B_blk = self.cfg.bsa_block_size
                             new_pos = c_old.pos + keep_steps
                             n_blk_keep = new_pos // B_blk
                             k_sum_tr = c_new.k_sum[:, :, :n_blk_keep, :]
-                            # Reconstruct tail cleanly from old tail + newly accepted slice (<= 3 tokens!)
-                            if c_new.k_sem_tail is not None and c_new.k_sem_tail.shape[2] >= n_trim and n_blk_keep == c_new.k_sum.shape[2]:
+                            if (
+                                c_new.k_sem_tail is not None
+                                and c_new.k_sem_tail.shape[2] >= n_trim
+                                and n_blk_keep == c_new.k_sum.shape[2]
+                            ):
                                 tail_tr = c_new.k_sem_tail[:, :, :-n_trim, :]
                             else:
                                 can_zero_rollback = False
@@ -743,7 +626,6 @@ class HydraOmega(nn.Module):
                         else:
                             rolled.append(SWACache(k=k_tr, v=v_tr, pos=c_old.pos + keep_steps))
                     elif isinstance(c_new, PLECache):
-                        # Reconstruct exact 2-token history after ver_in[:keep_steps] (u32 +1 shifted inside PLECache!)
                         prev_u = c_old.prev_toks
                         acc_u = mx.array([ver_in[:keep_steps]], dtype=mx.int32) + 1
                         hist_p = mx.concatenate([prev_u, acc_u], axis=1)
@@ -757,43 +639,41 @@ class HydraOmega(nn.Module):
                     _, cache = self.forward_hidden(mx.array([ver_in[:keep_steps]], dtype=mx.int32), cache_snap)
             mx.eval(h_last)
 
-        dec_s = _time.perf_counter() - t_dec0
-        emitted = emitted[:max_new_tokens]
-        return emitted, {"n_steps": n_steps, "mean_accept": total_accepted / max(n_steps, 1), "decode_s": dec_s}
+        dec_s = time.perf_counter() - t_dec0
+        return emitted[:max_new_tokens], {
+            "n_steps": n_steps,
+            "mean_accept": total_accepted / max(n_steps, 1),
+            "decode_s": dec_s,
+        }
 
     def benchmark_speculative_decode(self, prompt_tokens: list[int], n_tokens: int = 128) -> dict:
         """Wall-clock apples-to-apples Greedy vs MTP Speculative Decode + bit-exact verification."""
-        import time as _time
-
-        # Baseline 1-token-at-a-time greedy
         cache = self.init_cache(batch_size=1, dtype=self.tok_emb.weight.dtype)
         lg, cache = self(mx.array([prompt_tokens], dtype=mx.int32), cache)
         nxt = mx.argmax(lg[:, -1:, :], axis=-1).astype(mx.int32)
         mx.eval(nxt)
         base_out = [int(nxt.item())]
-        t0 = _time.perf_counter()
+        t0 = time.perf_counter()
         for _ in range(n_tokens - 1):
             lg, cache = self(nxt, cache)
             nxt = mx.argmax(lg[:, -1:, :], axis=-1).astype(mx.int32)
             mx.eval(nxt)
             base_out.append(int(nxt.item()))
-        base_dt = _time.perf_counter() - t0
-        base_tps = n_tokens / max(base_dt, 1e-6)
+        base_dt = time.perf_counter() - t0
+        base_tps = (n_tokens - 1) / max(base_dt, 1e-6)
 
-        # Warmup + measure best draft_k in [1 .. len(self.mtp)]
         best = None
         for dk in range(1, len(self.mtp) + 1):
             self.speculative_generate(prompt_tokens[:64], max_new_tokens=16, draft_k=dk)
             spec_out, stats = self.speculative_generate(prompt_tokens, max_new_tokens=n_tokens, draft_k=dk)
             spec_tps = (n_tokens - 1) / max(stats["decode_s"], 1e-6)
-            exact = (spec_out == base_out)
             res = {
                 "draft_k": dk,
-                "base_tps": (n_tokens - 1) / max(base_dt, 1e-6),
+                "base_tps": base_tps,
                 "spec_tps": spec_tps,
-                "speedup": spec_tps / max((n_tokens - 1) / max(base_dt, 1e-6), 1e-6),
+                "speedup": spec_tps / max(base_tps, 1e-6),
                 "mean_accept": stats["mean_accept"],
-                "exact_match": exact,
+                "exact_match": (spec_out == base_out),
             }
             if best is None or res["spec_tps"] > best["spec_tps"]:
                 best = res
@@ -806,7 +686,7 @@ class HydraOmega(nn.Module):
         temperature: float = 0.7,
         n_loops: int | None = None,
     ) -> list[int]:
-        """O(1)-RAM autoregressive generation (supports dynamic test-time `n_loops`!)."""
+        """O(1)-RAM autoregressive generation (supports dynamic test-time `n_loops`)."""
         cache = self.init_cache(batch_size=1, n_loops=n_loops)
         x = mx.array([prompt_tokens], dtype=mx.int32)
         logits, cache = self(x, cache, n_loops=n_loops)
@@ -824,16 +704,11 @@ class HydraOmega(nn.Module):
         return out
 
     def update_moe_biases(self, tokens: mx.array, gamma: float = 0.01) -> None:
-        """DeepSeek-V3 Aux-Loss-Free Load Balancing update (call every ~16 steps on 1-2 sequences).
-
-        Measures empirical expert selection load per layer and shifts `routing_bias` by
-        `-gamma * sign(load_e - 1/E)` without touching LM cross-entropy gradients!
-        """
+        """DeepSeek-V3 Aux-Loss-Free Load Balancing update (shifts `routing_bias` without touching LM grads)."""
         if not self.cfg.moe_balance:
             return
-        x = self.tok_emb(tokens)
-        if self.embed_scale != 1.0:
-            x = x * mx.array(self.embed_scale, dtype=x.dtype)
+        x = self._embed_tokens(tokens)
+        depth_hist = [x] if self.cfg.attn_res else None
         if self.use_mhc:
             x = mx.repeat(x[:, :, None, :], self.cfg.mhc_streams, axis=2)
         x0 = x if self.cfg.x0_residual else None
@@ -841,54 +716,48 @@ class HydraOmega(nn.Module):
         E = self.cfg.n_experts
         K = self.cfg.top_k
         target = 1.0 / E
+
         for idx, blk in enumerate(self.layers):
+            x = self._apply_depth_attn_res(x, depth_hist, idx)
             if self.ple is not None and idx == self.ple_layer:
                 x, _ = self._apply_ple_streams(x, tokens, None)
             if x0 is not None and blk.x0_scale is not None:
                 x = x + blk.x0_scale.astype(x.dtype) * x0
             ret_v = self.cfg.value_residual and (v0 is None)
+
             if self.use_mhc:
                 x_in1, g1 = blk.mhc1.read(x)
-                xn1 = blk.ln1(x_in1)
-                if blk.canon_a is not None:
-                    xn1, _ = blk.canon_a(xn1)
-                mr = blk.memory(xn1, v0=v0, return_v=ret_v)
-                if ret_v:
-                    gla_out, conv_delta, _, v0 = mr
-                else:
-                    gla_out, conv_delta, _ = mr
-                mid = blk.mhc1.write(x, conv_delta + gla_out, g1)
-                x_in2, g2 = blk.mhc2.read(mid)
-                xm = blk.ln2(x_in2)
-                if blk.canon_c is not None:
-                    xm, _ = blk.canon_c(xm)
             else:
-                xn1 = blk.ln1(x)
-                if blk.canon_a is not None:
-                    xn1, _ = blk.canon_a(xn1)
-                mr = blk.memory(xn1, v0=v0, return_v=ret_v)
-                if ret_v:
-                    gla_out, conv_delta, _, v0 = mr
-                else:
-                    gla_out, conv_delta, _ = mr
-                mid = x + conv_delta + gla_out
-                xm = blk.ln2(mid)
-                if blk.canon_c is not None:
-                    xm, _ = blk.canon_c(xm)
+                x_in1 = x
+            xn1 = blk.ln1(x_in1)
+            if blk.canon_a is not None:
+                xn1, _ = blk.canon_a(xn1)
+            mr = blk.memory(xn1, v0=v0, return_v=ret_v)
+            if ret_v:
+                gla_out, conv_delta, _, v0 = mr
+            else:
+                gla_out, conv_delta, _ = mr
+            mid = blk.mhc1.write(x, conv_delta + gla_out, g1) if self.use_mhc else (x + conv_delta + gla_out)
+
+            if self.use_mhc:
+                x_in2, g2 = blk.mhc2.read(mid)
+            else:
+                x_in2 = mid
+            xm = blk.ln2(x_in2)
+            if blk.canon_c is not None:
+                xm, _ = blk.canon_c(xm)
+
             scores = blk.moe.router(xm).astype(mx.float32)
             sel = scores + blk.moe.routing_bias
             top_idx = mx.argpartition(-sel, kth=K - 1, axis=-1)[..., :K]
-            # Vectorized one-hot expert load count on GPU (zero host sync per layer!)
             oh = mx.equal(top_idx[..., None], mx.arange(E, dtype=top_idx.dtype))
-            load = mx.mean(oh.astype(mx.float32), axis=(0, 1, 2))  # sums to 1.0
+            load = mx.mean(oh.astype(mx.float32), axis=(0, 1, 2))
             delta = mx.where(load > target, -gamma, mx.where(load < target, gamma, 0.0))
             blk.moe.routing_bias = mx.clip(blk.moe.routing_bias + delta, -4.0, 4.0)
-            ffn_d = blk.moe(xm)
-            if blk.butterfly is not None:
-                ffn_d = ffn_d + blk.butterfly(xm)
-            if blk.shared_ffn is not None:
-                ffn_d = ffn_d + blk.shared_ffn(xm)
+
+            ffn_d = blk._ffn_delta(xm)
             x = blk.mhc2.write(mid, ffn_d, g2) if self.use_mhc else (mid + ffn_d)
+            self._record_depth(depth_hist, x)
         mx.eval([blk.moe.routing_bias for blk in self.layers])
 
 

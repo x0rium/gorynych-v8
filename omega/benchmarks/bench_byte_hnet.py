@@ -33,8 +33,7 @@ import numpy as np
 from mlx.utils import tree_flatten
 
 from hydra_omega import Gorynych, GorynychConfig, MuonAdamW
-from hydra_omega.deepseek_v4_baseline import DeepSeekV4Config, DeepSeekV4Mini
-from hydra_omega.hnet import HNetConfig, HNetGorynych
+from hydra_omega.baselines import DeepSeekV4Config, DeepSeekV4Mini, HNetConfig, HNetGorynych
 
 LN2 = math.log(2.0)
 

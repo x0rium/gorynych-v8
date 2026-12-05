@@ -25,7 +25,7 @@ omega/
 │   └── eval_gorynych_35b_v4.py / train_gorynych_35b_*.py / transplant_qwen35.py / train_gorynych_ru.py
 ├── benchmarks/                # Active 2026 frontier benchmarks (Showdowns 16–32) + archive/ (Showdowns 1–14)
 ├── tests/
-│   └── test_invariants.py     # 39 GPU mathematical, causality, Prefill==Decode & Metal VJP invariants
+│   └── test_invariants.py     # 40 GPU mathematical, causality, Prefill==Decode & Metal VJP invariants
 └── train.py / train_125m.py / eval_iq.py / fetch_iq_data.py / generate.py
 ```
 
@@ -36,7 +36,7 @@ cd omega
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python mlx numpy tiktoken tokenizers pyarrow requests
 
-# 1. Verify all 39 GPU invariants (causality, Prefill==Decode, 14 Metal kernels & VJPs)
+# 1. Verify all 40 GPU invariants (causality, Prefill==Decode, 14 Metal kernels & VJPs)
 .venv/bin/python tests/test_invariants.py
 
 # 2. Run 2026 Frontier Arena (Showdowns 26–32)

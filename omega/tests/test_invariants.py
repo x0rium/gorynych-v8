@@ -19,7 +19,7 @@ from hydra_omega import (
     bsa_mean_score_fast,
     fwht,
 )
-from hydra_omega.bsa_kernels import dequantize_int8_per_token
+from hydra_omega.kernels import dequantize_int8_per_token
 from transplants import Gorynych35B, Gorynych35BConfig
 
 
@@ -216,7 +216,7 @@ def main():
 
     # HYDRA-v6: Signed Orthogonal Padé Keys (exact Metal Fwd+VJP vs MLX autograd + full Causality/WY==Decode!)
     from hydra_omega.kernels import pade_signed_l2_norm_fast
-    from hydra_omega.pade import init_gla_pade, pade_rational
+    from hydra_omega.blocks.pade import init_gla_pade, pade_rational
     for hd in (64, 128):
         mx.random.seed(123 + hd)
         xk = mx.random.normal((2, 4, 32, hd))
@@ -337,6 +337,9 @@ def main():
 
     # Showdown 32: Inkling 2 Mini Block Attention Residuals (AttnRes) + Zero-Init Cross-Pass Looped Core!
     test_inkling_attnres_loop()
+
+    # Phase 2 Architecture Invariant: Unified backbone (__call__ == forward_hidden) + exact cache accounting + presets
+    test_unified_backbone_and_cache_accounting()
 
     print("\nALL MATHEMATICAL INVARIANTS PASSED!")
 
@@ -847,8 +850,8 @@ def test_titans_mlp_memory():
 
 
 def test_titans_metal_kernel_vjp():
-    from hydra_omega.titans_kernels import titans_chunk_scan_fast
-    from hydra_omega.titans_memory import _silu_and_grad, _smooth_clip_frob
+    from hydra_omega.kernels.titans_kernels import titans_chunk_scan_fast
+    from hydra_omega.mixers.titans import _silu_and_grad, _smooth_clip_frob
 
     def ref_scan(Q, K, V, eta, aC, muC, W1_0, W2_0, W1_in, W2_in, M1_in, M2_in):
         W1, W2, M1, M2 = W1_in, W2_in, M1_in, M2_in
@@ -903,7 +906,7 @@ def test_titans_metal_kernel_vjp():
 
 
 def test_mhc_and_gorynych_v6():
-    from hydra_omega.mhc import sinkhorn_knopp
+    from hydra_omega.blocks.mhc import sinkhorn_knopp
 
     mx.random.seed(2626)
     # 1. Exact Birkhoff polytope doubly-stochastic check + 14th Metal Kernel Sinkhorn-4x4 VJP!
@@ -944,7 +947,7 @@ def test_mhc_and_gorynych_v6():
 
 
 def test_deepseek_v4_mini_baseline():
-    from hydra_omega.deepseek_v4_baseline import DeepSeekV4Config, DeepSeekV4Mini
+    from hydra_omega.baselines import DeepSeekV4Config, DeepSeekV4Mini
 
     mx.random.seed(2640)
     cfg = DeepSeekV4Config(
@@ -1018,7 +1021,7 @@ def test_stiefel_manifold_muon():
 
 
 def test_hnet_dynamic_chunking():
-    from hydra_omega.hnet import HNetConfig, HNetGorynych
+    from hydra_omega.baselines import HNetConfig, HNetGorynych
 
     mx.random.seed(2828)
     cfg = HNetConfig(
@@ -1092,7 +1095,7 @@ def test_hnet_dynamic_chunking():
 
 
 def test_byte_hnet_ema_multiwidth():
-    from hydra_omega.hnet import HNetConfig, HNetGorynych, _parallel_ema_scan
+    from hydra_omega.baselines import HNetConfig, HNetGorynych, _parallel_ema_scan
 
     mx.random.seed(2929)
     # 1. Exact O(log M) parallel EMA scan == sequential recurrence (Fwd + VJP w.r.t. z, p, init_z on non-pow2 M=37!)
@@ -1300,6 +1303,39 @@ def test_inkling_attnres_loop():
     k3_err = float(mx.max(mx.abs(mx.concatenate(st3, axis=1) - lg_k3)).item())
     assert k3_err < 5e-3, f"Inkling K=3 extrapolation Prefill != Decode: {k3_err}"
     print(f"[TEST] Showdown 32 Inkling+AttnRes  | AttnResG={ar_nz}/{len(m.attn_res_blocks)} InkGateG={ik_nz}/{len(m.inkling_gates)} | DynK=3 Pre==Dec={k3_err:.2e} OK")
+
+
+def test_unified_backbone_and_cache_accounting():
+    mx.random.seed(4040)
+    # 1. Verify canonical presets instantiate with exact effective layer counts
+    assert OmegaConfig.gorynych_v7_45m().n_effective_layers == 8
+    assert OmegaConfig.gorynych_v7_looped_45m().n_effective_layers == 12
+    assert OmegaConfig.gorynych_v7_125m().n_effective_layers == 12
+
+    # 2. Verify __call__ == _project_logits(forward_hidden) bit-exact on full heterogeneous looped v7 stack
+    cfg = OmegaConfig(
+        vocab_size=256, d_model=128, n_layers=6, n_heads=4, key_expand=1,
+        n_prelude=1, n_coda=1, n_loops=2, inkling_loop=True, attn_res=True,
+        givens_layers=(1,), titans_layers=(3,), titans_hidden_mult=1.0, titans_chunk_size=16, titans_momentum=True,
+        mhc_streams=4, value_residual=True, x0_residual=False, canon_conv=True,
+        swa_every=3, swa_window=16, swa_kv_heads=2, qk_norm=True, rope_base=1_000_000.0,
+        bsa_block_size=8, bsa_top_blocks=2, ple_layer=1, ple_table_size=2048, ple_dim=32,
+        n_experts=4, top_k=2, moe_balance=True, shared_ffn_dim=128,
+        gated_decay=True, signed_keys=True, tie_embeddings=True,
+    )
+    m = HydraOmega(cfg); mx.eval(m.parameters())
+    tok = mx.random.randint(0, 256, shape=(2, 32), dtype=mx.int32)
+    lg_direct, _ = m(tok)
+    h, _ = m.forward_hidden(tok)
+    lg_hidden = m._project_logits(h)
+    diff = float(mx.max(mx.abs(lg_direct - lg_hidden)).item())
+    assert diff == 0.0, f"Unified backbone drift between __call__ and forward_hidden: {diff}"
+
+    # 3. Verify cache_bytes() reflects Titans-MLP & Canon-AC rings accurately (> 0 and monotonic with K)
+    cb2 = m.cache_bytes(batch_size=1, dtype_bytes=2, n_loops=2)
+    cb3 = m.cache_bytes(batch_size=1, dtype_bytes=2, n_loops=3)
+    assert cb3 > cb2 > 0, f"Invalid cache_bytes: K=2 -> {cb2}, K=3 -> {cb3}"
+    print(f"[TEST] Unified Backbone & Cache     | call==fwd_hidden diff={diff:.1e} | Cache K2={cb2//1024}KB K3={cb3//1024}KB OK")
 
 
 if __name__ == "__main__":

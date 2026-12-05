@@ -9,9 +9,7 @@ from pathlib import Path
 import mlx.core as mx
 import tiktoken
 
-from hydra_omega import HydraOmega, OmegaConfig
-from hydra_omega.memory import LayerCache, SWACache
-from hydra_omega.ple import PLECache
+from hydra_omega import HydraOmega, LayerCache, OmegaConfig, PLECache, SWACache
 
 
 def _cache_arrays(cache) -> list[mx.array]:

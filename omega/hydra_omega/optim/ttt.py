@@ -12,7 +12,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_unflatten
 
-from .model import HydraOmega
+from ..model import HydraOmega
 
 
 def _ttt_param_filter(path: str, mode: str) -> bool:

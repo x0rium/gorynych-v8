@@ -25,7 +25,8 @@ from dataclasses import dataclass
 import mlx.core as mx
 import mlx.nn as nn
 
-from .kernels import (
+from ..blocks.pade import init_gla_pade, pade_positive_kernel, pade_rational
+from ..kernels.metal_delta import (
     can_use_dilconv,
     can_use_pade_l2,
     dilconv_softsign_fast,
@@ -33,8 +34,7 @@ from .kernels import (
     pade_pos_l2_norm_fast,
     pade_signed_l2_norm_fast,
 )
-from .pade import init_gla_pade, pade_positive_kernel, pade_rational
-from .titans_kernels import can_use_titans_scan, titans_chunk_scan_fast
+from ..kernels.titans_kernels import can_use_titans_scan, titans_chunk_scan_fast
 
 
 @dataclass

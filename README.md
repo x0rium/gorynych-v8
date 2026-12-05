@@ -44,7 +44,7 @@ hydra-uma/
 │   ├── hydra_omega/           # Pure from-scratch «Горыныч v7» package
 │   ├── transplants/           # Surgical Qwen3.5 (0.65B) & Qwen4 (35B-A3B v4.5) Metal transplants
 │   ├── benchmarks/            # Active 2026 frontier benchmarks (+ archive/ for early runs)
-│   ├── tests/                 # 39 strict GPU mathematical, causality & Metal VJP invariants
+│   ├── tests/                 # 40 strict GPU mathematical, causality & Metal VJP invariants
 │   └── train*.py / eval_iq.py / generate.py
 └── archive/
     └── phase1_c/              # Archived Phase-1 pure-C / AMX research prototypes
@@ -57,7 +57,7 @@ cd omega
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python mlx numpy tiktoken tokenizers pyarrow requests
 
-# 1. Verify all 39 GPU mathematical & Metal kernel invariants
+# 1. Verify all 40 GPU mathematical & Metal kernel invariants
 .venv/bin/python tests/test_invariants.py
 
 # 2. Run 2026 Frontier Arena (Gorynych v7 vs DeepSeek-V4-Mini)

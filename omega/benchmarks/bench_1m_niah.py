@@ -25,7 +25,7 @@ import mlx.core as mx
 import numpy as np
 from tokenizers import Tokenizer
 
-from hydra_omega.bsa_kernels import PagedINT8BSACache
+from hydra_omega.kernels import PagedINT8BSACache
 from transplants.gorynych_qwen import (
     GorynychQwen,
     load_gorynych_adapters,

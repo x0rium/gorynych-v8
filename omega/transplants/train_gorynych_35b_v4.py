@@ -89,7 +89,7 @@ def prepare_corpora(donor_dir: Path, tok: Tokenizer) -> dict[str, np.ndarray]:
     code_sources: list[Path] = []
     if (ROOT_DIR / "data" / "big_code_corpus.txt").exists():
         code_sources.append(ROOT_DIR / "data" / "big_code_corpus.txt")
-    for pat in ("omega/hydra_omega/*.py", "omega/benchmarks/*.py", "omega/*.py", "blocks/*.c", "engine/*.c", "harness/*.c"):
+    for pat in ("omega/hydra_omega/**/*.py", "omega/transplants/*.py", "omega/benchmarks/*.py", "omega/*.py", "archive/phase1_c/**/*.c"):
         code_sources.extend(sorted(ROOT_DIR.glob(pat)))
     for sp in code_sources:
         txt = sp.read_text(errors="ignore")

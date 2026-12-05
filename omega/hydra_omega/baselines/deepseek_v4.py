@@ -17,8 +17,8 @@ from dataclasses import dataclass
 import mlx.core as mx
 import mlx.nn as nn
 
-from .mhc import ManifoldHyperConnection
-from .ple import PLECache, PatternLookupEmbedding
+from ..blocks.mhc import ManifoldHyperConnection
+from ..blocks.ple import PLECache, PatternLookupEmbedding
 
 
 @dataclass

@@ -20,8 +20,7 @@ import mlx.nn as nn
 import numpy as np
 from mlx.utils import tree_flatten
 
-from hydra_omega import HydraOmega, LlamaBaseline, LlamaConfig, MuonAdamW, OmegaConfig
-from hydra_omega.memory import LayerCache, SWACache
+from hydra_omega import HydraOmega, LayerCache, LlamaBaseline, LlamaConfig, MuonAdamW, OmegaConfig, SWACache
 
 
 def count_params(model) -> int:

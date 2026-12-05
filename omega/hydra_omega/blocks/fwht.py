@@ -4,7 +4,7 @@ import math
 import mlx.core as mx
 import mlx.nn as nn
 
-from .kernels import butterfly2_pade_fast, can_use_fused_b2, fwht_fast
+from ..kernels.metal_delta import butterfly2_pade_fast, can_use_fused_b2, fwht_fast
 from .pade import init_expert_pade, pade_rational
 
 

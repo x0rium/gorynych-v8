@@ -21,9 +21,9 @@ from dataclasses import dataclass
 import mlx.core as mx
 import mlx.nn as nn
 
-from .config import OmegaConfig
-from .model import HydraOmegaBlock
-from .ple import PLECache, PatternLookupEmbedding
+from ..blocks.ple import PLECache, PatternLookupEmbedding
+from ..config import OmegaConfig
+from ..model import HydraOmegaBlock
 
 
 @dataclass
