@@ -251,6 +251,7 @@ def main() -> None:
         upgrades_path=upgrades_path,
     )
     model.freeze()  # Inference mode -> activates fused Metal Kernel 11 (Padé-SwiGLU) at full speed!
+    model.eval()
     print(f"Ready in {time.perf_counter()-t0:.1f}s | Active UMA: {mx.get_active_memory()/1024**3:.2f} GB\n", flush=True)
 
     if args.chat:
@@ -271,6 +272,7 @@ def main() -> None:
                 if len(ids) < 8:
                     print("  [TTT] Нужен текст подлиннее (>= 8 токенов).")
                     continue
+                model.train()
                 n_p = model.freeze_for_ttt_pade(include_pade_glu=False)
                 x_c = mx.array([ids[:-1]], dtype=mx.int32)
                 y_c = mx.array([ids[1:]], dtype=mx.int32)
@@ -281,6 +283,8 @@ def main() -> None:
                     l, g = vg(model)
                     opt.update(model, g)
                     mx.eval(l, model.trainable_parameters(), opt.state)
+                model.freeze()
+                model.eval()
                 print(f"  [TTT-Padé] Адаптировано {n_p:,} весов за {time.perf_counter() - t_a:.2f}s (loss={float(l.item()):.3f}). Используй /rollback для сброса.")
                 continue
             if user_msg == "/rollback" and ttt_snap is not None:

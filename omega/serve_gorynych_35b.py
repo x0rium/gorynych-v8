@@ -149,6 +149,7 @@ def create_app(model: Gorynych35B, tok: Tokenizer, model_id: str, ttt_snap: dict
         if len(ids) < 8:
             return {"status": "error", "detail": "Provide at least 8 tokens for TTT-Padé adaptation."}
         with gpu_lock:
+            model.train()
             n_p = model.freeze_for_ttt_pade(include_pade_glu=False)
             x_c = mx.array([ids[:-1]], dtype=mx.int32)
             y_c = mx.array([ids[1:]], dtype=mx.int32)
@@ -162,6 +163,7 @@ def create_app(model: Gorynych35B, tok: Tokenizer, model_id: str, ttt_snap: dict
                 mx.eval(loss, model.trainable_parameters(), opt.state)
             dt = time.perf_counter() - t0
             model.freeze()
+            model.eval()
             mx.clear_cache()
         return {"status": "ok", "adapted_params": n_p, "steps": req.steps, "seconds": round(dt, 2), "final_loss": round(float(loss.item()), 4)}
 
@@ -205,6 +207,7 @@ def main() -> None:
         upgrades_path=up_path,
     )
     model.freeze()
+    model.eval()
     ttt_snap = {k: mx.array(v) for k, v in extract_gorynych35b_upgrades(model).items()} if args.v4 else None
     app = create_app(model, tok, model_id="gorynych-35b-a3b-v4", ttt_snap=ttt_snap)
     print(f"Serving «Горыныч 35B-A3B v4» OpenAI API at http://{args.host}:{args.port}/v1", flush=True)

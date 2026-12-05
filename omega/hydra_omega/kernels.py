@@ -1582,3 +1582,121 @@ def fused_pade_swiglu_indexed_fast(g: mx.array, u: mx.array, pade: mx.array, idx
         output_dtypes=[g.dtype],
     )
     return out.reshape(orig_shape)
+
+
+# ==============================================================================
+# 10. Single-Launch Fused Givens SO(d) Rotation + DeltaNet Decode Metal Kernel (12th Kernel!)
+#     Exact Cartan-Dieudonne 2D rotation R(theta) = H(k_b) H(k_a) applied to S after DeltaNet step:
+#       S_1 = alpha * S + k1 * b_delta1
+#       S_2 = R(theta) S_1 + 2 * k_b * dv^T    (where k_b = cos(theta/2)*u + sin(theta/2)*w)
+#     Performs BOTH DeltaNet + exact SO(d) rotation in ONE read & ONE write of S!
+# ==============================================================================
+_STEP_GIVENS_CACHE: dict[tuple[int, int], object] = {}
+
+
+def _get_step_givens_kernel(DK: int, DV: int):
+    key = (DK, DV)
+    cached = _STEP_GIVENS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    src = f"""
+        uint bh = threadgroup_position_in_grid.x;
+        uint j = thread_position_in_threadgroup.x; // 0..DV-1
+        uint k_base = bh * {DK}u;
+        uint v_base = bh * {DV}u;
+        uint s_base = bh * {DK * DV}u;
+
+        threadgroup float q_sh[{DK}];
+        threadgroup float k1_sh[{DK}];
+        threadgroup float u_sh[{DK}];
+        threadgroup float w_sh[{DK}];
+        for (uint i = j; i < {DK}u; i += {DV}u) {{
+            q_sh[i]  = float(q_hat[k_base + i]);
+            k1_sh[i] = float(k1_hat[k_base + i]);
+            u_sh[i]  = float(u_vec[k_base + i]);
+            w_sh[i]  = float(w_vec[k_base + i]);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float ah  = float(alpha[bh]);
+        float bt1 = float(beta1[bh]);
+        float th  = float(theta[bh]);
+        float v1j = float(v1[v_base + j]);
+        float dvj = float(dv[v_base + j]);
+
+        // Single pass over S column j computes k1^T S, u^T S, w^T S, u^T k1, w^T k1!
+        float vp1 = 0.0f;
+        float us0 = 0.0f;
+        float ws0 = 0.0f;
+        float uk1 = 0.0f;
+        float wk1 = 0.0f;
+        for (uint i = 0u; i < {DK}u; ++i) {{
+            float sij = float(S[s_base + i * {DV}u + j]);
+            float k1i = k1_sh[i];
+            float ui  = u_sh[i];
+            float wi  = w_sh[i];
+            vp1 += k1i * sij;
+            us0 += ui * sij;
+            ws0 += wi * sij;
+            uk1 += ui * k1i;
+            wk1 += wi * k1i;
+        }}
+        float b_delta1 = bt1 * (v1j - ah * vp1);
+        float pu = ah * us0 + b_delta1 * uk1;
+        float pw = ah * ws0 + b_delta1 * wk1;
+
+        float c_th = cos(th);
+        float s_th = sin(th);
+        float c_h  = cos(0.5f * th);
+        float s_h  = sin(0.5f * th);
+
+        // Exact R(theta) S_1 + 2 * k_b * dv^T = S_1 + coeff_u * u + coeff_w * w
+        float coeff_u = (c_th - 1.0f) * pu - s_th * pw + 2.0f * dvj * c_h;
+        float coeff_w = s_th * pu + (c_th - 1.0f) * pw + 2.0f * dvj * s_h;
+
+        float co = 0.0f;
+        for (uint i = 0u; i < {DK}u; ++i) {{
+            uint idx = s_base + i * {DV}u + j;
+            float s1 = ah * float(S[idx]) + k1_sh[i] * b_delta1;
+            float s_new = s1 + coeff_u * u_sh[i] + coeff_w * w_sh[i];
+            S_new[idx] = s_new;
+            co += q_sh[i] * s_new;
+        }}
+        c_out[v_base + j] = T(co);
+    """
+    k = mx.fast.metal_kernel(
+        name=f"hydra_step_givens_{DK}_{DV}",
+        input_names=["q_hat", "k1_hat", "v1", "beta1", "alpha", "u_vec", "w_vec", "theta", "dv", "S"],
+        output_names=["c_out", "S_new"],
+        source=src,
+    )
+    _STEP_GIVENS_CACHE[key] = k
+    return k
+
+
+def single_step_givens_delta_fast(q_hat, k1_hat, v1, beta1, alpha, u_vec, w_vec, theta, dv, S):
+    """Single-launch fused DeltaNet + exact Cartan-Dieudonne SO(d) rotation R(theta) decode step (1x S traffic!)."""
+    B, H, _, DK = q_hat.shape
+    DV = v1.shape[-1]
+    BH = B * H
+    k = _get_step_givens_kernel(DK, DV)
+    c_out, S_new = k(
+        inputs=[
+            mx.contiguous(q_hat.reshape(BH, DK)),
+            mx.contiguous(k1_hat.reshape(BH, DK)),
+            mx.contiguous(v1.reshape(BH, DV)),
+            mx.contiguous(beta1.reshape(BH).astype(mx.float32)),
+            mx.contiguous(alpha.reshape(BH).astype(mx.float32)),
+            mx.contiguous(u_vec.reshape(BH, DK)),
+            mx.contiguous(w_vec.reshape(BH, DK)),
+            mx.contiguous(theta.reshape(BH).astype(mx.float32)),
+            mx.contiguous(dv.reshape(BH, DV)),
+            mx.contiguous(S.reshape(BH, DK, DV).astype(mx.float32)),
+        ],
+        template=[("T", q_hat.dtype)],
+        grid=(BH * DV, 1, 1),
+        threadgroup=(DV, 1, 1),
+        output_shapes=[(BH, DV), (BH, DK, DV)],
+        output_dtypes=[q_hat.dtype, mx.float32],
+    )
+    return c_out.reshape(B, H, 1, DV), S_new.reshape(B, H, DK, DV)

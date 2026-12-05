@@ -1088,14 +1088,23 @@ def run_stage_eagle3_attn(args: argparse.Namespace, tok: Tokenizer, corpora: dic
     del h_low_np, h_mid_np, h_top_np, tok_np, top_idx_np, top_val_np
     mx.clear_cache()
 
-    # Unfreeze ONLY 1-layer Attention Eagle3DraftModel in FP32!
+    # V5-C Zero-Cold-Start: Warm-start 1-layer Attention EAGLE-3 from dequantized Layer-39 of 35B!
     model.freeze()
     assert model.eagle3 is not None
+    last_attn = next(l for l in reversed(model.model.layers) if l.self_attn is not None)
     model.eagle3.set_dtype(mx.float32)
-    model.eagle3.unfreeze()
-    mx.eval(model.trainable_parameters())
-    n_e3_p = sum(v.size for _, v in tree_flatten(model.trainable_parameters()))
-    print(f"Training 1-Layer Attention EAGLE-3 ({n_e3_p:,} params) for {args.eagle_steps} steps (3-Step TTT + Top-{K_TOP} KL)...", flush=True)
+    model.eagle3.warm_start_from_layer(last_attn.self_attn, last_attn.mlp.shared_expert)
+    mx.eval(model.eagle3.parameters())
+    print("  + Warm-started EAGLE-3 Attention (16Q/2KV HD=256 Gated Partial-RoPE) + Shared SwiGLU from 35B Layer 39!", flush=True)
+
+    # Phase 1 (warmup 250 steps): adapt ONLY fc_fuse + fc_in + norms while keeping Layer-39 Attention intact!
+    model.eagle3.freeze()
+    for sub in (model.eagle3.norm_low, model.eagle3.norm_mid, model.eagle3.norm_top, model.eagle3.fc_fuse,
+                model.eagle3.h_norm, model.eagle3.e_norm, model.eagle3.fc_in, model.eagle3.attn_norm,
+                model.eagle3.ffn_norm, model.eagle3.out_norm):
+        sub.unfreeze()
+    n_p1 = sum(v.size for _, v in tree_flatten(model.trainable_parameters()))
+    print(f"Phase 1 (Adapter Alignment): {n_p1:,} params for 250 steps -> Phase 2 (Full Warm-Start Fine-Tune) for {args.eagle_steps} steps...", flush=True)
 
     opt = optim.AdamW(learning_rate=args.lr, weight_decay=0.01)
 
@@ -1133,15 +1142,25 @@ def run_stage_eagle3_attn(args: argparse.Namespace, tok: Tokenizer, corpora: dic
     vg = nn.value_and_grad(model, eagle3_ttt_loss)
     N_tot = len(seqs)
     t_tr0 = time.perf_counter()
-    warmup = max(40, args.eagle_steps // 15)
+    p1_steps = 250
+    tot_steps = p1_steps + args.eagle_steps
     ema = None
 
-    for step in range(1, args.eagle_steps + 1):
-        if step <= warmup:
-            lr_now = args.lr * (step / warmup)
+    for step in range(1, tot_steps + 1):
+        if step == p1_steps + 1:
+            # Phase 2: Unfreeze full Layer-39-initialized EAGLE-3 with gentle fine-tuning LR!
+            model.eagle3.unfreeze()
+            opt = optim.AdamW(learning_rate=args.lr * 0.4, weight_decay=0.01)
+            vg = nn.value_and_grad(model, eagle3_ttt_loss)
+            n_p2 = sum(v.size for _, v in tree_flatten(model.trainable_parameters()))
+            print(f"  >>> Entering Phase 2: Full Layer-39 EAGLE-3 Fine-Tune ({n_p2:,} params, peak_lr={args.lr*0.4:.2e})", flush=True)
+
+        if step <= p1_steps:
+            lr_now = args.lr * min(1.0, step / 30.0)
         else:
-            prog = (step - warmup) / max(args.eagle_steps - warmup, 1)
-            lr_now = args.lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog)))
+            s2 = step - p1_steps
+            prog = s2 / max(args.eagle_steps, 1)
+            lr_now = (args.lr * 0.4) * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog)))
         opt.learning_rate = lr_now
 
         chosen = []
@@ -1157,10 +1176,10 @@ def run_stage_eagle3_attn(args: argparse.Namespace, tok: Tokenizer, corpora: dic
         mx.eval(loss, gnorm, model.trainable_parameters(), opt.state)
         lv = float(loss.item())
         ema = lv if ema is None else 0.95 * ema + 0.05 * lv
-        if step % 150 == 0 or step == 1 or step == args.eagle_steps:
+        if step % 150 == 0 or step == 1 or step == p1_steps or step == tot_steps:
             dt = time.perf_counter() - t_tr0
             print(
-                f"  step {step:4d}/{args.eagle_steps} | lr={lr_now:.2e} | loss={lv:.4f} (ema {ema:.4f}) "
+                f"  step {step:4d}/{tot_steps} | lr={lr_now:.2e} | loss={lv:.4f} (ema {ema:.4f}) "
                 f"| gnorm={float(gnorm.item()):.2f} | {dt:.1f}s",
                 flush=True,
             )
@@ -1205,9 +1224,398 @@ def run_stage_eagle3_attn(args: argparse.Namespace, tok: Tokenizer, corpora: dic
             )
 
 
+# ==============================================================================
+# STAGE V5-A+B: Exact Cartan-Dieudonne Givens SO(d) R(theta) + Padé-SwiGLU + Anchor KL!
+#   Tests Hypotheses H1 (angles |theta| actually open & push StateTrack higher!)
+#   and H2 (Top-32 Anchor KL to stock 35B eliminates multilingual drift artifacts!).
+# ==============================================================================
+
+def run_stage_v5_givens(args: argparse.Namespace, tok: Tokenizer, corpora: dict[str, np.ndarray]) -> None:
+    print("\n" + "=" * 86)
+    print("STAGE V5-A+B: Cartan-Dieudonne Givens SO(d) R(theta) + 10,240x Padé-SwiGLU + Anchor KL")
+    print("=" * 86, flush=True)
+
+    # 1. Harvest tiny Top-32 stock-35B Anchor KL targets BEFORE loading upgrades (~15s, ~8 MB RAM!)
+    model = load_gorynych_35b(
+        args.donor,
+        bsa_int8_paged=False,
+        ttt_butterfly_layers=args.butterfly_layers,
+        ttt_dtype=mx.float32,
+        use_pade_glu=True,
+        pade_groups=4,
+        use_givens_so=True,
+        givens_rank=args.dp2_rank,
+        grad_checkpoint=True,
+        upgrades_path=None,  # Step-0 == EXACT stock Qwen4-35B-4bit!
+    )
+    model.freeze()
+    model.model.grad_checkpoint = False
+
+    ru_chat_prompts = [
+        "Кто написал «Евгения Онегина» и в чём его главная идея? Ответь в 2 предложениях.",
+        "Объясни пошагово, почему в горах вода закипает при более низкой температуре.",
+        "Почему небо голубое днём и красное на закате? Объясни простым русским языком.",
+        "Объясни разницу между ковалентной и ионной химической связью на простых примерах.",
+        "Напиши на Python функцию проверки сбалансированности скобок `()[]{}` за O(n) и объясни алгоритм.",
+        "В чём главное отличие градиентного спуска с импульсом от AdamW? Ответь кратко по-русски.",
+        "Расскажи в трёх предложениях о значении открытия периодического закона Менделеева.",
+        "Напиши на Python бинарный поиск и объясни, почему его сложность O(log n).",
+        "Explain step by step why ice floats on water and why this matters for aquatic life.",
+        "Compare TCP and UDP protocols: give 3 concrete differences and real-world use cases.",
+        "Why does Newton's third law not cause forces to cancel out when a horse pulls a cart?",
+        "Explain how photosynthesis converts light energy into chemical energy in plants.",
+    ]
+    K_ANC = 32
+    anchor_items: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    print(f"Harvesting Top-{K_ANC} Stock-35B Anchor KL targets ({len(ru_chat_prompts)} ChatML + 24 RU/EN/Code chunks)...", flush=True)
+    for pr in ru_chat_prompts:
+        cp = format_chat(pr)
+        out_txt, _, _ = generate(model, tok, cp, max_new=192)
+        ids = np.asarray(tok.encode(cp + out_txt).ids[: args.seq_len + 1], dtype=np.int32)
+        if len(ids) < 32:
+            continue
+        lg, _ = model(mx.array(ids[:-1][None, :], dtype=mx.int32))
+        lg0 = lg[0]
+        idx = mx.argpartition(-lg0, kth=K_ANC - 1, axis=-1)[:, :K_ANC].astype(mx.uint32)
+        vals = mx.take_along_axis(lg0, idx, axis=-1).astype(mx.float16)
+        mx.eval(idx, vals)
+        anchor_items.append((ids, np.asarray(idx), np.asarray(vals)))
+        del lg, lg0, idx, vals
+
+    rng_a = random.Random(777)
+    for dom in ("ru_train", "en_train", "code_train"):
+        arr = corpora[dom]
+        for _ in range(8):
+            s = rng_a.randint(0, len(arr) - args.seq_len - 2)
+            ids = np.asarray(arr[s : s + args.seq_len + 1], dtype=np.int32)
+            lg, _ = model(mx.array(ids[:-1][None, :], dtype=mx.int32))
+            lg0 = lg[0]
+            idx = mx.argpartition(-lg0, kth=K_ANC - 1, axis=-1)[:, :K_ANC].astype(mx.uint32)
+            vals = mx.take_along_axis(lg0, idx, axis=-1).astype(mx.float16)
+            mx.eval(idx, vals)
+            anchor_items.append((ids, np.asarray(idx), np.asarray(vals)))
+            del lg, lg0, idx, vals
+    mx.clear_cache()
+
+    # 2. Load Stage 1 Padé-SwiGLU + Butterfly-2 weights (keeping Givens SO(d) at exact R(0)=I!)
+    if args.load_upgrades is not None and args.load_upgrades.exists():
+        up_w = mx.load(str(args.load_upgrades))
+        # Load only Padé-SwiGLU and Butterfly-2 (skip any old dp2_ tensors!)
+        filt = [(k, v) for k, v in up_w.items() if (".pade" in k or ".ttt_moe." in k)]
+        model.load_weights(filt, strict=False)
+        print(f"  + Warm-started Padé-SwiGLU + Butterfly-2 from {args.load_upgrades.name} ({len(filt)} tensors)", flush=True)
+
+    model.model.grad_checkpoint = True
+    n_train = model.freeze_for_joint_v4()
+    mx.eval(model.trainable_parameters())
+    print(
+        f"V5-A+B Trainable params: {n_train:,} ({n_train * 4 / 1e6:.2f} MB FP32: 10,240x Padé + 4x Butterfly + 30x Givens SO(d)) | "
+        f"Active UMA: {mx.get_active_memory() / 1e9:.2f} GB",
+        flush=True,
+    )
+
+    val0 = eval_all_domains(model, corpora, seq_len=args.seq_len, n_chunks=12)
+    st_acc0, st_nll0 = eval_state_tracking(model, tok, n_tasks=40)
+    print(
+        f"[Step   0 BASELINE] RU={val0['ru_val'][1]:.3f} | EN={val0['en_val'][1]:.3f} | Code={val0['code_val'][1]:.3f} | "
+        f"StateTrack(40)={st_acc0 * 100:.1f}% (nll={st_nll0:.3f})",
+        flush=True,
+    )
+    best_score = sum(v[0] for v in val0.values()) / 3.0 + 0.35 * st_nll0
+    best_weights = {k: mx.array(v) for k, v in extract_gorynych35b_upgrades(model).items()}
+
+    opt = optim.AdamW(learning_rate=args.lr, weight_decay=0.015)
+
+    def loss_ce(m: Gorynych35B, seq: mx.array) -> mx.array:
+        lg, _ = m(seq[:, :-1])
+        return mx.mean(nn.losses.cross_entropy(lg.astype(mx.float32), seq[:, 1:]))
+
+    def loss_anchor_kl(m: Gorynych35B, seq: mx.array, a_idx: mx.array, a_val: mx.array, lam: float) -> mx.array:
+        lg, _ = m(seq[:, :-1])
+        lg_f = lg.astype(mx.float32)
+        ce = mx.mean(nn.losses.cross_entropy(lg_f, seq[:, 1:]))
+        log_p = lg_f - mx.logsumexp(lg_f, axis=-1, keepdims=True)
+        p_ref = mx.softmax(a_val.astype(mx.float32), axis=-1)
+        # Forward KL(p_stock || p_v5) on Top-32 logits (plus constant -H(p_stock) omitted for grad)
+        kl = -mx.mean(mx.sum(p_ref * mx.take_along_axis(log_p, a_idx, axis=-1), axis=-1))
+        return ce + lam * kl
+
+    vg_ce = nn.value_and_grad(model, loss_ce)
+    vg_kl = nn.value_and_grad(model, loss_anchor_kl)
+    rng = random.Random(2031)
+    t0 = time.perf_counter()
+    warmup = max(20, args.steps // 12)
+    ema_loss = None
+
+    for step in range(1, args.steps + 1):
+        if step <= warmup:
+            lr_now = args.lr * (step / warmup)
+        else:
+            prog = (step - warmup) / max(args.steps - warmup, 1)
+            lr_now = args.lr * (0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * prog)))
+        opt.learning_rate = lr_now
+
+        # 28% StateTrack (no KL, unlocks SO(d) swap/overwrite!) | 27% Stock-Anchor KL (ChatML+RU/EN/Code) | 45% Fresh RU/EN/Code
+        r = rng.random()
+        if r < 0.28:
+            p_ids, a_ids = make_state_tracking_sample(tok, rng, n_vars=rng.randint(6, 12), n_updates=rng.randint(16, 30))
+            seq = mx.array([p_ids + a_ids], dtype=mx.int32)
+            loss, grads = vg_ce(model, seq)
+        elif r < 0.55:
+            ids_np, idx_np, val_np = rng.choice(anchor_items)
+            seq = mx.array(ids_np[None, :], dtype=mx.int32)
+            a_i = mx.array(idx_np[None, :, :], dtype=mx.uint32)
+            a_v = mx.array(val_np[None, :, :], dtype=mx.float16)
+            loss, grads = vg_kl(model, seq, a_i, a_v, args.kl_lambda)
+        else:
+            dom = "ru_train" if r < 0.75 else ("en_train" if r < 0.90 else "code_train")
+            seq = sample_batch(corpora[dom], args.seq_len, batch_size=args.batch, rng=rng)
+            loss, grads = vg_ce(model, seq)
+
+        lv = float(loss.item())
+        if not math.isfinite(lv):
+            print(f"  [WARN] skipping non-finite loss at step {step}", flush=True)
+            continue
+        grads, gnorm = clip_grad_norm(grads, max_norm=0.5)
+        opt.update(model, grads)
+        mx.eval(loss, gnorm, model.trainable_parameters(), opt.state)
+
+        ema_loss = lv if ema_loss is None else 0.94 * ema_loss + 0.06 * lv
+        if step % 40 == 0 or step == 1:
+            dt = time.perf_counter() - t0
+            # Measure actual learned rotation angle scale ||giv_theta.weight|| across all 30 DeltaNet layers!
+            th_norms = [float(mx.mean(mx.abs(l.linear_attn.giv_theta.weight)).item()) for l in model.model.layers if l.linear_attn is not None]
+            th_max = max(float(mx.max(mx.abs(l.linear_attn.giv_theta.weight)).item()) for l in model.model.layers if l.linear_attn is not None)
+            peak_gb = mx.get_peak_memory() / 1e9
+            print(
+                f"  step {step:4d}/{args.steps} | lr={lr_now:.2e} | loss={lv:.4f} (ema {ema_loss:.4f}) "
+                f"| |W_theta| mean={sum(th_norms)/len(th_norms):.4f} max={th_max:.4f} | gnorm={float(gnorm.item()):.2f} "
+                f"| peak={peak_gb:.2f} GB ({dt/60:.1f}m)",
+                flush=True,
+            )
+            mx.clear_cache()
+
+        if step % args.eval_every == 0 or step == args.steps:
+            val = eval_all_domains(model, corpora, seq_len=args.seq_len, n_chunks=12)
+            st_acc, st_nll = eval_state_tracking(model, tok, n_tasks=40)
+            score = sum(v[0] for v in val.values()) / 3.0 + 0.35 * st_nll
+            marker = ""
+            if score < best_score:
+                best_score = score
+                best_weights = {k: mx.array(v) for k, v in extract_gorynych35b_upgrades(model).items()}
+                marker = " *BEST*"
+            print(
+                f"[EVAL step {step:4d}] RU={val['ru_val'][1]:.3f} ({(val['ru_val'][1]/val0['ru_val'][1]-1)*100:+.2f}%) | "
+                f"EN={val['en_val'][1]:.3f} ({(val['en_val'][1]/val0['en_val'][1]-1)*100:+.2f}%) | "
+                f"Code={val['code_val'][1]:.3f} ({(val['code_val'][1]/val0['code_val'][1]-1)*100:+.2f}%) | "
+                f"StateTrack(40)={st_acc*100:.1f}% (nll {st_nll0:.3f}->{st_nll:.3f}){marker}",
+                flush=True,
+            )
+
+    model.load_weights(list(best_weights.items()), strict=False)
+    # Cast Givens projections to BF16 for fastest Metal Kernel 12 streaming decode!
+    for layer in model.model.layers:
+        if layer.linear_attn is not None and layer.linear_attn.use_givens_so:
+            la = layer.linear_attn
+            la.giv_down.set_dtype(mx.bfloat16)
+            la.giv_u.set_dtype(mx.bfloat16)
+            la.giv_w.set_dtype(mx.bfloat16)
+            la.giv_theta.set_dtype(mx.bfloat16)
+            la.giv_dv.set_dtype(mx.bfloat16)
+    model.freeze()
+    model.model.grad_checkpoint = False
+    mx.eval(model.parameters())
+    n_saved = save_gorynych35b_upgrades(model, args.out)
+    print(f"Saved V5-A+B (Givens SO(d) + Padé-SwiGLU + Anchor KL) -> {args.out} ({n_saved} tensors)", flush=True)
+
+    # Immediate Russian cleanliness check (Hypothesis H2: zero multilingual artifacts!)
+    q_ru = format_chat("Кто написал «Евгения Онегина» и в чём его главная идея? Ответь в 2 предложениях.")
+    txt_ru, _, dec_tps = generate(model, tok, q_ru, max_new=96)
+    print(f"[H2 RU Cleanliness @ {dec_tps:.1f} tok/s]: {txt_ru.strip()!r}", flush=True)
+
+
+# ==============================================================================
+# STAGE V5-B: Fast Anchor KL Polish on v4 Champion (Padé-SwiGLU + Butterfly-2 + DP2)
+#   Eliminates multilingual drift (`convencionalностей`) while keeping/lifting 5/5 IQ & StateTrack!
+# ==============================================================================
+
+def run_stage_v5_kl_polish(args: argparse.Namespace, tok: Tokenizer, corpora: dict[str, np.ndarray]) -> None:
+    print("\n" + "=" * 86)
+    print("STAGE V5-B: Anchor KL Polish on 5/5-Sweep v4 Champion (Padé-SwiGLU + Butterfly + DP2)")
+    print("=" * 86, flush=True)
+
+    # 1. Harvest clean Top-32 Stock-35B Anchor KL targets (pure Russian + EN + Code ChatML!)
+    model = load_gorynych_35b(
+        args.donor,
+        bsa_int8_paged=False,
+        ttt_butterfly_layers=args.butterfly_layers,
+        ttt_dtype=mx.float32,
+        use_pade_glu=True,
+        pade_groups=4,
+        use_deltaproduct_2=True,
+        dp2_rank=args.dp2_rank,
+        grad_checkpoint=False,
+        upgrades_path=None,  # Step-0 == EXACT Stock Qwen4-35B-4bit!
+    )
+    model.freeze()
+
+    anchor_prompts = [
+        "Кто написал «Евгения Онегина» и в чём его главная идея? Ответь в 2 предложениях чистым русским языком.",
+        "Объясни простыми словами, почему небо голубое, а закат красный.",
+        "Почему в горах вода закипает при более низкой температуре? Ответь кратко по-русски.",
+        "Расскажи в трёх предложениях о значении открытия периодического закона Менделеева.",
+        "В чём разница между ковалентной и ионной химической связью? Приведи примеры.",
+        "Напиши функцию на Python `is_prime(n: int) -> bool` и укажи её сложность.",
+        "Напиши на Python функцию бинарного поиска и кратко объясни её сложность O(log n).",
+        "В чём главное отличие градиентного спуска с импульсом от AdamW? Ответь кратко.",
+        "Объясни разницу между процессами, потоками и корутинами asyncio в Python.",
+        "Что такое векторные базы данных и зачем нужен алгоритм HNSW?",
+        "Explain step by step why ice floats on water and why this matters for aquatic life.",
+        "Compare TCP and UDP protocols: give 3 concrete differences and real-world use cases.",
+        "Why does Newton's third law not cause forces to cancel out when a horse pulls a cart?",
+        "Explain how photosynthesis converts light energy into chemical energy in plants.",
+        "What is the difference between L1/L2 cache and main memory bandwidth on Apple Silicon?",
+        "Write a concise C function to reverse a singly linked list in-place.",
+    ]
+    K_ANC = 32
+    anchor_items: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    print(f"Harvesting Top-{K_ANC} Stock-35B Anchor KL targets ({len(anchor_prompts)} ChatML + 18 RU/EN/Code)...", flush=True)
+    for pr in anchor_prompts:
+        cp = format_chat(pr)
+        out_txt, _, _ = generate(model, tok, cp, max_new=180)
+        ids = np.asarray(tok.encode(cp + out_txt).ids[: args.seq_len + 1], dtype=np.int32)
+        if len(ids) < 32:
+            continue
+        lg, _ = model(mx.array(ids[:-1][None, :], dtype=mx.int32))
+        lg0 = lg[0]
+        idx = mx.argpartition(-lg0, kth=K_ANC - 1, axis=-1)[:, :K_ANC].astype(mx.uint32)
+        vals = mx.take_along_axis(lg0, idx, axis=-1).astype(mx.float16)
+        mx.eval(idx, vals)
+        anchor_items.append((ids, np.asarray(idx), np.asarray(vals)))
+        del lg, lg0, idx, vals
+
+    rng_a = random.Random(888)
+    for dom in ("ru_train", "en_train", "code_train"):
+        arr = corpora[dom]
+        for _ in range(6):
+            s = rng_a.randint(0, len(arr) - args.seq_len - 2)
+            ids = np.asarray(arr[s : s + args.seq_len + 1], dtype=np.int32)
+            lg, _ = model(mx.array(ids[:-1][None, :], dtype=mx.int32))
+            lg0 = lg[0]
+            idx = mx.argpartition(-lg0, kth=K_ANC - 1, axis=-1)[:, :K_ANC].astype(mx.uint32)
+            vals = mx.take_along_axis(lg0, idx, axis=-1).astype(mx.float16)
+            mx.eval(idx, vals)
+            anchor_items.append((ids, np.asarray(idx), np.asarray(vals)))
+            del lg, lg0, idx, vals
+    mx.clear_cache()
+
+    # 2. Load our 5/5-sweep v4 Deep Joint checkpoint & cast DP2 to FP32 for clean polish!
+    assert args.load_upgrades is not None and args.load_upgrades.exists()
+    up_w = mx.load(str(args.load_upgrades))
+    filt = [(k, v) for k, v in up_w.items() if (".pade" in k or ".ttt_moe." in k or ".dp2_" in k)]
+    model.load_weights(filt, strict=False)
+    for layer in model.model.layers:
+        if layer.linear_attn is not None and layer.linear_attn.use_deltaproduct_2:
+            layer.linear_attn.dp2_down.set_dtype(mx.float32)
+            layer.linear_attn.dp2_k.set_dtype(mx.float32)
+            layer.linear_attn.dp2_v.set_dtype(mx.float32)
+            layer.linear_attn.dp2_b.set_dtype(mx.float32)
+    model.model.grad_checkpoint = True
+    n_train = model.freeze_for_joint_v4()
+    mx.eval(model.trainable_parameters())
+    print(f"Polishing {n_train:,} params (Padé + Butterfly + DP2) with Top-32 Stock Anchor KL (lam={args.kl_lambda})...", flush=True)
+
+    val0 = eval_all_domains(model, corpora, seq_len=args.seq_len, n_chunks=12)
+    st_acc0, st_nll0 = eval_state_tracking(model, tok, n_tasks=40)
+    print(
+        f"[Step   0 v4-Deep] RU={val0['ru_val'][1]:.3f} | EN={val0['en_val'][1]:.3f} | Code={val0['code_val'][1]:.3f} | "
+        f"StateTrack(40)={st_acc0 * 100:.1f}% (nll={st_nll0:.3f})",
+        flush=True,
+    )
+
+    opt = optim.AdamW(learning_rate=args.lr, weight_decay=0.015)
+
+    def loss_ce(m: Gorynych35B, seq: mx.array) -> mx.array:
+        lg, _ = m(seq[:, :-1])
+        return mx.mean(nn.losses.cross_entropy(lg.astype(mx.float32), seq[:, 1:]))
+
+    def loss_kl(m: Gorynych35B, seq: mx.array, a_idx: mx.array, a_val: mx.array, lam: float) -> mx.array:
+        lg, _ = m(seq[:, :-1])
+        lg_f = lg.astype(mx.float32)
+        ce = mx.mean(nn.losses.cross_entropy(lg_f, seq[:, 1:]))
+        log_p = lg_f - mx.logsumexp(lg_f, axis=-1, keepdims=True)
+        p_ref = mx.softmax(a_val.astype(mx.float32), axis=-1)
+        kl = -mx.mean(mx.sum(p_ref * mx.take_along_axis(log_p, a_idx, axis=-1), axis=-1))
+        return ce + lam * kl
+
+    vg_ce = nn.value_and_grad(model, loss_ce)
+    vg_kl = nn.value_and_grad(model, loss_kl)
+    rng = random.Random(2032)
+    t0 = time.perf_counter()
+    warmup = max(12, args.steps // 10)
+    ema = None
+
+    for step in range(1, args.steps + 1):
+        lr_now = args.lr * (step / warmup) if step <= warmup else args.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * (step - warmup) / max(args.steps - warmup, 1))))
+        opt.learning_rate = lr_now
+
+        # 45% Top-32 Stock Anchor KL (ChatML + RU/EN/Code) | 25% StateTrack (no KL) | 30% Fresh RU/EN/Code
+        r = rng.random()
+        if r < 0.45:
+            ids_np, idx_np, val_np = rng.choice(anchor_items)
+            seq = mx.array(ids_np[None, :], dtype=mx.int32)
+            loss, grads = vg_kl(model, seq, mx.array(idx_np[None], dtype=mx.uint32), mx.array(val_np[None], dtype=mx.float16), args.kl_lambda)
+        elif r < 0.70:
+            p_ids, a_ids = make_state_tracking_sample(tok, rng, n_vars=rng.randint(6, 12), n_updates=rng.randint(16, 30))
+            loss, grads = vg_ce(model, mx.array([p_ids + a_ids], dtype=mx.int32))
+        else:
+            dom = "ru_train" if r < 0.85 else ("en_train" if r < 0.93 else "code_train")
+            loss, grads = vg_ce(model, sample_batch(corpora[dom], args.seq_len, batch_size=args.batch, rng=rng))
+
+        lv = float(loss.item())
+        if not math.isfinite(lv):
+            continue
+        grads, gnorm = clip_grad_norm(grads, max_norm=0.5)
+        opt.update(model, grads)
+        mx.eval(loss, gnorm, model.trainable_parameters(), opt.state)
+        ema = lv if ema is None else 0.92 * ema + 0.08 * lv
+        if step % 40 == 0 or step == 1 or step == args.steps:
+            dt = time.perf_counter() - t0
+            print(f"  step {step:4d}/{args.steps} | lr={lr_now:.2e} | loss={lv:.4f} (ema {ema:.4f}) | gnorm={float(gnorm.item()):.2f} | peak={mx.get_peak_memory()/1e9:.2f} GB ({dt/60:.1f}m)", flush=True)
+            mx.clear_cache()
+
+    val1 = eval_all_domains(model, corpora, seq_len=args.seq_len, n_chunks=12)
+    st_acc1, st_nll1 = eval_state_tracking(model, tok, n_tasks=40)
+    print(
+        f"[FINAL V5-B KL-Polish] RU={val1['ru_val'][1]:.3f} | EN={val1['en_val'][1]:.3f} | Code={val1['code_val'][1]:.3f} | "
+        f"StateTrack(40)={st_acc1 * 100:.1f}% (nll {st_nll0:.3f}->{st_nll1:.3f})",
+        flush=True,
+    )
+
+    for layer in model.model.layers:
+        if layer.linear_attn is not None and layer.linear_attn.use_deltaproduct_2:
+            layer.linear_attn.dp2_down.set_dtype(mx.bfloat16)
+            layer.linear_attn.dp2_k.set_dtype(mx.bfloat16)
+            layer.linear_attn.dp2_v.set_dtype(mx.bfloat16)
+            layer.linear_attn.dp2_b.set_dtype(mx.bfloat16)
+    model.freeze()
+    model.model.grad_checkpoint = False
+    mx.eval(model.parameters())
+    n_saved = save_gorynych35b_upgrades(model, args.out)
+    print(f"Saved V5-B Anchor-KL Polished upgrades -> {args.out} ({n_saved} tensors)", flush=True)
+
+    for tag, q in [
+        ("RU-Pushkin", "Кто написал «Евгения Онегина» и в чём его главная идея? Ответь в 2 предложениях."),
+        ("RU-Sky", "Объясни простыми словами в 2 предложениях, почему небо голубое, а закат красный."),
+    ]:
+        txt, _, dec_tps = generate(model, tok, format_chat(q), max_new=96)
+        print(f"  [H2 {tag} @ {dec_tps:.1f} tok/s]: {txt.strip()!r}", flush=True)
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="Горыныч 35B-A3B v4 — 4 Architectural Upgrades Trainer")
-    p.add_argument("--stage", type=str, required=True, choices=["pade", "dp2", "joint", "ttt", "eagle3", "eagle3_attn"])
+    p.add_argument("--stage", type=str, required=True, choices=["pade", "dp2", "joint", "v5_givens", "v5_kl_polish", "ttt", "eagle3", "eagle3_attn"])
+    p.add_argument("--kl-lambda", type=float, default=0.12, help="Anchor KL weight against stock 35B Top-32 logits")
     p.add_argument("--donor", type=Path, default=ROOT_DIR / "data/donors/qwen4_35b_4bit")
     p.add_argument("--load-upgrades", type=Path, default=None)
     p.add_argument("--out", type=Path, default=ROOT_DIR / "data/donors/qwen4_35b_4bit/gorynych_35b_v4_upgrades.safetensors")
@@ -1237,6 +1645,10 @@ def main() -> None:
         run_stage_dp2(args, tok, corpora)
     elif args.stage == "joint":
         run_stage_joint(args, tok, corpora)
+    elif args.stage == "v5_givens":
+        run_stage_v5_givens(args, tok, corpora)
+    elif args.stage == "v5_kl_polish":
+        run_stage_v5_kl_polish(args, tok, corpora)
     elif args.stage == "eagle3":
         run_stage_eagle3(args, tok, corpora)
     elif args.stage == "eagle3_attn":

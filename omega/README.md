@@ -1,4 +1,4 @@
-# Горыныч v3 / HYDRA-Ω (`omega/`) — Apple Silicon MLX + 11 Custom Metal GPU Kernels
+# Горыныч v3 / HYDRA-Ω (`omega/`) — Apple Silicon MLX + 12 Custom Metal GPU Kernels
 
 Clean, modular Apple Silicon MLX implementation of **«Горыныч v3» (HYDRA-Ω)** and **«Горыныч 35B-A3B v4»**: **11 custom fused Apple Metal GPU kernels**, **Signed Orthogonal Householder Padé-Delta (`DeltaProduct-2`)**, **`1,000,000`-token `PagedINT8BSACache` + `NoPE Mean-Key Flash-BSA`**, **Layer-2 `PLE` N-Gram Memory**, **Zero-Matrix Butterfly-2 Padé MoE** + **Fine-Grained Sparse `Padé-SwiGLU MoE`**, **1-Layer Attention `EAGLE-3 / MTP-2`**, **`MuonAdamW`** (with Batched 3D Muon), and live **`TTT-Padé`**.
 
@@ -18,7 +18,7 @@ Verified end-to-end across **21 controlled GPU Showdowns** on a single Apple M5 
 omega/
 ├── hydra_omega/
 │   ├── config.py          # OmegaConfig & GorynychConfig (DeltaProduct-2, BSA, PLE, Sparse Padé-MoE, MTP-2)
-│   ├── kernels.py         # 9 core Metal kernels (+ Kernel #10 single_step_delta2_fast, Kernel #11 fused_pade_swiglu_indexed_fast)
+│   ├── kernels.py         # 10 core Metal kernels (+ #10 single_step_delta2, #11 fused_pade_swiglu, #12 single_step_givens_delta)
 │   ├── bsa_kernels.py     # 2 Metal 1M-context kernels (bsa_mean_score_fast, bsa_int8_flash_decode_fast) + PagedINT8BSACache
 │   ├── pade.py            # Smooth Padé(3,2) rational curves & Signed Orthogonal key init
 │   ├── fwht.py            # Butterfly2PadeMoE (zero-matrix fused Metal kernel, D=64..2048)
@@ -33,7 +33,7 @@ omega/
 │   ├── ttt.py             # TTT-Padé online adaptation (6.8 KB - 0.39M params) + snapshot/rollback
 │   └── llama_baseline.py  # Clean Llama-3 (RoPE + SwiGLU) MLX reference baseline
 ├── tests/
-│   └── test_invariants.py # 25 GPU invariants (FWHT, v3-v7, PLE+BSA, INT8 Flash-BSA, Sparse Padé-MoE, DeltaProduct-2, MTP-2, Gorynych35B v4)
+│   └── test_invariants.py # 26 GPU invariants (FWHT, v3-v7, PLE+BSA, INT8 Flash-BSA, Sparse Padé-MoE, DeltaProduct-2, Givens SO(d), EAGLE-3)
 ├── benchmarks/            # Reproducible Showdowns 1-20 (bench_1m_niah, bench_sparse_pade_moe, bench_deltaproduct_mtp, scale, decode, etc.)
 ├── run_gorynych_35b.py        # CLI for «Горыныч 35B-A3B v4»: --v4 --chat (/ttt & /rollback), 32K..1M RU Wiki NIAH, EAGLE-3/MTP-2
 ├── serve_gorynych_35b.py      # Thin OpenAI-compatible FastAPI server (/v1/chat/completions SSE + /v1/ttt + /v1/ttt/rollback)
@@ -339,6 +339,8 @@ Post-training architectural surgery directly on the 40-layer 35B-A3B brain (`gra
 | Configuration (`400` Zero-Shot IQ Qs + `40` StateTrack Tasks, M5 Max `64 GB`) | `ARC-E` (`100`) | `ARC-C` (`100`) | `PIQA` (`100`) | `HellaSwag` (`100`) | **`AVG-4 IQ`** | **`StateTrack` (`40×`)** |
 |---|---:|---:|---:|---:|---:|---:|
 | `Stock Qwen4-35B-A3B-4bit` | `85.0%` | `55.0%` | `84.0%` | `60.0%` | `71.00%` | `65.0%` (`nll 0.560`) |
-| **«Горыныч 35B-A3B v4 Final» (`Deep Joint + K10/11`)** 🏆 | **`86.0%`** (`+1.0%`) | **`58.0%`** (`+3.0%`) | **`87.0%`** (`+3.0%`) | **`66.0%`** (`+6.0%`) | 🏆 **`74.25%` (`+3.25%`!)** | 🏆 **`77.5%` (`+12.5%`, `nll 0.260`)** |
+| `Горыныч 35B-A3B v4 (Deep Joint + K10/11)` | **`86.0%`** (`+1.0%`) | `58.0%` (`+3.0%`) | **`87.0%`** (`+3.0%`) | **`66.0%`** (`+6.0%`) | **`74.25%`** (`+3.25%`) | `77.5%` (`+12.5%`, `nll 0.260`) |
+| **«Горыныч 35B-A3B v4.5» (`+ Anchor KL`)** 🏆 | `84.0%` | 🏆 **`60.0%` (`+5.0%`!)** | **`87.0%`** (`+3.0%`) | **`66.0%`** (`+6.0%`) | 🏆 **`74.25%` (`+3.25%`!)** | 🏆 **`80.0%` (`+15.0%`!, `nll 0.212`)** |
 
-- **End-to-End Long-Context & API Ready:** `run_gorynych_35b.py --v4 --niah-lens 131072` scores **`HIT`** (`749281.`, `1.37 GB` cache, `34.13 GB` peak UMA), and `serve_gorynych_35b.py --v4 --port 8000` exposes an OpenAI-compatible `/v1/chat/completions` (SSE streaming) + `/v1/ttt` + `/v1/ttt/rollback` server.
+- **Mathematical Falsification Ledger (`docs/GORYNYCH_MATH_SPEC.md`):** includes full proofs & falsification results for `V5-A` (Cartan–Dieudonné Givens `SO(d)` + 12th Metal kernel: exact `Isometry=9.54e-07`, `Block-WY==K12=2.21e-06`, falsified for frozen-donor post-training due to rotating `S` vs fixed `Q/K` basis), `V5-B` (`Anchor KL`: confirmed — `ARC-C 60%`, `StateTrack 80%`, `59.2–61.4 tok/s`, clean Russian), and `V5-C` (`Layer-39 EAGLE-3`: falsified on small `370K` data for `V=248K`).
+- **End-to-End Long-Context & Live-Verified API:** `run_gorynych_35b.py --v4 --niah-lens 131072` scores **`HIT`** (`749281.`, `1.37 GB` cache, `34.13 GB` peak UMA), and all 5 endpoints of `serve_gorynych_35b.py` (`/v1/models`, `/v1/chat/completions` JSON & SSE, `/v1/ttt` [`0.71s`], `/v1/ttt/rollback` [`0.0` drift]) are verified live on M5 Max.

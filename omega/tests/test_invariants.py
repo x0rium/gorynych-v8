@@ -304,6 +304,9 @@ def main():
     # Architectural Upgrades #1-#4 on Gorynych 35B-A3B (Padé-SwiGLU + Residual DeltaProduct-2 + EAGLE-3 + GradCheckpointing)
     test_gorynych_35b_v4_upgrades()
 
+    # V5-A: Exact Cartan-Dieudonne Givens SO(d) Rotation R(theta) = H(k_b) H(k_a) + 12th Metal Kernel!
+    test_cartan_dieudonne_givens_so()
+
     print("\nALL MATHEMATICAL INVARIANTS PASSED!")
 
 
@@ -632,6 +635,98 @@ def test_gorynych_35b_v4_upgrades():
     print(
         f"[TEST] Gorynych 35B v4 Upgrades     | Step0Drift={step0_drift:.2e} | PadéG=8/8 ({n_pade_p}) "
         f"| DP2 Causal={causal_leak:.2e} Pre==Dec={dec_mean:.2e} G={dp_nz}/15 ({n_dp_p}) | EAGLE-3-Attn(K=3) exact=True OK"
+    )
+
+
+def test_cartan_dieudonne_givens_so():
+    from hydra_omega.kernels import single_step_givens_delta_fast
+
+    mx.random.seed(5050)
+    # 1. Pure isometry check of 12th Metal kernel: when beta1=0, alpha=1, dv=0 -> ||R(theta) S||_F === ||S||_F!
+    q = mx.random.normal((1, 8, 1, 64)).astype(mx.bfloat16)
+    k1 = mx.random.normal((1, 8, 1, 64)).astype(mx.bfloat16)
+    v1 = mx.zeros((1, 8, 1, 64), dtype=mx.bfloat16)
+    b1 = mx.zeros((1, 8, 1), dtype=mx.float32)
+    a1 = mx.ones((1, 8), dtype=mx.float32)
+    u0 = mx.random.normal((1, 8, 1, 64))
+    u = u0 * mx.rsqrt(mx.sum(u0 * u0, axis=-1, keepdims=True) + 1e-6)
+    w0 = mx.random.normal((1, 8, 1, 64))
+    w_o = w0 - mx.sum(w0 * u, axis=-1, keepdims=True) * u
+    w = w_o * mx.rsqrt(mx.sum(w_o * w_o, axis=-1, keepdims=True) + 1e-6)
+    th = mx.random.uniform(-2.5, 2.5, shape=(1, 8, 1))
+    dv = mx.zeros((1, 8, 1, 64), dtype=mx.bfloat16)
+    S = mx.random.normal((1, 8, 64, 64))
+    _, S_rot = single_step_givens_delta_fast(q, k1, v1, b1, a1, u, w, th, dv, S)
+    mx.eval(S, S_rot)
+    iso_err = float(mx.max(mx.abs(mx.linalg.norm(S_rot, axis=-2) - mx.linalg.norm(S, axis=-2))).item())
+    assert iso_err < 1e-5, f"Givens SO(d) isometry broken: {iso_err}"
+
+    # 2. Full Gorynych35B with use_givens_so=True: Step0Drift==0, O(1) grad at theta=0, WY-Scan(3T)==Kernel12!
+    base_kw = dict(
+        vocab_size=256, hidden_size=256, num_hidden_layers=4, full_attention_interval=4,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=128, partial_rotary_factor=0.25,
+        linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=64, linear_value_head_dim=64,
+        num_experts=8, num_experts_per_tok=2, moe_intermediate_size=64, shared_expert_intermediate_size=64,
+        hc_count=4, hc_lowrank=64, ngram_size=3, heads_per_ngram=4, ngram_vocab_size_base=2000,
+        ple_embed_dim=256, ple_layer_ids=[2], ple_conv_kernel_size=4,
+        bsa_int8_paged=False, bsa_window=64, bsa_block_size=8, bsa_top_blocks=2,
+        ttt_butterfly_layers=1, ttt_n_experts=8, ttt_top_k=2,
+    )
+    m_base = Gorynych35B(Gorynych35BConfig(**base_kw), quantized=False)
+    for layer in m_base.model.layers:
+        sw = layer.mlp.switch_mlp
+        sw.gate_proj.weight = mx.random.normal(sw.gate_proj.weight.shape).astype(mx.bfloat16) * 0.05
+        sw.up_proj.weight = mx.random.normal(sw.up_proj.weight.shape).astype(mx.bfloat16) * 0.05
+        sw.down_proj.weight = mx.random.normal(sw.down_proj.weight.shape).astype(mx.bfloat16) * 0.05
+    mx.eval(m_base.parameters())
+
+    m_v5 = Gorynych35B(Gorynych35BConfig(**base_kw, use_pade_glu=True, use_givens_so=True, givens_rank=32, grad_checkpoint=True), quantized=False)
+    m_v5.load_weights(list(tree_flatten(m_base.parameters())), strict=False)
+    mx.eval(m_v5.parameters())
+
+    tokens = mx.random.randint(0, 256, shape=(1, 64), dtype=mx.int32)
+    lg_b, _ = m_base(tokens)
+    lg_0, _ = m_v5(tokens)
+    mx.eval(lg_b, lg_0)
+    drift0 = float(mx.mean(mx.abs(mx.softmax(lg_b.astype(mx.float32), axis=-1) - mx.softmax(lg_0.astype(mx.float32), axis=-1))).item())
+    assert drift0 < 1e-4, f"Givens Step-0 prob mean drift too high: {drift0}"
+
+    # Verify FULL O(1) gradient flows into giv_theta & giv_dv AT STEP 1 even while theta == 0!
+    n_gp = m_v5.freeze_for_givens_so()
+    l1, g1 = nn.value_and_grad(
+        m_v5, lambda m, x: mx.mean(nn.losses.cross_entropy(m(x[:, :-1])[0].astype(mx.float32), x[:, 1:]))
+    )(m_v5, tokens)
+    mx.eval(l1, g1)
+    th_grad_max = max(float(mx.max(mx.abs(g)).item()) for k, g in tree_flatten(g1) if "giv_theta" in k)
+    dv_grad_max = max(float(mx.max(mx.abs(g)).item()) for k, g in tree_flatten(g1) if "giv_dv" in k)
+    assert th_grad_max > 1e-4 and dv_grad_max > 1e-4, f"Zero grad at theta=0: th={th_grad_max}, dv={dv_grad_max}"
+
+    # Now activate strong SO(d) rotations (theta ~ 1 rad!) and verify Causality == 0 AND WY-Scan(3T) == Kernel12!
+    for layer in m_v5.model.layers:
+        if layer.linear_attn is not None:
+            layer.linear_attn.giv_theta.weight = mx.random.normal(layer.linear_attn.giv_theta.weight.shape) * 0.4
+            layer.linear_attn.giv_dv.weight = mx.random.normal(layer.linear_attn.giv_dv.weight.shape) * 0.05
+    m_v5.model.grad_checkpoint = False
+    mx.eval(m_v5.parameters())
+
+    lg_full, _ = m_v5(tokens)
+    p_full = mx.softmax(lg_full.astype(mx.float32), axis=-1)
+    half = 32
+    pert = mx.concatenate([tokens[:, :half], (tokens[:, half : half + 1] + 7) % 256, tokens[:, half + 1 :]], axis=1)
+    lg_pert, _ = m_v5(pert)
+    causal = float(mx.max(mx.abs(mx.softmax(lg_pert.astype(mx.float32), axis=-1)[:, :half, :] - p_full[:, :half, :])).item())
+    assert causal < 1e-5, f"Givens SO(d) causality leak: {causal}"
+
+    cache = m_v5.init_cache(batch_size=1, dtype=mx.bfloat16, max_seq_len=96)
+    step_p = []
+    for t in range(64):
+        lt, cache = m_v5(tokens[:, t : t + 1], cache)
+        step_p.append(mx.softmax(lt.astype(mx.float32), axis=-1))
+    dec_mean = float(mx.mean(mx.abs(mx.concatenate(step_p, axis=1) - p_full)).item())
+    assert dec_mean < 1e-3, f"Givens SO(d) WY-Scan(3T) != Kernel12: mean={dec_mean}"
+    print(
+        f"[TEST] V5-A Cartan-Dieudonne SO(d)  | Isometry={iso_err:.2e} | Step0={drift0:.2e} "
+        f"| Grad@0(th={th_grad_max:.2e},dv={dv_grad_max:.2e}) | Causal={causal:.2e} | 3T==K12={dec_mean:.2e} OK"
     )
 
 

@@ -58,15 +58,20 @@ class Eagle3DraftModel(nn.Module):
         self,
         d_model: int = 2048,
         n_heads: int = 16,
-        n_kv_heads: int = 4,
-        hidden_dim: int = 4096,
-        rope_base: float = 1_000_000.0,
+        n_kv_heads: int = 2,
+        head_dim: int | None = None,
+        hidden_dim: int = 512,
+        rope_base: float = 10_000_000.0,
+        partial_rotary_factor: float = 0.25,
+        gated_q: bool = True,
     ):
         super().__init__()
         self.d_model = d_model
         self.n_heads = n_heads
         self.n_kv_heads = n_kv_heads
-        self.head_dim = d_model // n_heads
+        self.head_dim = (d_model // n_heads) if head_dim is None else head_dim
+        self.rotary_dim = int(self.head_dim * partial_rotary_factor)
+        self.gated_q = gated_q
         self.scale = self.head_dim ** -0.5
 
         # 3-depth feature fusion (L_low, L_mid, L_top -> D) with scale-preserving RMSNorms
@@ -75,23 +80,24 @@ class Eagle3DraftModel(nn.Module):
         self.norm_top = nn.RMSNorm(d_model, eps=1e-5)
         self.fc_fuse = nn.Linear(3 * d_model, d_model, bias=False)
 
-        # Combine feature stream + next-token embedding -> attention input
+        # Combine feature stream + next-token embedding -> attention input (identity-anchored warm start!)
         self.h_norm = nn.RMSNorm(d_model, eps=1e-5)
         self.e_norm = nn.RMSNorm(d_model, eps=1e-5)
         self.fc_in = nn.Linear(2 * d_model, d_model, bias=False)
 
-        # 1-layer Causal GQA Attention + QK-Norm + RoPE
-        self.attn_norm = nn.RMSNorm(d_model, eps=1e-5)
-        self.q_proj = nn.Linear(d_model, n_heads * self.head_dim, bias=False)
+        # 1-layer Causal GQA Attention matching Qwen4 Layer-39 geometry for Zero-Cold-Start initialization!
+        self.attn_norm = nn.RMSNorm(d_model, eps=1e-6)
+        q_out = n_heads * self.head_dim * (2 if gated_q else 1)
+        self.q_proj = nn.Linear(d_model, q_out, bias=False)
         self.k_proj = nn.Linear(d_model, n_kv_heads * self.head_dim, bias=False)
         self.v_proj = nn.Linear(d_model, n_kv_heads * self.head_dim, bias=False)
         self.o_proj = nn.Linear(n_heads * self.head_dim, d_model, bias=False)
-        self.q_norm = nn.RMSNorm(self.head_dim, eps=1e-5)
-        self.k_norm = nn.RMSNorm(self.head_dim, eps=1e-5)
-        self.rope = nn.RoPE(self.head_dim, traditional=False, base=rope_base)
+        self.q_norm = nn.RMSNorm(self.head_dim, eps=1e-6)
+        self.k_norm = nn.RMSNorm(self.head_dim, eps=1e-6)
+        self.rope = nn.RoPE(self.rotary_dim, traditional=False, base=rope_base)
 
-        # SwiGLU FFN
-        self.ffn_norm = nn.RMSNorm(d_model, eps=1e-5)
+        # SwiGLU FFN (matching Layer-39 shared_expert dim when warm-started!)
+        self.ffn_norm = nn.RMSNorm(d_model, eps=1e-6)
         self.gate_proj = nn.Linear(d_model, hidden_dim, bias=False)
         self.up_proj = nn.Linear(d_model, hidden_dim, bias=False)
         self.down_proj = nn.Linear(hidden_dim, d_model, bias=False)
@@ -101,6 +107,29 @@ class Eagle3DraftModel(nn.Module):
         self.out_norm.weight = mx.full((d_model,), 4.0, dtype=mx.float32)
 
         self.fc_fuse.weight = mx.zeros((d_model, 3 * d_model), dtype=mx.float32)
+        # Identity-anchored fc_in: [0.5*I, 0.5*I] so pretrained Layer-39 attention sees clean (h + emb) at step 0!
+        eye = mx.eye(d_model, dtype=mx.float32)
+        self.fc_in.weight = mx.concatenate([0.5 * eye, 0.5 * eye], axis=1)
+
+    def warm_start_from_layer(self, attn_layer, shared_mlp) -> None:
+        """Zero-Cold-Start V5-C: initialize Attention + SwiGLU FFN from dequantized Layer-39 weights of 35B!"""
+        def _deq(lin) -> mx.array:
+            if hasattr(lin, "scales"):
+                return mx.dequantize(
+                    lin.weight, lin.scales, lin.biases,
+                    group_size=lin.group_size, bits=lin.bits, mode=lin.mode,
+                ).astype(mx.float32)
+            return lin.weight.astype(mx.float32)
+
+        self.q_proj.weight = _deq(attn_layer.q_proj)
+        self.k_proj.weight = _deq(attn_layer.k_proj)
+        self.v_proj.weight = _deq(attn_layer.v_proj)
+        self.o_proj.weight = _deq(attn_layer.o_proj)
+        self.q_norm.weight = attn_layer.q_norm.weight.astype(mx.float32)
+        self.k_norm.weight = attn_layer.k_norm.weight.astype(mx.float32)
+        self.gate_proj.weight = _deq(shared_mlp.gate_proj)
+        self.up_proj.weight = _deq(shared_mlp.up_proj)
+        self.down_proj.weight = _deq(shared_mlp.down_proj)
 
     def fuse(self, h_low: mx.array, h_mid: mx.array, h_top: mx.array) -> mx.array:
         dt = self.fc_fuse.weight.dtype
@@ -130,7 +159,13 @@ class Eagle3DraftModel(nn.Module):
         x = self.fc_in(mx.concatenate([self.h_norm(hp), self.e_norm(ep)], axis=-1))
         xn = self.attn_norm(x)
 
-        q = self.q_norm(self.q_proj(xn).reshape(B, T, self.n_heads, self.head_dim)).transpose(0, 2, 1, 3)
+        if self.gated_q:
+            qg = self.q_proj(xn).reshape(B, T, self.n_heads, self.head_dim * 2)
+            q, q_gate = qg[..., : self.head_dim], qg[..., self.head_dim :]
+        else:
+            q = self.q_proj(xn).reshape(B, T, self.n_heads, self.head_dim)
+            q_gate = None
+        q = self.q_norm(q).transpose(0, 2, 1, 3)
         k = self.k_norm(self.k_proj(xn).reshape(B, T, self.n_kv_heads, self.head_dim)).transpose(0, 2, 1, 3)
         v = self.v_proj(xn).reshape(B, T, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
 
@@ -154,7 +189,10 @@ class Eagle3DraftModel(nn.Module):
             mask = mx.where(diff >= 0, mx.array(0.0, dtype=dt), mx.array(-1e9, dtype=dt))
 
         attn_out = mx.fast.scaled_dot_product_attention(q, k_full, v_full, scale=self.scale, mask=mask)
-        x = x + self.o_proj(attn_out.transpose(0, 2, 1, 3).reshape(B, T, D))
+        attn_t = attn_out.transpose(0, 2, 1, 3)
+        if q_gate is not None:
+            attn_t = attn_t * mx.sigmoid(q_gate.astype(mx.float32)).astype(dt)
+        x = x + self.o_proj(attn_t.reshape(B, T, self.n_heads * self.head_dim))
 
         fn = self.ffn_norm(x)
         x = x + self.down_proj(nn.silu(self.gate_proj(fn)) * self.up_proj(fn))
