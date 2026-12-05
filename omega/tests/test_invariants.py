@@ -336,6 +336,9 @@ def main():
     # Showdown 31: Gorynych v7 (Canon-AC Causal Conv + Fine-Grained Sparse Padé-SwiGLU MoE + mHC + VRes + x0 + MTP-2)!
     test_v7_canon_sparse_moe()
 
+    # Showdown 32: Inkling 2 Mini Block Attention Residuals (AttnRes) + Zero-Init Cross-Pass Looped Core!
+    test_inkling_attnres_loop()
+
     print("\nALL MATHEMATICAL INVARIANTS PASSED!")
 
 
@@ -1258,6 +1261,46 @@ def test_v7_canon_sparse_moe():
         f"[TEST] Showdown 31 v7 Canon+SpMoE   | CanonG(A={ca_nz}/1,C={cc_nz}/4) SpMoEG={sp_nz}/4 "
         f"| Loss {float(l0.item()):.3f}->{float(l1.item()):.3f} | SpecDecode exact=True OK"
     )
+
+
+def test_inkling_attnres_loop():
+    mx.random.seed(3232)
+    # 6 physical layers -> 1 Prelude + 2x4 Looped Core + 1 Coda = 10 logical layers with AttnRes + InklingCrossPassGate + mHC + VRes + Canon!
+    cfg = OmegaConfig(
+        vocab_size=256, d_model=128, n_layers=6, n_heads=4, key_expand=1,
+        n_prelude=1, n_coda=1, n_loops=2, inkling_loop=True, attn_res=True,
+        givens_layers=(1,), titans_layers=(3,), titans_hidden_mult=1.0, titans_chunk_size=16, titans_momentum=True,
+        mhc_streams=4, value_residual=True, x0_residual=False, canon_conv=True,
+        swa_every=3, swa_window=16, swa_kv_heads=2, qk_norm=True, rope_base=1_000_000.0,
+        bsa_block_size=8, bsa_top_blocks=2, ple_layer=1, ple_table_size=2048, ple_dim=32,
+        n_experts=4, top_k=2, moe_balance=True, shared_ffn_dim=128,
+        gated_decay=True, signed_keys=True, tie_embeddings=True,
+    )
+    test_causality_and_prefill_decode_equivalence(cfg, "Showdown 32 Inkling Loop+AR", seq_len=64)
+
+    # Verify non-zero grads into ALL DepthAttnRes & InklingCrossPassGate params + dynamic K=2 -> K=3 test-time loop scaling!
+    m = HydraOmega(cfg); mx.eval(m.parameters())
+    seq = mx.random.randint(0, 256, shape=(2, 65), dtype=mx.int32)
+    l0, g0 = nn.value_and_grad(
+        m, lambda mod, s: mx.mean(nn.losses.cross_entropy(mod(s[:, :-1])[0].astype(mx.float32), s[:, 1:]))
+    )(m, seq)
+    mx.eval(l0, g0)
+    fg = dict(tree_flatten(g0))
+    ar_nz = sum(1 for k, g in fg.items() if "attn_res_blocks" in k and k.endswith(".q") and float(mx.max(mx.abs(g)).item()) > 0.0)
+    ik_nz = sum(1 for k, g in fg.items() if "inkling_gates" in k and k.endswith(".gate") and float(mx.max(mx.abs(g)).item()) > 0.0)
+    assert ar_nz == len(m.attn_res_blocks) and ik_nz == len(m.inkling_gates), f"Zero grad: ar={ar_nz}, ik={ik_nz}"
+
+    # Dynamic K=3 test-time extrapolation Prefill == T=1 Decode!
+    tok = seq[:1, :32]
+    lg_k3, _ = m(tok, None, n_loops=3)
+    c3 = m.init_cache(1, dtype=mx.float32, n_loops=3)
+    st3 = []
+    for t in range(32):
+        lt, c3 = m(tok[:, t : t + 1], c3, n_loops=3)
+        st3.append(lt)
+    k3_err = float(mx.max(mx.abs(mx.concatenate(st3, axis=1) - lg_k3)).item())
+    assert k3_err < 5e-3, f"Inkling K=3 extrapolation Prefill != Decode: {k3_err}"
+    print(f"[TEST] Showdown 32 Inkling+AttnRes  | AttnResG={ar_nz}/{len(m.attn_res_blocks)} InkGateG={ik_nz}/{len(m.inkling_gates)} | DynK=3 Pre==Dec={k3_err:.2e} OK")
 
 
 if __name__ == "__main__":

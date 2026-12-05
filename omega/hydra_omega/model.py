@@ -15,6 +15,42 @@ from .sparse_moe import FineGrainedSparseMoE
 from .titans_memory import TitansCache, TitansMLPMemory
 
 
+class DepthAttnRes(nn.Module):
+    """Kimi / Inkling 2 Mini Block Attention Residual across depth (0 KV cache, 100% pointwise causal!)."""
+
+    def __init__(self, d_model: int):
+        super().__init__()
+        self.norm = nn.RMSNorm(d_model, eps=1e-5)
+        self.q = mx.random.normal((d_model,), dtype=mx.float32) * 0.02
+        self.g = mx.array(0.05, dtype=mx.float32)
+        self.inv_sqrt_d = 1.0 / math.sqrt(d_model)
+
+    def __call__(self, hist: list[mx.array]) -> mx.array:
+        H = mx.stack(hist, axis=2)  # [B, T, S, D]
+        Hn = self.norm(H).astype(mx.float32)
+        scores = mx.sum(Hn * self.q, axis=-1) * self.inv_sqrt_d  # [B, T, S]
+        alpha = mx.softmax(scores, axis=-1).astype(H.dtype)      # [B, T, S]
+        mixed = mx.sum(alpha[..., None] * H, axis=2)             # [B, T, D]
+        return self.g.astype(H.dtype) * mixed
+
+
+class InklingCrossPassGate(nn.Module):
+    """Inkling 2 Mini (Thinking Machines 2026) fresh-prelude + near-closed cross-pass message reader."""
+
+    def __init__(self, d_model: int):
+        super().__init__()
+        self.norm = nn.RMSNorm(d_model, eps=1e-5)
+        self.w_msg = nn.Linear(d_model, d_model, bias=False)
+        s = 0.6 / math.sqrt(d_model)
+        self.w_msg.weight = mx.random.uniform(-s, s, shape=(d_model, d_model))
+        # Starts ~98% closed (tanh(0.02) = 0.02) for smooth looped training + non-zero step-1 grads!
+        self.gate = mx.full((d_model,), 0.02, dtype=mx.float32)
+
+    def __call__(self, h_anchor: mx.array, h_prev: mx.array) -> mx.array:
+        msg = self.norm(self.w_msg(h_prev))
+        return h_anchor + mx.tanh(self.gate.astype(h_anchor.dtype)) * msg
+
+
 class CausalCanonConv1D(nn.Module):
     """Allen-Zhu (2025) Canon-A/C residual causal depthwise Conv1D (k=4, <0.02M params, exact O(1) ring cache)."""
 
@@ -311,8 +347,16 @@ class HydraOmega(nn.Module):
             )
 
         if cfg.n_loops > 1:
-            # Anchor injection gate: h_in = (1 - g) * h_anchor + g * h_prev (sigmoid(1.0) ~ 0.73)
-            self.loop_gates = mx.ones((cfg.n_loops - 1, cfg.d_model), dtype=mx.float32)
+            if cfg.inkling_loop:
+                self.inkling_gates = [InklingCrossPassGate(cfg.d_model) for _ in range(cfg.n_loops - 1)]
+            else:
+                # Anchor injection gate: h_in = (1 - g) * h_anchor + g * h_prev (sigmoid(1.0) ~ 0.73)
+                self.loop_gates = mx.ones((cfg.n_loops - 1, cfg.d_model), dtype=mx.float32)
+
+        if cfg.attn_res:
+            self.attn_res_blocks = [DepthAttnRes(cfg.d_model) for _ in range(max(1, n_eff - 1))]
+        else:
+            self.attn_res_blocks = []
 
         self.ple_layer = cfg.ple_layer
         if 0 <= cfg.ple_layer < cfg.n_layers:
@@ -405,12 +449,38 @@ class HydraOmega(nn.Module):
         xf = self.ln_f(x)
         return self.tok_emb.as_linear(xf) if self.tie_embeddings else self.lm_head(xf)
 
-    def _run_coda(self, x: mx.array, cache: list[LayerCache] | None, step_offset: int, v0: mx.array | None = None, x0: mx.array | None = None) -> tuple[mx.array, list[LayerCache]]:
+    def _apply_depth_attn_res(self, x: mx.array, depth_hist: list[mx.array] | None, step: int) -> mx.array:
+        if depth_hist is None or step == 0 or not self.attn_res_blocks:
+            return x
+        r = self.attn_res_blocks[min(step - 1, len(self.attn_res_blocks) - 1)](depth_hist)
+        return x + (r[:, :, None, :] if self.use_mhc else r)
+
+    def _record_depth(self, depth_hist: list[mx.array] | None, x: mx.array) -> None:
+        if depth_hist is not None:
+            depth_hist.append(mx.mean(x, axis=2) if self.use_mhc else x)
+
+    def _apply_loop_inject(self, h_anchor: mx.array, x: mx.array, loop_idx: int) -> mx.array:
+        max_gate_idx = (self.cfg.n_loops - 2) if self.cfg.n_loops > 1 else 0
+        gi = min(loop_idx - 1, max_gate_idx)
+        if hasattr(self, "inkling_gates"):
+            return self.inkling_gates[gi](h_anchor, x)
+        if hasattr(self, "loop_gates"):
+            g = mx.sigmoid(self.loop_gates[gi])
+        else:
+            g = mx.array(0.73, dtype=x.dtype)
+        return (1.0 - g) * h_anchor + g * x
+
+    def _run_coda(
+        self, x: mx.array, cache: list[LayerCache] | None, step_offset: int,
+        v0: mx.array | None = None, x0: mx.array | None = None, depth_hist: list[mx.array] | None = None,
+    ) -> tuple[mx.array, list[LayerCache]]:
         out_c = []
         step = step_offset
         for layer in self._coda_layers():
+            x = self._apply_depth_attn_res(x, depth_hist, step)
             c_in = cache[step] if cache is not None else None
             x, c_out = layer(x, c_in, loop_idx=0, v0=v0, x0=x0)
+            self._record_depth(depth_hist, x)
             if cache is not None:
                 out_c.append(c_out)
             step += 1
@@ -428,6 +498,7 @@ class HydraOmega(nn.Module):
         x = self.tok_emb(tokens)
         if self.embed_scale != 1.0:
             x = x * mx.array(self.embed_scale, dtype=x.dtype)
+        depth_hist = [x] if self.cfg.attn_res else None
         if self.use_mhc:
             x = mx.repeat(x[:, :, None, :], self.cfg.mhc_streams, axis=2)
         x0 = x if self.cfg.x0_residual else None
@@ -439,6 +510,7 @@ class HydraOmega(nn.Module):
 
         # 1. Prelude (unlooped encoder into latent reasoning space)
         for layer in self._prelude_layers():
+            x = self._apply_depth_attn_res(x, depth_hist, step)
             if self.ple is not None and step == self.ple_layer:
                 x, ple_out = self._apply_ple_streams(x, tokens, ple_in)
             c_in = cache[step] if cache is not None else None
@@ -446,6 +518,7 @@ class HydraOmega(nn.Module):
                 x, c_out, v0 = layer(x, c_in, loop_idx=0, x0=x0, return_v=True)
             else:
                 x, c_out = layer(x, c_in, loop_idx=0, v0=v0, x0=x0)
+            self._record_depth(depth_hist, x)
             if new_cache is not None:
                 new_cache.append(c_out)
             step += 1
@@ -456,15 +529,11 @@ class HydraOmega(nn.Module):
 
         # 2. Looped Core x K (supports dynamic test-time K > train K!)
         core = self._core_layers()
-        max_gate_idx = (self.cfg.n_loops - 2) if self.cfg.n_loops > 1 else 0
         for loop_idx in range(K):
             if loop_idx > 0:
-                if hasattr(self, "loop_gates"):
-                    g = mx.sigmoid(self.loop_gates[min(loop_idx - 1, max_gate_idx)])
-                else:
-                    g = mx.array(0.73, dtype=x.dtype)
-                x = (1.0 - g) * h_anchor + g * x
+                x = self._apply_loop_inject(h_anchor, x, loop_idx)
             for layer in core:
+                x = self._apply_depth_attn_res(x, depth_hist, step)
                 if self.ple is not None and loop_idx == 0 and step == self.ple_layer:
                     x, ple_out = self._apply_ple_streams(x, tokens, ple_in)
                 c_in = cache[step] if cache is not None else None
@@ -472,20 +541,21 @@ class HydraOmega(nn.Module):
                     x, c_out, v0 = layer(x, c_in, loop_idx=loop_idx, x0=x0, return_v=True)
                 else:
                     x, c_out = layer(x, c_in, loop_idx=loop_idx, v0=v0, x0=x0)
+                self._record_depth(depth_hist, x)
                 if new_cache is not None:
                     new_cache.append(c_out)
                 step += 1
 
             if return_all_exits:
                 # Ouro-style multi-exit readout at every loop step k = 1..K (training: cache is None)
-                x_exit, _ = self._run_coda(x, None, 0, v0=v0, x0=x0)
+                x_exit, _ = self._run_coda(x, None, step, v0=v0, x0=x0, depth_hist=list(depth_hist) if depth_hist is not None else None)
                 all_exits.append(self._project_logits(x_exit))
 
         # 3. Coda (unlooped decoder from latent reasoning space to vocab logits)
         if return_all_exits:
             return all_exits, new_cache
 
-        x, coda_caches = self._run_coda(x, cache, step, v0=v0, x0=x0)
+        x, coda_caches = self._run_coda(x, cache, step, v0=v0, x0=x0, depth_hist=depth_hist)
         if new_cache is not None:
             new_cache.extend(coda_caches)
             if self.ple is not None:
@@ -504,6 +574,7 @@ class HydraOmega(nn.Module):
         x = self.tok_emb(tokens)
         if self.embed_scale != 1.0:
             x = x * mx.array(self.embed_scale, dtype=x.dtype)
+        depth_hist = [x] if self.cfg.attn_res else None
         if self.use_mhc:
             x = mx.repeat(x[:, :, None, :], self.cfg.mhc_streams, axis=2)
         x0 = x if self.cfg.x0_residual else None
@@ -514,6 +585,7 @@ class HydraOmega(nn.Module):
         step = 0
 
         for layer in self._prelude_layers():
+            x = self._apply_depth_attn_res(x, depth_hist, step)
             if self.ple is not None and step == self.ple_layer:
                 x, ple_out = self._apply_ple_streams(x, tokens, ple_in)
             c_in = cache[step] if cache is not None else None
@@ -521,21 +593,18 @@ class HydraOmega(nn.Module):
                 x, c_out, v0 = layer(x, c_in, loop_idx=0, x0=x0, return_v=True)
             else:
                 x, c_out = layer(x, c_in, loop_idx=0, v0=v0, x0=x0)
+            self._record_depth(depth_hist, x)
             if new_cache is not None:
                 new_cache.append(c_out)
             step += 1
 
         h_anchor = x
         core = self._core_layers()
-        max_gate_idx = (self.cfg.n_loops - 2) if self.cfg.n_loops > 1 else 0
         for loop_idx in range(K):
             if loop_idx > 0:
-                if hasattr(self, "loop_gates"):
-                    g = mx.sigmoid(self.loop_gates[min(loop_idx - 1, max_gate_idx)])
-                else:
-                    g = mx.array(0.73, dtype=x.dtype)
-                x = (1.0 - g) * h_anchor + g * x
+                x = self._apply_loop_inject(h_anchor, x, loop_idx)
             for layer in core:
+                x = self._apply_depth_attn_res(x, depth_hist, step)
                 if self.ple is not None and loop_idx == 0 and step == self.ple_layer:
                     x, ple_out = self._apply_ple_streams(x, tokens, ple_in)
                 c_in = cache[step] if cache is not None else None
@@ -543,11 +612,12 @@ class HydraOmega(nn.Module):
                     x, c_out, v0 = layer(x, c_in, loop_idx=loop_idx, x0=x0, return_v=True)
                 else:
                     x, c_out = layer(x, c_in, loop_idx=loop_idx, v0=v0, x0=x0)
+                self._record_depth(depth_hist, x)
                 if new_cache is not None:
                     new_cache.append(c_out)
                 step += 1
 
-        x, coda_caches = self._run_coda(x, cache, step, v0=v0, x0=x0)
+        x, coda_caches = self._run_coda(x, cache, step, v0=v0, x0=x0, depth_hist=depth_hist)
         if new_cache is not None:
             new_cache.extend(coda_caches)
             if self.ple is not None:

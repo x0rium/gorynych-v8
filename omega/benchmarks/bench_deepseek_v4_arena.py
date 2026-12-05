@@ -141,7 +141,27 @@ def run_lm_model(tag: str, label: str, model, tr: np.ndarray, va: np.ndarray, en
     if getattr(getattr(model, "cfg", None), "value_residual", False) and hasattr(model, "layers"):
         vr_lams = [round(float(mx.mean(mx.sigmoid(l.memory.v_res_logit)).item()), 3) for l in model.layers if getattr(l.memory, "v_res_logit", None) is not None]
         x0_sc = [round(float(l.x0_scale.item()), 3) for l in model.layers if getattr(l, "x0_scale", None) is not None]
-        print(f"  [Learned Gates] VRes lambda={vr_lams} | x0_scale={x0_sc}", flush=True)
+        extra_g = ""
+        if getattr(model, "attn_res_blocks", None):
+            ar_g = [round(float(b.g.item()), 3) for b in model.attn_res_blocks]
+            extra_g += f" | AttnRes_g={ar_g}"
+        if hasattr(model, "inkling_gates"):
+            ik_g = [round(float(mx.mean(mx.abs(mx.tanh(ig.gate))).item()), 3) for ig in model.inkling_gates]
+            extra_g += f" | InklingGate={ik_g}"
+        print(f"  [Learned Gates] VRes lambda={vr_lams} | x0_scale={x0_sc}{extra_g}", flush=True)
+    if getattr(getattr(model, "cfg", None), "n_loops", 1) > 1:
+        # Test dynamic Inkling/varloop test-time depth extrapolation (K=1, K=2, K=3)!
+        k_scores = []
+        for k_eval in (1, 2, 3):
+            tot_l = 0.0
+            for wi in range(12):
+                sq = mx.array(va[wi * 1024 : wi * 1024 + 1025][None], dtype=mx.int32)
+                lg_k, _ = model(sq[:, :-1], None, n_loops=k_eval)
+                l_k = mx.mean(nn.losses.cross_entropy(lg_k.astype(mx.float32), sq[:, 1:]))
+                mx.eval(l_k)
+                tot_l += float(l_k.item())
+            k_scores.append(f"K={k_eval}:{math.exp(tot_l / 12):.2f}")
+        print(f"  [VarLoop Test-Time Depth @ 1K] {' | '.join(k_scores)}", flush=True)
     if has_mtp and hasattr(model, "benchmark_speculative_decode"):
         sp = model.benchmark_speculative_decode([int(v) for v in va[:128].tolist()], n_tokens=128)
         print(
@@ -277,6 +297,22 @@ def run_part_a(variants: list[str], steps: int = 2000, batch_size: int = 8, seq_
             cfg.shared_ffn_dim = 0
             model = Gorynych(cfg)
             lbl = "Showdown 31C Gorynych v7 Flagship (90M-A45M Sparse Padé-MoE + Canon-AC + VRes + x0 + mHC + MTP-2)"
+        elif v == "gorynych_v7_attnres":
+            cfg = GorynychConfig.gorynych_v7_45m(vocab_size=V, n_mtp_heads=0)
+            cfg.x0_residual = False
+            cfg.attn_res = True
+            model = Gorynych(cfg)
+            lbl = "Showdown 32A Gorynych v7 + Block AttnRes (Inkling/Kimi Depth Attention Residuals, 8L flat)"
+        elif v == "gorynych_v7_inkling_loop":
+            cfg = GorynychConfig.gorynych_v7_45m(vocab_size=V, n_mtp_heads=0)
+            cfg.x0_residual = False
+            cfg.attn_res = True
+            cfg.n_prelude = 2
+            cfg.n_coda = 2
+            cfg.n_loops = 2
+            cfg.inkling_loop = True
+            model = Gorynych(cfg)
+            lbl = "Showdown 32B Gorynych v7 Inkling-Looped (2P + 2x4C + 2D = 12L from 8L + CrossPass + AttnRes)"
         else:
             raise ValueError(f"Unknown variant: {v}")
         results.append(run_lm_model(v, lbl, model, tr, va, enc, steps, batch_size, seq_len, lr, iq_limit, stiefel=stiefel))

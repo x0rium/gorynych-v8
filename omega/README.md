@@ -38,7 +38,7 @@ omega/
 │   ├── ttt.py             # TTT-Padé online adaptation (6.8 KB - 0.39M params) + snapshot/rollback
 │   └── llama_baseline.py  # Clean Llama-3 (RoPE + SwiGLU) MLX reference baseline
 ├── tests/
-│   └── test_invariants.py # 38 GPU invariants (FWHT, v3-v7, BSA, Padé-MoE, DP-2, Cayley SO(d), Titans K13, mHC K14, Stiefel, Byte H-Net EMA, VRes+x0, Canon-AC, DeepSeek-V4-Mini)
+│   └── test_invariants.py # 39 GPU invariants (FWHT, v3-v7, BSA, Padé-MoE, DP-2, Cayley SO(d), Titans K13, mHC K14, Stiefel, Byte H-Net EMA, VRes+x0, Canon-AC, Inkling AttnRes/Loop, DeepSeek-V4-Mini)
 ├── benchmarks/            # Reproducible Showdowns 1-20 (bench_1m_niah, bench_sparse_pade_moe, bench_deltaproduct_mtp, scale, decode, etc.)
 ├── run_gorynych_35b.py        # CLI for «Горыныч 35B-A3B v4»: --v4 --chat (/ttt & /rollback), 32K..1M RU Wiki NIAH, EAGLE-3/MTP-2
 ├── serve_gorynych_35b.py      # Thin OpenAI-compatible FastAPI server (/v1/chat/completions SSE + /v1/ttt + /v1/ttt/rollback)
@@ -438,4 +438,18 @@ Ablated on exact same `16.4M` FineWeb-Edu (`T=1024`, `2000` steps, `seed=2026`, 
 - **`Canon-AC` (`31A`, `+0.02M` params)** drops `-2.48 ppl` WITHOUT MTP (`69.04 @ 1K`, `68.89 @ 4K`, `61.32 @ 8K`), sets all-time **`HellaSwag 34.5%`** (above `GPT-2 124M 31.1%` & `128M 34.4%`) and **`LAMBADA 1114.2`**, and passes `DeepSeek-V4-Mini` (`79.12`) already at step 1500 (`77.38` in `396s` vs `430s`).
 - **`31C (+MTP-2)`** adds **`390.5 tok/s` (`1.42×`, `K=2, acc=2.69/3`, `exact=True` — `3.30×` faster decode than `DeepSeek-V4-Mini`!)** and `Val@2K = 72.77`. `31B` (`90M-A45M` Sparse Padé-MoE, `ARC-E 38.5% / PIQA 53.0%`) confirms dense `SharedDenseFFN + Butterfly-2 Padé MoE` wins below `~200M` tokens.
 
-All **38/38 GPU invariants** pass.
+### Showdown 32: **`Inkling 2 Mini` Meets «Горыныч v7» — `Block AttnRes` + Zero-Init Cross-Pass Looped Core (`68.60 @ 1K`, `61.04 @ 8K`, `HS 35.5%`, `LAMBADA 1038.7`)** ([`model.py`](hydra_omega/model.py))
+
+Ablated on exact same `16.4M` FineWeb-Edu (`T=1024`, `2000` steps, `seed=2026`, `MuonAdamW`):
+
+| 2026 Frontier Model | Active | Train / Decode | `Val@1K` | `Val@2K` | **`Val@8K` (`8×`)** | **`HellaSwag`** | **`LAMBADA` (`ppl`)** | **`NIAH 512 / 2K`** |
+|---|---:|---|---:|---:|---:|---:|---:|---|
+| `DeepSeek-V4-Mini` (`MLA+mHC+Engram`) | `48.95M` | `38.1k` / `118.4` | `79.12` | `88.81` | `300.04` | `31.0%` | `3.5%` (`2194.9`) | `86.7%` / — |
+| `Горыныч v7` (`31A`, 8L flat) | `45.12M` | `31.9k` / `272` | `69.04` | `73.98` | `61.32` | `34.5%` | `6.5%` (`1114.2`) | `100% (+9.98)` / `73.3%` |
+| **32A: `v7 + Block AttnRes`** (8L flat) 🏆 | **`45.13M`** | **`32.6k`** / `259.5` | **`69.00`** | `73.92` | `61.40` | `34.0%` | 🏆 **`6.5%` (`1038.7`!)** | `100% (+10.33)` / **`80% (+6.56)`** |
+| **32B: `v7 Inkling-Looped`** (`12L` из `8L`) 🏆🏆 | **`45.39M`** | `20.9k` / `86.2` | 🏆 **`68.60`** (**`-10.52`!**) | 🏆 **`73.44`** | 🏆 **`61.04`** (**`4.92×`!**) | 🏆 **`35.5%`!** | `6.0%` (`1168.0`) | 🏆 **`100% (+11.21)`** / **`80%`** |
+
+- On flat 8L (`32A`), `4-stream mHC` subsumes `AttnRes` (`g → 0`), hitting `Val@1K = 69.00` and all-time **`LAMBADA = 1038.7`** (`2.11×` lower ppl than `DeepSeek-V4-Mini`) at `32.6k tok/s`.
+- In **Inkling-Looped `12L` (`32B`)**, `AttnRes` activates inside the looped core (`g = -0.34..-0.19`) alongside `InklingGate = 0.083`, smashing **`Val@1K = 68.60`**, **`Val@8K = 61.04` (`4.92×` vs `DeepSeek-V4-Mini`)**, **`HellaSwag = 35.5%`**, and **`NIAH 512 = +11.21`** with `O(1)` looped state (trade-off: `1.56×` slower train `20.9k` vs flat `32.6k`).
+
+All **39/39 GPU invariants** pass.

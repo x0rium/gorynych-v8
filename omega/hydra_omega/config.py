@@ -47,6 +47,8 @@ class OmegaConfig:
     value_residual: bool = False         # Showdown 30: ResFormer / Modded-NanoGPT cross-layer Value-Residual (v_l = (1-lam)*v_l + lam*v_0)
     x0_residual: bool = False            # Showdown 30: Modded-NanoGPT learnable per-layer x_0 embedding anchor residual
     canon_conv: bool = False             # Showdown 31: Allen-Zhu (2025) Canon-A/C residual causal depthwise Conv1D (k=4) before BSA & FFN/MoE!
+    attn_res: bool = False               # Showdown 32: Kimi / Inkling 2 Mini Block Attention Residuals across depth (0 KV cache!)
+    inkling_loop: bool = False           # Showdown 32: Inkling 2 Mini fresh-prelude + closed-init cross-pass message gating for n_loops > 1!
     beta_bias: float = -0.5       # Initial write/reflection gate bias (-0.5 v3-v6; -1.2 v7 sparser writes)
     gla_pade: bool = True         # Learnable Padé(3,2) key/query kernel
     signed_keys: bool = False     # v6+: Full signed S^{DK-1} orthogonal Padé keys
