@@ -12,6 +12,7 @@ from .gorynych_qwen import (
     save_gorynych_adapters,
     save_gorynych_checkpoint,
 )
+from .gorynych_qwen4 import Gorynych35B, Gorynych35BConfig, load_gorynych_35b
 from .llama_baseline import LlamaBaseline, LlamaConfig
 from .memory import HouseholderPadeMemory, LayerCache, SWACache, SlidingWindowAttention
 from .model import Gorynych, GorynychBlock, HydraOmega, HydraOmegaBlock
@@ -37,6 +38,9 @@ __all__ = [
     "load_gorynych_checkpoint",
     "save_gorynych_adapters",
     "load_gorynych_adapters",
+    "Gorynych35BConfig",
+    "Gorynych35B",
+    "load_gorynych_35b",
     "PLECache",
     "PatternLookupEmbedding",
     "FineGrainedSparseMoE",
