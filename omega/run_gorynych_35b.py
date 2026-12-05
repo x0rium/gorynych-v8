@@ -205,9 +205,10 @@ def run_ttt_pade_35b(model: Gorynych35B, tok: Tokenizer, steps: int = 8, lr: flo
 
 
 def main() -> None:
+    ROOT_DIR = Path(__file__).resolve().parents[1]
     p = argparse.ArgumentParser(description="Горыныч 35B-A3B (Qwen4-35B-A3B-4bit + 1M INT8 Flash-BSA + TTT-Padé)")
-    p.add_argument("--donor", type=Path, default=Path("../data/donors/qwen4_35b_4bit"))
-    p.add_argument("--wiki-npy", type=Path, default=Path("../data/ru_corpus/tok_cache/ru_wiki_train_u32.npy"))
+    p.add_argument("--donor", type=Path, default=ROOT_DIR / "data/donors/qwen4_35b_4bit")
+    p.add_argument("--wiki-npy", type=Path, default=ROOT_DIR / "data/ru_corpus/tok_cache/ru_wiki_train_u32.npy")
     p.add_argument("--bsa-top-blocks", type=int, default=32)
     p.add_argument("--bsa-window", type=int, default=1024)
     p.add_argument("--yarn-factor", type=float, default=1.0)

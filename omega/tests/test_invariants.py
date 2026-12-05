@@ -1,4 +1,4 @@
-"""Strict Mathematical Invariant Verification Suite for HYDRA-Omega v3 (MLX)."""
+"""Strict Mathematical & Metal Kernel Invariant Verification Suite for Горыныч v3 / HYDRA-Ω (MLX)."""
 
 import sys
 from pathlib import Path
@@ -9,7 +9,19 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
 
-from hydra_omega import HydraOmega, MuonAdamW, OmegaConfig, fwht
+from hydra_omega import (
+    FineGrainedSparseMoE,
+    Gorynych35B,
+    Gorynych35BConfig,
+    HydraOmega,
+    MuonAdamW,
+    OmegaConfig,
+    PagedINT8BSACache,
+    bsa_int8_flash_decode_fast,
+    bsa_mean_score_fast,
+    fwht,
+)
+from hydra_omega.bsa_kernels import dequantize_int8_per_token
 
 
 def test_fwht_isometry():
@@ -267,7 +279,243 @@ def main():
     # Mixed-precision BF16 + full-step @mx.compile + all fused Metal kernels
     test_bf16_compiled_training()
 
+    # Showdown 15: 1M Context Engine (PagedINT8BSACache + Metal NoPE Mean-Key Scorer + Split-K INT8 FlashDecode + O(1) Rollback)
+    test_paged_int8_bsa_kernels()
+
+    # Showdown 16: Fine-Grained Sparse Padé-SwiGLU MoE (Bucketed NAX GEMM == gather_mm + Batched 3D Muon)
+    test_sparse_pade_swiglu_moe()
+
+    # Showdown 17: DeltaProduct-2 (Rank-2 Householder SO(d) on Metal WY-Scan & StepDelta)
+    cfg_dp2 = OmegaConfig(
+        vocab_size=256, d_model=256, n_layers=4, n_heads=4, key_expand=1, n_householder=2,
+        swa_every=2, swa_window=16, swa_kv_heads=2, qk_norm=True, rope_base=1_000_000.0,
+        bsa_block_size=8, bsa_top_blocks=2, ple_layer=2, ple_table_size=4096, ple_dim=64,
+        n_experts=8, moe_balance=True, shared_ffn_dim=256,
+        gated_decay=True, signed_keys=True, tie_embeddings=True,
+    )
+    test_causality_and_prefill_decode_equivalence(cfg_dp2, "Showdown 17 DeltaProduct-2", seq_len=75)
+
+    # Showdown 18: DeepSeek-V3/Qwen4 MTP-2 + 100% Bit-Exact Zero-Recompute Speculative Decoding
+    test_mtp_speculative_decode()
+
+    # Showdowns 19-20: Synthetic Gorynych 35B-A3B (DeltaNet + INT8 Flash-BSA + PLE + 4-Stream HC + Sorted MoE + MTP-2 + TTT-Padé)
+    test_gorynych_35b_synthetic()
+
     print("\nALL MATHEMATICAL INVARIANTS PASSED!")
+
+
+def test_paged_int8_bsa_kernels():
+    mx.random.seed(1515)
+    B, H_kv, H, HD, B_blk = 1, 2, 8, 128, 32
+    dim_start = 32  # 25% RoPE, 75% NoPE (96 dims)
+    cache = PagedINT8BSACache.allocate(B, H_kv, HD, block_size=B_blk, init_cap=64)
+
+    k1 = mx.random.normal((B, H_kv, 41, HD)).astype(mx.bfloat16)
+    v1 = mx.random.normal((B, H_kv, 41, HD)).astype(mx.bfloat16)
+    ks1 = mx.random.normal((B, H_kv, 41, HD)).astype(mx.bfloat16)
+    cache.append(k1, v1, ks1)
+    old_tail = mx.array(cache.k_sem_tail)
+
+    k2 = mx.random.normal((B, H_kv, 34, HD)).astype(mx.bfloat16)
+    v2 = mx.random.normal((B, H_kv, 34, HD)).astype(mx.bfloat16)
+    ks2 = mx.random.normal((B, H_kv, 34, HD)).astype(mx.bfloat16)
+    cache.append(k2, v2, ks2)
+    assert cache.pos == 75 and cache.n_blk == 2 and cache.k_sem_tail.shape[2] == 11
+
+    # 1. Metal NoPE Mean-Key Scorer vs FP32 reference
+    q = mx.random.normal((B, H, 1, HD)).astype(mx.bfloat16)
+    sc_fast = bsa_mean_score_fast(q, cache.k_mean_q, cache.k_blk_s, n_blk=cache.n_blk, dim_start=dim_start)
+    km_f = cache.k_mean_q[:, :, : cache.n_blk, dim_start:].astype(mx.float32) * cache.k_blk_s[:, :, : cache.n_blk].astype(mx.float32)[..., None]
+    q_f = q[:, :, 0, dim_start:].astype(mx.float32).reshape(B, H_kv, H // H_kv, 1, HD - dim_start)
+    sc_ref = mx.max(mx.sum(q_f * km_f[:, :, None, :, :], axis=-1), axis=2)
+    mx.eval(sc_fast, sc_ref)
+    score_err = float(mx.max(mx.abs(sc_fast - sc_ref)).item())
+    assert score_err < 1e-4, f"bsa_mean_score_fast err={score_err}"
+
+    # 2. Split-K Zero-Copy INT8 FlashDecode vs dequantized FP32 SDPA
+    top_blk = mx.array([[[0], [1]]], dtype=mx.int32)
+    win_start, win_len = 64, 11
+    scale = HD ** -0.5
+    out_fast = bsa_int8_flash_decode_fast(
+        q, cache.k_q, cache.k_s, cache.v_q, cache.v_s,
+        top_blk=top_blk, win_start=win_start, win_len=win_len, block_size=B_blk, scale=scale,
+    )
+    cap_blk = cache.k_q.shape[2] // B_blk
+    k_sel = dequantize_int8_per_token(
+        mx.take_along_axis(cache.k_q.reshape(B, H_kv, cap_blk, B_blk, HD), top_blk[..., None, None], axis=2).reshape(B, H_kv, B_blk, HD),
+        mx.take_along_axis(cache.k_s.reshape(B, H_kv, cap_blk, B_blk), top_blk[..., None], axis=2).reshape(B, H_kv, B_blk),
+        mx.float32,
+    )
+    v_sel = dequantize_int8_per_token(
+        mx.take_along_axis(cache.v_q.reshape(B, H_kv, cap_blk, B_blk, HD), top_blk[..., None, None], axis=2).reshape(B, H_kv, B_blk, HD),
+        mx.take_along_axis(cache.v_s.reshape(B, H_kv, cap_blk, B_blk), top_blk[..., None], axis=2).reshape(B, H_kv, B_blk),
+        mx.float32,
+    )
+    k_win = dequantize_int8_per_token(cache.k_q[:, :, win_start : win_start + win_len, :], cache.k_s[:, :, win_start : win_start + win_len], mx.float32)
+    v_win = dequantize_int8_per_token(cache.v_q[:, :, win_start : win_start + win_len, :], cache.v_s[:, :, win_start : win_start + win_len], mx.float32)
+    out_ref = mx.fast.scaled_dot_product_attention(
+        q.astype(mx.float32), mx.concatenate([k_sel, k_win], axis=2), mx.concatenate([v_sel, v_win], axis=2), scale=scale, mask=None
+    )
+    mx.eval(out_fast, out_ref)
+    flash_err = float(mx.max(mx.abs(out_fast.astype(mx.float32) - out_ref)).item())
+    assert flash_err < 1e-2, f"bsa_int8_flash_decode_fast err={flash_err}"
+
+    # 3. O(1) Rollback exactness
+    cache.rollback(41, old_tail=old_tail, k_sem_accepted=mx.zeros((B, H_kv, 0, HD), dtype=mx.float16))
+    tail_err = float(mx.max(mx.abs(cache.k_sem_tail - old_tail)).item())
+    assert cache.pos == 41 and cache.n_blk == 1 and tail_err == 0.0
+    print(f"[TEST] Showdown 15 INT8 Flash-BSA   | MeanScore={score_err:.2e} | FlashDec={flash_err:.2e} | Rollback=0.0 OK")
+
+
+def test_sparse_pade_swiglu_moe():
+    mx.random.seed(1616)
+    # 1. Exact parity between Bucketed Batched NAX GEMM (train) and mx.gather_mm (decode)
+    moe = FineGrainedSparseMoE(
+        d_model=128, n_experts=8, top_k=2, expert_dim=64, shared_dim=64,
+        use_pade_glu=True, pade_groups=4, moe_balance=True, capacity_factor=4.0,
+    )
+    mx.eval(moe.parameters())
+    x = mx.random.normal((2, 40, 128))
+    x_flat = x.reshape(-1, 128)
+    scores = moe.router(x_flat).astype(mx.float32)
+    top_idx = mx.argpartition(-scores, kth=1, axis=-1)[..., :2]
+    top_w = mx.softmax(mx.take_along_axis(scores, top_idx, axis=-1), axis=-1).astype(x.dtype)
+    y_g = moe._routed_gather(x_flat, top_idx, top_w)
+    y_b = moe._routed_bucketed_gemm(x_flat, top_idx, top_w)
+    mx.eval(y_g, y_b)
+    dual_err = float(mx.max(mx.abs(y_g - y_b)).item())
+    dual_mean = float(mx.mean(mx.abs(y_g - y_b)).item())
+    assert dual_err < 2e-3 and dual_mean < 1e-4, f"SparseMoE gather vs bucketed mismatch: max={dual_err}, mean={dual_mean}"
+
+    # 2. Full HydraOmega with Fine-Grained Sparse Padé-SwiGLU MoE + Batched 3D Muon
+    cfg_sp = OmegaConfig(
+        vocab_size=256, d_model=128, n_layers=2, n_heads=4,
+        n_experts=8, top_k=2, sparse_moe=True, sparse_pade_glu=True,
+        sparse_expert_dim=64, sparse_shared_dim=64, moe_balance=True,
+        gated_decay=True, signed_keys=True, tie_embeddings=True,
+    )
+    test_causality_and_prefill_decode_equivalence(cfg_sp, "Showdown 16 Sparse PadéMoE", seq_len=64)
+    print(f"[TEST] Sparse PadéMoE Dual-Path     | Bucketed==Gather={dual_err:.2e} | 3D Batched Muon OK")
+
+
+def test_mtp_speculative_decode():
+    mx.random.seed(1818)
+    cfg_mtp = OmegaConfig(
+        vocab_size=256, d_model=128, n_layers=4, n_heads=4, key_expand=1,
+        swa_every=2, swa_window=16, swa_kv_heads=2, qk_norm=True, rope_base=1_000_000.0,
+        bsa_block_size=8, bsa_top_blocks=2, ple_layer=2, ple_table_size=2048, ple_dim=64,
+        n_experts=8, moe_balance=True, shared_ffn_dim=128,
+        gated_decay=True, signed_keys=True, tie_embeddings=True, n_mtp_heads=2,
+    )
+    model = HydraOmega(cfg_mtp)
+    mx.eval(model.parameters())
+    opt = MuonAdamW(model, lr=3e-3)
+    seq = mx.random.randint(0, 256, shape=(2, 64 + 1 + 2), dtype=mx.int32)
+    lg_fn = nn.value_and_grad(model, lambda m, s: m.loss_with_mtp(s, mtp_lambda=0.3))
+    l0, grads = lg_fn(model, seq)
+    flat_g = tree_flatten(grads)
+    n_nan = sum(int(mx.any(mx.isnan(g) | mx.isinf(g)).item()) for _, g in flat_g)
+    mtp_g_nz = sum(int(mx.any(mx.abs(g) > 0.0).item()) for k, g in flat_g if k.startswith("mtp."))
+    mtp_g_tot = sum(1 for k, _ in flat_g if k.startswith("mtp."))
+    opt.update(model, grads)
+    for _ in range(4):
+        l1, grads = lg_fn(model, seq)
+        opt.update(model, grads)
+    mx.eval(l0, l1)
+    assert n_nan == 0 and mtp_g_nz == mtp_g_tot and float(l1) < float(l0)
+
+    # Bit-exactness of Zero-Recompute Speculative Decoding vs 1-token Greedy Decode!
+    prompt = [int(v) for v in seq[0, :35].tolist()]
+    res = model.benchmark_speculative_decode(prompt, n_tokens=24)
+    assert res["exact_match"], f"MTP SpecDecode mismatch: {res}"
+    print(
+        f"[TEST] Showdown 18 MTP-2 SpecDecode | Loss {float(l0):.3f}->{float(l1):.3f} | "
+        f"MTP-Grad={mtp_g_nz}/{mtp_g_tot} | exact_match={res['exact_match']} (accept={res['mean_accept']:.2f}) OK"
+    )
+
+
+def test_gorynych_35b_synthetic():
+    mx.random.seed(1920)
+    cfg = Gorynych35BConfig(
+        vocab_size=256, hidden_size=256, num_hidden_layers=4, full_attention_interval=4,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=128, partial_rotary_factor=0.25,
+        linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=64, linear_value_head_dim=64,
+        num_experts=8, num_experts_per_tok=2, moe_intermediate_size=64, shared_expert_intermediate_size=64,
+        hc_count=4, hc_lowrank=64, ngram_size=3, heads_per_ngram=4, ngram_vocab_size_base=2000,
+        ple_embed_dim=256, ple_layer_ids=[2], ple_conv_kernel_size=4,
+        bsa_int8_paged=False, bsa_window=16, bsa_block_size=8, bsa_top_blocks=2,
+        ttt_butterfly_layers=1, ttt_n_experts=8, ttt_top_k=2, n_mtp_heads=2, mtp_hidden_dim=256,
+    )
+    model = Gorynych35B(cfg, quantized=False)
+    # Give SwitchLinear experts non-zero weights so sorted vs unsorted gather_mm is actively exercised!
+    for layer in model.model.layers:
+        sw = layer.mlp.switch_mlp
+        sw.gate_proj.weight = mx.random.normal(sw.gate_proj.weight.shape).astype(mx.bfloat16) * 0.05
+        sw.up_proj.weight = mx.random.normal(sw.up_proj.weight.shape).astype(mx.bfloat16) * 0.05
+        sw.down_proj.weight = mx.random.normal(sw.down_proj.weight.shape).astype(mx.bfloat16) * 0.05
+    mx.eval(model.parameters())
+
+    tokens = mx.random.randint(0, 256, shape=(1, 48), dtype=mx.int32)
+    lg_full, _ = model(tokens)
+    p_full = mx.softmax(lg_full.astype(mx.float32), axis=-1)
+
+    # 1. Strict Causality
+    half = 24
+    pert = mx.concatenate([tokens[:, :half], (tokens[:, half : half + 1] + 13) % 256, tokens[:, half + 1 :]], axis=1)
+    lg_pert, _ = model(pert)
+    causal_leak = float(mx.max(mx.abs(mx.softmax(lg_pert.astype(mx.float32), axis=-1)[:, :half, :] - p_full[:, :half, :])).item())
+    assert causal_leak < 1e-5, f"Gorynych35B causality leak: {causal_leak}"
+
+    # 2. Prefill == Step-by-Step O(1) Decode (exercises sorted gather_mm on T=48 vs unsorted on T=1 + Metal WY-Scan vs StepDelta!)
+    cache = model.init_cache(batch_size=1, dtype=mx.bfloat16, max_seq_len=64)
+    step_p = []
+    for t in range(48):
+        lt, cache = model(tokens[:, t : t + 1], cache)
+        step_p.append(mx.softmax(lt.astype(mx.float32), axis=-1))
+    p_dec = mx.concatenate(step_p, axis=1)
+    dec_mean = float(mx.mean(mx.abs(p_dec - p_full)).item())
+    assert dec_mean < 1e-3, f"Gorynych35B Prefill != Decode: mean={dec_mean}"
+
+    # 3. 1M PagedINT8BSACache (sparse Flash-BSA path + O(1) Zero-Recompute EAGLE/MTP-2 Speculative Decode!)
+    cfg.bsa_int8_paged = True
+    attn_layer = model.model.layers[3].self_attn
+    attn_layer.bsa_int8_paged = True
+    # 3a. Exercise sparse Flash-BSA eviction path (W=16, B=8, Top-2 over 48 tokens -> n_blk=4 > 2!)
+    c_sp = model.init_cache(batch_size=1, dtype=mx.bfloat16, max_seq_len=64)
+    lg_sp, c_sp = model(tokens[:, :40], c_sp)
+    lg_sp1, c_sp = model(tokens[:, 40:41], c_sp)
+    mx.eval(lg_sp, lg_sp1)
+    assert not mx.any(mx.isnan(lg_sp1)).item(), "NaN in Gorynych35B sparse Flash-BSA decode!"
+
+    # 3b. Exact O(1) rollback parity (PagedINT8BSACache.rollback + DeltaNet/PLE step_history)
+    attn_layer.bsa_window = 64
+    prompt = [int(v) for v in tokens[0, :36].tolist()]
+    c_b = model.init_cache(batch_size=1, dtype=mx.bfloat16, max_seq_len=96)
+    lg_b, c_b = model(mx.array([prompt], dtype=mx.int32), c_b)
+    nxt = mx.argmax(lg_b[:, -1:, :], axis=-1).astype(mx.int32)
+    base_out = [int(nxt.item())]
+    for _ in range(15):
+        lg_b, c_b = model(nxt, c_b)
+        nxt = mx.argmax(lg_b[:, -1:, :], axis=-1).astype(mx.int32)
+        base_out.append(int(nxt.item()))
+    spec_out, spec_st = model.speculative_generate(prompt, max_new_tokens=16, draft_k=2)
+    assert spec_out == base_out, f"Gorynych35B MTP SpecDecode mismatch:\n{spec_out}\nvs\n{base_out}"
+
+    # 4. Live TTT-Padé gradient flow on frozen 35B backbone
+    model.freeze()
+    ttt_moe = model.model.layers[-1].ttt_moe
+    ttt_moe.unfreeze()
+    ttt_moe.freeze(keys=["routing_bias"], recurse=False)
+    ttt_loss, ttt_grads = nn.value_and_grad(
+        model, lambda m, x: mx.mean(nn.losses.cross_entropy(m(x[:, :-1])[0].astype(mx.float32), x[:, 1:]))
+    )(model, tokens)
+    mx.eval(ttt_loss, ttt_grads)
+    s3_grad_nz = any(k.endswith(".ttt_moe.s3") and float(mx.max(mx.abs(g)).item()) > 0.0 for k, g in tree_flatten(ttt_grads))
+    assert s3_grad_nz, "TTT-Padé s3 gradient is zero!"
+    print(
+        f"[TEST] Showdowns 19-20 Gorynych35B  | Causal={causal_leak:.2e} | Pre==Dec={dec_mean:.2e} "
+        f"| INT8-BSA+MTP exact=True (acc={spec_st['mean_accept']:.2f}) | TTT-Padé grad=OK"
+    )
 
 
 if __name__ == "__main__":

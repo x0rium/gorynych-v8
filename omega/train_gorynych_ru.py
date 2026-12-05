@@ -293,12 +293,13 @@ def run_ttt_pade_russian_demo(model: GorynychQwen, tok: Tokenizer, steps: int = 
 
 
 def main() -> None:
+    ROOT_DIR = Path(__file__).resolve().parents[1]
     p = argparse.ArgumentParser(description="Train Gorynych-0.65B RU+EN PLE + Butterfly-2 Padé MoE heads")
-    p.add_argument("--ckpt", type=Path, default=Path("../data/gorynych_065b_ru"))
-    p.add_argument("--ru-parquet", type=Path, default=Path("../data/ru_corpus/20231101.ru/train-00000-of-00021.parquet"))
-    p.add_argument("--en-dir", type=Path, default=Path("../data/fineweb_edu"))
-    p.add_argument("--cache-dir", type=Path, default=Path("../data/ru_corpus/tok_cache"))
-    p.add_argument("--adapter-out", type=Path, default=Path("../data/gorynych_065b_ru/gorynych_ru_adapter.safetensors"))
+    p.add_argument("--ckpt", type=Path, default=ROOT_DIR / "data/gorynych_065b_ru")
+    p.add_argument("--ru-parquet", type=Path, default=ROOT_DIR / "data/ru_corpus/20231101.ru/train-00000-of-00021.parquet")
+    p.add_argument("--en-dir", type=Path, default=ROOT_DIR / "data/fineweb_edu")
+    p.add_argument("--cache-dir", type=Path, default=ROOT_DIR / "data/ru_corpus/tok_cache")
+    p.add_argument("--adapter-out", type=Path, default=ROOT_DIR / "data/gorynych_065b_ru/gorynych_ru_adapter.safetensors")
     p.add_argument("--steps", type=int, default=400)
     p.add_argument("--batch-size", type=int, default=4)
     p.add_argument("--grad-accum", type=int, default=2)

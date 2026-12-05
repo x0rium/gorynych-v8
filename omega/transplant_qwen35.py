@@ -201,8 +201,9 @@ def run_russian_niah(
 
 
 def main() -> None:
+    ROOT_DIR = Path(__file__).resolve().parents[1]
     p = argparse.ArgumentParser(description="Surgical Qwen3.5 -> Gorynych v2 Transplant & Benchmark")
-    p.add_argument("--donor", type=Path, default=Path("../data/donors/qwen35_08b"))
+    p.add_argument("--donor", type=Path, default=ROOT_DIR / "data/donors/qwen35_08b")
     p.add_argument("--bsa-top-blocks", type=int, default=32)
     p.add_argument("--bsa-window", type=int, default=1024)
     p.add_argument("--niah-lens", type=int, nargs="*", default=[4096, 8192, 16384, 32768])

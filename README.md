@@ -1,56 +1,57 @@
-# HYDRA-Ω v6 & HYDRA-UMA
+# Горыныч v3 / HYDRA-Ω & HYDRA-UMA
 
-**L2-Cache-First Post-Transformer Architecture** co-designed for **Apple Silicon (M-series)** and Unified Memory Architectures (UMA): **Signed Orthogonal Householder Padé-Delta ($O(1)$ Memory)** + **Strict-$O(1)$ Sliding Window Hybrid (`3:1`)** + **Zero-Matrix 2-Stage Butterfly FWHT + Padé(3,2) MoE** + **7 Custom Fused Apple Metal GPU Kernels** + **`MuonAdamW`** + **`TTT-Padé`**.
+**L2-Cache-First Post-Transformer & `1,000,000`-Token Apple Silicon Engine** co-designed for **Apple Silicon (M-series)** and Unified Memory Architectures (UMA): **Signed Orthogonal Householder Padé-Delta (`DeltaProduct-2`)** + **`1M` `PagedINT8BSACache` & Fused Metal `NoPE Mean-Key Flash-BSA`** + **Layer-2 `PLE` N-Gram Memory** + **Zero-Matrix Butterfly-2 Padé MoE & Fine-Grained Sparse `Padé-SwiGLU MoE`** + **9 Custom Fused Apple Metal GPU Kernels** + **`MTP-2` Lossless Speculative Decoding** + **`MuonAdamW`** + **`TTT-Padé`**.
 
-> **Main active implementation:** [`omega/`](omega/README.md) (clean Apple Silicon MLX + 7 custom Metal GPU kernels, `46M–300M+` BPE).
+> **Main active implementation:** [`omega/`](omega/README.md) (clean Apple Silicon MLX + 9 custom Metal GPU kernels, from **`45M–128M` trained from scratch** to **`Горыныч-0.65B`** and **`Горыныч 35B-A3B`** with **`1,000,000`-token context**).
 > **Phase-1 C/AMX research prototypes:** `blocks/`, `engine/`, `harness/`, `docs/` (archived below).
 
 ---
 
-## Flagship Highlights (`omega/` — Apple M5 Max, 16 MB L2, 64 GB UMA)
+## Flagship Highlights (`omega/` — Single Apple M5 Max, 16 MB L2, 64 GB UMA)
 
-### 1. `HYDRA-Ω v6 128M` on Multi-Shard FineWeb-Edu (`128M` Tokens in `95 min`, `8.83 MB` O(1) RAM)
+### 1. **«Горыныч 35B-A3B»** & **«Горыныч-0.65B»** — Honest `1,000,000`-Token (`1M`) Real Russian Wikipedia NIAH
 
-`D=1024`, `12L` (`9×` Signed-Orthogonal Householder Padé-Delta + `3×` O(1) SWA `W=512`), `192` zero-matrix Butterfly-2 Padé experts + `SharedDenseFFN (1024)` + Tied Embeddings — **`128.53M` params**, **`8.83 MB` constant RAM at ANY context length**, `22.7k tok/s` training, **`386–390 tok/s`** streaming decode, **`8K` zero-shot `ppl 32.39`** (vs `35.24` at `1K`):
+Surgical 1-to-1 Metal transplants (`Qwen4-35B-A3B-4bit` `2,221/2,221` keys & `Qwen3.5-0.8B` RU+EN+Code pruned) powered by our custom Metal `wy_chunk_scan_fast` / `single_step_delta_fast` + **`PagedINT8BSACache`** + **`NoPE Mean-Key Flash-BSA`** (`Top-32×32 + W=1024` = **`0.2%` of `1M`!**) + Clean `Partial-RoPE YaRN` (`mscale=1.0`), tested on **100% unique real Russian Wikipedia articles** (needle planted at `10%` depth — **`900,000` tokens back!**):
 
-| Model | Params | Tokens Seen | RAM @ 64K | HellaSwag | ARC-Easy | ARC-Chal | PIQA | LAMBADA |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `Pythia-70M` (published) | `70M` | `300B` (`2,340×`) | `~512 MB` | `27.3%` | `37.4%` | `21.1%` | `59.8%` | `18.6%` |
-| `GPT-2 124M` (published) | `124M` | `40B` (`312×`) | `~1,536 MB` | `31.1%` | `43.8%` | `22.7%` | `62.9%` | `32.6%` |
-| `Pythia-160M` (published) | `160M` | `300B` (`2,340×`) | `~1,536 MB` | `30.2%` | `43.2%` | `24.1%` | `61.6%` | `32.8%` |
-| **`HYDRA-Ω v6 128M` (800 Qs)** 🏆 | **`128.53M`** | **`128M` (`95m`)** | **`8.83 MB` (`174×` less!)** | **`34.4%`** | **`39.6%`** | **`25.0%`** | **`59.0%`** | `13.4%` (`ppl 220.5`) |
+| Model (Apple M5 Max `64 GB`) | Context `L` | Distance | `O(L)` Prefill | **Decode Speed** | Cache RAM (Peak UMA) | Needle **`749281`** |
+|---|---:|---:|---|---:|---:|---|
+| **«Горыныч-0.65B»** (`BF16`, `PLE + Padé MoE`) | **`400,000`** | `360,000` | `15,555 tok/s` (`25.7s`) | **`169.9 tok/s`** | `2.36 GB` (`5.10 GB`) | 🏆 **`HIT`** |
+| **«Горыныч-0.65B»** (`BF16`, YaRN `4×`) | **`1,000,000`** | **`900,000`** | **`15,702 tok/s`** (`63.7s`) | **`160.8 tok/s`** | **`5.87 GB`** (`8.62 GB`) | 🏆 **`HIT`** |
+| **«Горыныч 35B-A3B»** (`4-bit`, `3B` active) | **`400,000`** | `360,000` | `2,978 tok/s` (`2.2m`) | **`58.1 tok/s`** | `3.96 GB` (`35.66 GB`) | 🏆 **`HIT`** |
+| **«Горыныч 35B-A3B»** (`4-bit`, YaRN `4×`) | **`1,000,000`** | **`900,000`** | **`3,148 tok/s`** (`5.3m`) | **`55.5 tok/s`** (`90%`!) | **`9.82 GB`** (`41.51 GB`) | 🏆 **`HIT`** |
 
-### 2. Head-to-Head vs Modern `Llama-3` (Same Tokens, Same `Muon + BF16 + @mx.compile`, GPT-2 BPE `enwik8`)
+- **`EAGLE/MTP-2` Speculative Decoding on «Горыныч 35B-A3B» (`+0 B` KV):** **`70.0–71.2 tok/s`** (`1.17–1.20×` speedup) via `O(1)` Zero-Recompute rollback across all 40 layers.
+- **Live `TTT-Padé` on Frozen 4-Bit `35B-A3B` (`0.39M` FP32 `Butterfly-2 Padé MoE`, `1.90s`):** unseen Russian technical spec PPL **`36.68 → 18.09` (`-50.7%`)**.
 
-| Architecture (`D=512, 8L`, Tied) | Params | RAM @ 64K | `ppl@512` | **`ppl@8K` (`16×`)** | Train `tok/s` (`T=4K`) | Decode @ `64K` |
-|---|---:|---:|---:|---:|---:|---:|
-| `Llama-3 8L` (RoPE + SwiGLU) | `53.00M` | `1,024.0 MB` | `43.19` | `122.08` (collapse) | `46.4k` | `70 tok/s` |
-| **`HYDRA-Ω v5 8L` (SWA 6:2, W=512)** 🏆 | **`42.98M`** | **`2.94 MB` (`348×` less!)** | **`34.68` (`-19.7%`!)** | **`30.19` (`4.04×` better!)** | **`51.6k` (`1.11×` faster!)** | **`876 tok/s` (`12.5×` faster!)** |
+### 2. From-Scratch Post-Transformer Scaling (`45M–128M`, FineWeb-Edu & `enwik8`)
+
+- **`Горыныч v2 + MTP-2` (`45.3M` active + `33.5M` `PLE`, `16.4M` FineWeb-Edu tok):** new all-time records at `1K` (`ppl 71.83`), `4K` (`73.17`), `8K` (`65.08`), `ARC-Easy 38.5%`, plus **`902.9 tok/s` (`1.48×` 100% bit-exact Speculative Decoding)**; **`DeltaProduct-2`** (`n_householder=2`) gives **`3×` stronger `8K` NIAH (`+0.900 / 66.7%`)**; **Fine-Grained Sparse `Padé-SwiGLU MoE`** (`1,300×` faster Bucketed NAX GEMM + Batched 3D Muon) sweeps standard `SwiGLU MoE` **`5/5`** on zero-shot IQ (`ARC-C 25.5%`).
+- **`HYDRA-Ω v6 128M` (`128M` FineWeb-Edu tok in `95m`, `8.83 MB` O(1) RAM, `386–390 tok/s` decode):** **`34.4%` HellaSwag**, **`39.6%` ARC-Easy**, **`25.0%` ARC-Challenge**, **`59.0%` PIQA** (`8K` zero-shot `ppl 32.39` vs `35.24` at `1K`).
+- **Head-to-Head vs `Llama-3` (`enwik8` GPT-2 BPE, same `Muon + BF16 + @mx.compile`):** `HYDRA-Ω v5 8L` (`42.98M`, `2.94 MB` RAM @ 64K) beats `Llama-3 8L` (`53.00M`, `1,024 MB` KV) by **`-19.7%` `ppl@512`**, **`4.04×` better `ppl@8K`**, **`1.11×` faster training @ `4K`**, and **`12.5×` faster decode @ `64K` (`876` vs `70 tok/s`)**.
 
 ### Quickstart (`omega/`)
 
 ```bash
 cd omega
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python mlx numpy tiktoken pyarrow requests
+uv pip install --python .venv/bin/python mlx numpy tiktoken tokenizers pyarrow requests
 
-# 1. Verify all 14 mathematical & Metal VJP invariants on GPU
+# 1. Verify all 24 mathematical, Metal VJP, INT8 Flash-BSA, Sparse Padé-MoE, DeltaProduct-2, MTP-2 & Gorynych35B invariants
 .venv/bin/python tests/test_invariants.py
 
-# 2. Fetch standard zero-shot IQ evals + FineWeb-Edu shards
+# 2. Run «Горыныч 35B-A3B» (requires local Qwen4-35B-A3B-4bit weights in ../data/donors/qwen4_35b_4bit)
+.venv/bin/python run_gorynych_35b.py --prompt "Объясни простыми словами, как работает квантовая запутанность." --tokens 160
+.venv/bin/python run_gorynych_35b.py --niah-len 400000 --yarn 2.0 --no-ttt
+.venv/bin/python run_gorynych_35b.py --niah-len 1000000 --yarn 4.0 --no-ttt
+
+# 3. Train & evaluate from-scratch 128M HYDRA-Ω / Горыныч on FineWeb-Edu
 .venv/bin/python fetch_iq_data.py --shards 2
-
-# 3. Train or resume the flagship 128M HYDRA-Omega v6 model
 .venv/bin/python train_125m.py --tokens-m 50.0 --batch 8 --seq-len 1024
-
-# 4. Evaluate standard IQ benchmarks (HellaSwag/ARC/PIQA/LAMBADA) & Needle-in-a-Haystack
 .venv/bin/python eval_iq.py checkpoints/fineweb_edu/hydra_v6_128m.safetensors --limit 800 --niah
-
-# 5. Stream O(1)-RAM generation (~385 tok/s at 128M)
 .venv/bin/python generate.py checkpoints/fineweb_edu/hydra_v6_128m.safetensors --prompt "Black holes are" --tokens 128
 ```
 
-Full GPU benchmark tables (`Showdowns 1–10`) live in [`omega/README.md`](omega/README.md).
+Full GPU benchmark tables (`Showdowns 1–20`) live in [`omega/README.md`](omega/README.md).
 
 ---
 

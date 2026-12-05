@@ -12,8 +12,14 @@ plants a Russian secret code needle at 10% depth (up to 900,000 tokens back!), a
 from __future__ import annotations
 
 import argparse
+import sys
 import time
 from pathlib import Path
+
+OMEGA_DIR = Path(__file__).resolve().parents[1]
+if str(OMEGA_DIR) not in sys.path:
+    sys.path.insert(0, str(OMEGA_DIR))
+ROOT_DIR = OMEGA_DIR.parent
 
 import mlx.core as mx
 import numpy as np
@@ -128,9 +134,9 @@ def run_wiki_niah(
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Real-Wikipedia 32K -> 1M Russian NIAH Benchmark")
-    p.add_argument("--ckpt", type=Path, default=Path("../data/gorynych_065b_ru"))
+    p.add_argument("--ckpt", type=Path, default=ROOT_DIR / "data/gorynych_065b_ru")
     p.add_argument("--adapter", type=Path, default=None, help="Optional trained RU PLE+MoE adapter")
-    p.add_argument("--wiki-npy", type=Path, default=Path("../data/ru_corpus/tok_cache/ru_wiki_train_u32.npy"))
+    p.add_argument("--wiki-npy", type=Path, default=ROOT_DIR / "data/ru_corpus/tok_cache/ru_wiki_train_u32.npy")
     p.add_argument("--lens", type=int, nargs="*", default=[32768, 65536, 131072, 400000])
     p.add_argument("--bsa-top-blocks", type=int, default=32)
     p.add_argument("--bsa-prefill-top-blocks", type=int, default=64)

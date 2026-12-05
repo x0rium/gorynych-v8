@@ -74,9 +74,10 @@ def load_bilingual_tokens(donor_dir: Path, tok: Tokenizer, n_ru: int = 80_000, n
 
 
 def main() -> None:
+    ROOT_DIR = Path(__file__).resolve().parents[1]
     p = argparse.ArgumentParser(description="Train EAGLE/MTP-2 heads for Горыныч 35B-A3B")
-    p.add_argument("--donor", type=Path, default=Path("../data/donors/qwen4_35b_4bit"))
-    p.add_argument("--out", type=Path, default=Path("../data/donors/qwen4_35b_4bit/gorynych_35b_mtp2.safetensors"))
+    p.add_argument("--donor", type=Path, default=ROOT_DIR / "data/donors/qwen4_35b_4bit")
+    p.add_argument("--out", type=Path, default=ROOT_DIR / "data/donors/qwen4_35b_4bit/gorynych_35b_mtp2.safetensors")
     p.add_argument("--n-mtp", type=int, default=2)
     p.add_argument("--n-ru", type=int, default=80_000)
     p.add_argument("--n-en", type=int, default=40_000)

@@ -1,35 +1,46 @@
-# HYDRA-Ω v6 (`omega/`) — Clean Modular MLX + Custom Metal GPU Implementation
+# Горыныч v3 / HYDRA-Ω (`omega/`) — Apple Silicon MLX + 9 Custom Metal GPU Kernels
 
-A clean, zero-cruft Apple Silicon MLX implementation of **`HYDRA-Ω v6`** (**7 custom fused Apple Metal GPU kernels** + **Signed Orthogonal Padé Keys** + **Strict-$O(1)$ SWA Hybrid** + **Zero-Matrix Butterfly-2 Padé MoE** + `BF16` + `@mx.compile` + `MuonAdamW` + `TTT-Padé`), verified from **46M to 128M+ BPE** (**faster than `Llama-3` starting at `T=1024`**, **`885 tok/s`** flat decode @ `64K`, **`8.83 MB` O(1) RAM** at `128M`).
+Clean, modular Apple Silicon MLX implementation of **«Горыныч v3» (HYDRA-Ω)** and **«Горыныч 35B-A3B»**: **9 custom fused Apple Metal GPU kernels**, **Signed Orthogonal Householder Padé-Delta (`DeltaProduct-2`)**, **`1,000,000`-token `PagedINT8BSACache` + `NoPE Mean-Key Flash-BSA`**, **Layer-2 `PLE` N-Gram Memory**, **Zero-Matrix Butterfly-2 Padé MoE** + **Fine-Grained Sparse `Padé-SwiGLU MoE`**, **DeepSeek-V3/Qwen4 `MTP-2` Lossless Speculative Decoding**, **`MuonAdamW`** (with Batched 3D Muon), and live **`TTT-Padé`**.
+
+Verified end-to-end across **20 controlled GPU Showdowns** on a single Apple M5 Max (`16 MB L2`, `64 GB UMA`): from **`45M–128M`** from-scratch models (`902.9 tok/s` exact MTP-2 decode) to **`Горыныч-0.65B`** (`1,000,000` RU Wiki NIAH `HIT @ 160.8 tok/s`) and **`Горыныч 35B-A3B`** (`1,000,000` RU Wiki NIAH **`HIT @ 55.5 tok/s`**, `3,148 tok/s` prefill, `9.82 GB` KV, `71.2 tok/s` `EAGLE/MTP-2`, `-50.7%` live `1.90s` `TTT-Padé`).
 
 ## Architecture
 
-Each `HydraOmegaBlock` separates **associative state dynamics**, **nonlinear operator algebra**, and **isometric feature transport**:
-
-1. **Windowless $O(1)$ Memory ([`memory.py`](hydra_omega/memory.py), [`kernels.py`](hydra_omega/kernels.py)):** `NoPE` + multi-tap causal `DilConv` (`0,1,2,4,8,16,32`) + **Data-Dependent Multi-Scale Householder Padé-Delta** ($\alpha_{t,h} \in (0, 1)$ selective flush + $\beta_{t,h} \in (0, 2)$ full $O(d)$ reflections, L2-normalized positive Padé keys $\phi_h(x) = F_h(x)^2 + 10^{-3}$, log-spaced bias half-lives `2..32K`). Uses custom fused Apple Metal kernels (**1-launch on-chip forward substitution** for $(I + A)^{-1}$ + **column-parallel IEEE-FP32 register WY chunk scan**) for training/prefill and bit-exact $O(1)$ streaming `step()` for decode.
-2. **Zero-Matrix Nonlinear Operator Bank ([`fwht.py`](hydra_omega/fwht.py), [`pade.py`](hydra_omega/pade.py), [`kernels.py`](hydra_omega/kernels.py)):** Top-2 `Router` → **Single-launch fused Metal 2-Stage Butterfly FWHT + Padé(3,2)** kernel (`E = 16`, 4 FWHTs + 5 diagonals + Padé in on-chip SRAM with 0 VRAM intermediates and exact recomputing backward; **26.7× faster** than unfused MLX, 0 dense MoE matrices, `50×–84×` smaller than dense MoE).
-3. **Minimal Isometric Core ([`model.py`](hydra_omega/model.py), [`muon.py`](hydra_omega/muon.py)):** Tied embeddings (`tie_embeddings=True`, saves 25.7M params at `V=50K`) + fused-GEMM `QKV` + `O` + compact `SharedDenseFFN` optimized by GPU **5-step quintic Newton–Schulz `Muon + AdamW`** (with mixed-precision `bfloat16` + FP32 master weights and full-step `@mx.compile`).
-4. **Online L1-Cache Test-Time Training ([`ttt.py`](hydra_omega/ttt.py)):** `ttt_adapt()` freezes >99% of weights and adapts ONLY the sub-megabyte Padé curves (`6.8 KB`) / Butterfly diagonals (`647 KB`) on an unseen prompt/document in `83–206 ms`, cutting unseen OOD C-code perplexity by **`-9.3%` to `-20.0%`**, with instant snapshot rollback.
+1. **Windowless $O(1)$ Memory ([`memory.py`](hydra_omega/memory.py), [`kernels.py`](hydra_omega/kernels.py)):** Multi-tap causal `DilConv` (`0,1,2,4,8,16,32`) + **Signed Orthogonal Householder Padé-Delta** (`n_householder=1` or **`DeltaProduct-2`** `n_householder=2` $SO(d)$ rotations, data-dependent $\alpha_{t,h}, \beta_{t,h}$) running on custom Metal **1-launch TrilInv**, **IEEE-FP32 WY-Chunk Scan**, and bit-exact $O(1)$ **StepDelta** kernels.
+2. **`1M`-Token `PagedINT8BSACache` & `NoPE Mean-Key Flash-BSA` ([`bsa_kernels.py`](hydra_omega/bsa_kernels.py)):** Two dedicated Apple Metal kernels (`bsa_mean_score_fast` on rotation-invariant `NoPE` dims + zero-copy Split-K `bsa_int8_flash_decode_fast`) + `O(L)` Chunked BSA Prefill + Causal `+1` Neighbor Propagation + clean `Partial-RoPE YaRN` (`mscale=1.0`), attending to `0.2%` of `1,000,000` tokens with `~5.87 GB` (`0.65B`) / `9.82 GB` (`35B-A3B`) KV cache.
+3. **Zero-Matrix & Fine-Grained Padé Operator Banks ([`fwht.py`](hydra_omega/fwht.py), [`pade.py`](hydra_omega/pade.py), [`sparse_moe.py`](hydra_omega/sparse_moe.py)):** Single-launch Metal **2-Stage Butterfly FWHT + Padé(3,2) MoE** (0 dense MoE matrices, up to `D=2048`) and dual-path **Fine-Grained Sparse `Padé-SwiGLU MoE`** (Bucketed Batched NAX GEMM for training = `1,300×` faster than `gather_mm` VJP + native `mx.gather_mm` for decode) with DeepSeek-V3 Aux-Loss-Free bias balancing.
+4. **Layer-2 `PLE`, `MTP-2` Speculative Decoding & `TTT-Padé` ([`ple.py`](hydra_omega/ple.py), [`mtp.py`](hydra_omega/mtp.py), [`ttt.py`](hydra_omega/ttt.py), [`muon.py`](hydra_omega/muon.py)):** Context-gated multi-hash N-gram lookup (`~0 FLOPs`), stateless `MTP-2` / `EAGLE` heads with `O(1)` Zero-Recompute cache rollback, **Batched 3D `MuonAdamW`** (`BF16 + FP32 master`), and sub-2-second online `TTT-Padé` weight adaptation.
+5. **Surgical Metal Transplants ([`gorynych_qwen.py`](hydra_omega/gorynych_qwen.py), [`gorynych_qwen4.py`](hydra_omega/gorynych_qwen4.py)):** Zero-drift 1-to-1 weight loaders bringing `Qwen3.5` (`Горыныч-0.65B`) and `Qwen4-35B-A3B-4bit` (`Горыныч 35B-A3B`, `2,221/2,221` keys, sorted `mx.gather_qmm`, 4-stream `Hyper-Connections`, Layer-2 `PLE`) directly onto our Metal `WY-Scan` + `1M INT8 Flash-BSA` + `EAGLE/MTP-2` + `TTT-Padé` engine.
 
 ## Layout
 
 ```
 omega/
 ├── hydra_omega/
-│   ├── config.py          # OmegaConfig v6 (signed_keys + key_expand + O(1) SWA + scale presets)
-│   ├── kernels.py         # 7 fused Apple Metal kernels (FWHT, TrilInv, Butterfly2-Padé, WY-Scan, Signed/Pos Padé+L2, DilConv, StepDelta)
-│   ├── pade.py            # Smooth Padé(3,2) curves (4-archetype MoE + Signed Orthogonal key init)
-│   ├── fwht.py            # Butterfly2PadeMoE (dispatches to fused Metal kernel on GPU)
-│   ├── memory.py          # Causal DilConv + Signed Householder Padé-Delta + O(1) SlidingWindowAttention
-│   ├── model.py           # HydraOmegaBlock + HydraOmega LM + O(1) generate()
-│   ├── muon.py            # Pure MLX 5-step Newton-Schulz Muon + AdamW (BF16 + FP32 master)
-│   ├── ttt.py             # TTT-Padé online adaptation (6.8 KB - 647 KB) + snapshot/rollback
-│   └── llama_baseline.py  # Clean Llama-3 (RoPE + SwiGLU) MLX baseline
+│   ├── config.py          # OmegaConfig & GorynychConfig (DeltaProduct-2, BSA, PLE, Sparse Padé-MoE, MTP-2)
+│   ├── kernels.py         # 7 core Metal kernels (FWHT, TrilInv, Butterfly2-Padé, WY-Scan, Signed/Pos Padé+L2, DilConv, StepDelta)
+│   ├── bsa_kernels.py     # 2 Metal 1M-context kernels (bsa_mean_score_fast, bsa_int8_flash_decode_fast) + PagedINT8BSACache
+│   ├── pade.py            # Smooth Padé(3,2) rational curves & Signed Orthogonal key init
+│   ├── fwht.py            # Butterfly2PadeMoE (zero-matrix fused Metal kernel, D=64..2048)
+│   ├── sparse_moe.py      # FineGrainedSparseMoE (Padé-SwiGLU / SwiGLU; Bucketed NAX GEMM train + gather_mm decode)
+│   ├── ple.py             # Layer-2 Context-Gated Multi-Hash Pattern Lookup Embedding (PLE) + O(1) PLECache
+│   ├── memory.py          # Causal DilConv + Signed Householder / DeltaProduct-2 + Pre-RoPE BSA / SWA
+│   ├── mtp.py             # DeepSeek-V3 / Qwen4 stateless MTPHead (training + Zero-Recompute Speculative Decoding)
+│   ├── model.py           # HydraOmega / Gorynych LM + O(1) generate() + 100% exact speculative_generate()
+│   ├── gorynych_qwen.py   # Горыныч-0.65B (Qwen3.5 Metal transplant + BPE RU+EN+Code pruning + 1M Flash-BSA + PLE + Padé MoE)
+│   ├── gorynych_qwen4.py  # Горыныч 35B-A3B (Qwen4-35B-A3B-4bit Metal transplant + sorted gather_qmm + 1M Flash-BSA + MTP-2 + TTT-Padé)
+│   ├── muon.py            # Pure MLX 5-step Newton-Schulz Muon + Batched 3D Muon + AdamW (BF16 + FP32 master)
+│   ├── ttt.py             # TTT-Padé online adaptation (6.8 KB - 0.39M params) + snapshot/rollback
+│   └── llama_baseline.py  # Clean Llama-3 (RoPE + SwiGLU) MLX reference baseline
 ├── tests/
-│   └── test_invariants.py # FWHT isometry, Causality, WY==Decode (v3-v6, SWA, KeyExpand, Signed VJP), BF16+compile
-├── benchmarks/            # Historical head-to-head showdowns & ablations (scale, decode, 25M enwik8, looped, cache, stories, v5/v6 IQ)
+│   └── test_invariants.py # 24 GPU invariants (FWHT, v3-v7, PLE+BSA, INT8 Flash-BSA, Sparse Padé-MoE, DeltaProduct-2, MTP-2, Gorynych35B)
+├── benchmarks/            # Reproducible Showdowns 1-20 (bench_1m_niah, bench_sparse_pade_moe, bench_deltaproduct_mtp, scale, decode, etc.)
+├── run_gorynych_35b.py        # CLI for «Горыныч 35B-A3B»: chat, 32K/128K/400K/1M RU Wiki NIAH, MTP-2 SpecDecode, live TTT-Padé
+├── train_gorynych_35b_mtp.py  # Scale-preserving EAGLE/MTP-2 head trainer + SpecDecode benchmark for «Горыныч 35B-A3B»
+├── transplant_qwen35.py       # Surgical Qwen3.5 -> Горыныч v2 transplant + BPE-closed RU+EN+Code vocab pruner
+├── train_gorynych_ru.py       # FP32 PLE + Butterfly-2 Padé MoE Russian awakening & live TTT-Padé for Горыныч-0.65B
 ├── train.py               # General byte or GPT-2/cl100k BPE GPU trainer (BF16 + @mx.compile)
-├── train_125m.py          # Flagship resumable 128M HYDRA-v6 multi-shard FineWeb-Edu trainer + live IQ milestones
+├── train_125m.py          # Flagship resumable 128M multi-shard FineWeb-Edu trainer + live IQ milestones
 ├── fetch_iq_data.py       # Downloads standard IQ eval parquets + multi-shard FineWeb-Edu (~55M tok/shard)
 ├── eval_iq.py             # Standard lm-eval acc_norm zero-shot IQ suite (HellaSwag/ARC/PIQA/LAMBADA) + NIAH
 └── generate.py            # Compiled O(1)-RAM streaming generator (LayerCache + SWACache, top-p, rep_penalty, tok/s)
@@ -40,16 +51,22 @@ omega/
 ```bash
 cd omega
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python mlx numpy tiktoken
+uv pip install --python .venv/bin/python mlx numpy tiktoken tokenizers pyarrow requests
 
-# 1. Verify all mathematical invariants on Metal GPU
+# 1. Verify all 24 mathematical & Metal kernel invariants on GPU
 .venv/bin/python tests/test_invariants.py
 
-# 2. Run the 68M & 205M GPT-2 BPE GPU showdown vs Llama-3 (Muon)
-.venv/bin/python bench_scale.py
+# 2. Run «Горыныч 35B-A3B» chat, 1M RU Wiki NIAH, or EAGLE/MTP-2 SpecDecode
+.venv/bin/python run_gorynych_35b.py --prompt "Объясни принцип работы Metal GPU на Apple Silicon." --tokens 160
+.venv/bin/python run_gorynych_35b.py --niah-len 1000000 --yarn 4.0 --no-ttt
+.venv/bin/python run_gorynych_35b.py --mtp-ckpt ../data/donors/qwen4_35b_4bit/gorynych_35b_mtp2.safetensors --mtp-bench
 
-# 3. Train a HYDRA-Omega v3 checkpoint (byte or GPT-2 BPE)
-.venv/bin/python train.py ../data/enwik8 --preset medium_45m --tokenizer gpt2 --steps 1000 --batch 4 --seq-len 512 --save checkpoints/omega_45m.safetensors
+# 3. Run «Горыныч-0.65B» 32K -> 1M Russian Wikipedia NIAH ladder
+.venv/bin/python benchmarks/bench_1m_niah.py --lengths 32768 131072 400000 1000000
+
+# 4. Run from-scratch GPU benchmarks (e.g., Llama-3 scale, Sparse Padé-MoE, DeltaProduct-2 & MTP-2)
+.venv/bin/python benchmarks/bench_scale.py
+.venv/bin/python benchmarks/bench_deltaproduct_mtp.py
 ```
 
 ## Verified Apple M5 Max GPU Results (GPT-2 BPE, `V = 50,257`, `enwik8` 20 MB, ALL `Muon`, `BF16 + @mx.compile + Fused Metal Kernels`)
@@ -243,7 +260,7 @@ Freezing 100% of the pruned `648.74M` BF16 Qwen3.5 backbone and training ONLY ou
 | **Russian NIAH @ `16K` / `32K` (`Pre-RoPE BSA`)** | `HIT` / `HIT` | **`HIT` / `HIT`** (`749281`) | **100% preserved!** |
 | **Live `TTT-Padé` (`1.98M` Padé/diags, `1.47s`)** | Unseen RU spec PPL `27.32` | **`25.84`** (`-5.4%`) + recalls *«Беркут»*, *«14»* zero-context! | **1.47s weight-space learning!** |
 
-### Showdown 15: **The `1,000,000`-Token (`1M`) Apple Silicon Context Engine** ([`bsa_kernels.py`](hydra_omega/bsa_kernels.py), [`bench_1m_niah.py`](bench_1m_niah.py))
+### Showdown 15: **The `1,000,000`-Token (`1M`) Apple Silicon Context Engine** ([`bsa_kernels.py`](hydra_omega/bsa_kernels.py), [`bench_1m_niah.py`](benchmarks/bench_1m_niah.py))
 
 Two new custom Apple Metal GPU kernels + `PagedINT8BSACache` + strictly `O(L)` Chunked BSA Prefill + Causal `+1` Neighbor Propagation + Clean `Partial-RoPE YaRN` (`mscale=1.0`, preserving all `192` `NoPE` dims untouched!):
 - **Kernel 1 (`bsa_mean_score_fast`):** Single-launch Metal scorer over `INT8` per-block (`B=32`) **NoPE Mean-Keys** (`192` rotation-invariant dims). X-ray at `400K` (`12,466` real Russian Wikipedia blocks) proved `NoPE Mean-Key` ranks the needle at **Rank `#0` on EVERY deep layer (`7, 11, 15, 19, 23`)** while beating `[min, max]` Bounding-Box by `2×` less RAM (`91 MB` index @ `1M`), `2×` less bandwidth, and avoiding outlier block inflation!
