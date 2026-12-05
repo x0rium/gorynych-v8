@@ -24,7 +24,8 @@ omega/
 │   ├── fwht.py            # Butterfly2PadeMoE (zero-matrix fused Metal kernel, D=64..2048)
 │   ├── sparse_moe.py      # FineGrainedSparseMoE (Padé-SwiGLU / SwiGLU; Bucketed NAX GEMM train + gather_mm decode)
 │   ├── ple.py             # Layer-2 Context-Gated Multi-Hash Pattern Lookup Embedding (PLE) + O(1) PLECache
-│   ├── memory.py          # Causal DilConv + Signed Householder / DeltaProduct-2 + Pre-RoPE BSA / SWA
+│   ├── memory.py          # Causal DilConv + Signed Householder / DeltaProduct-2 / Cayley Givens SO(d) + Pre-RoPE BSA
+│   ├── titans_memory.py   # Showdown 24: Nonlinear 2-Layer Titans-MLP Fast-Weight Memory + Surprise Momentum + Meta-Anchor Decay
 │   ├── mtp.py             # DeepSeek-V3 / Qwen4 stateless MTPHead (training + Zero-Recompute Speculative Decoding)
 │   ├── model.py           # HydraOmega / Gorynych LM + O(1) generate() + 100% exact speculative_generate()
 │   ├── gorynych_qwen.py   # Горыныч-0.65B (Qwen3.5 Metal transplant + BPE RU+EN+Code pruning + 1M Flash-BSA + PLE + Padé MoE)
@@ -33,7 +34,7 @@ omega/
 │   ├── ttt.py             # TTT-Padé online adaptation (6.8 KB - 0.39M params) + snapshot/rollback
 │   └── llama_baseline.py  # Clean Llama-3 (RoPE + SwiGLU) MLX reference baseline
 ├── tests/
-│   └── test_invariants.py # 27 GPU invariants (FWHT, v3-v7, PLE+BSA, INT8 Flash-BSA, Sparse Padé-MoE, DeltaProduct-2, Givens SO(d), EAGLE-3)
+│   └── test_invariants.py # 29 GPU invariants (FWHT, v3-v7, PLE+BSA, INT8 Flash-BSA, Sparse Padé-MoE, DP-2, Cayley SO(d), Titans-MLP, EAGLE-3)
 ├── benchmarks/            # Reproducible Showdowns 1-20 (bench_1m_niah, bench_sparse_pade_moe, bench_deltaproduct_mtp, scale, decode, etc.)
 ├── run_gorynych_35b.py        # CLI for «Горыныч 35B-A3B v4»: --v4 --chat (/ttt & /rollback), 32K..1M RU Wiki NIAH, EAGLE-3/MTP-2
 ├── serve_gorynych_35b.py      # Thin OpenAI-compatible FastAPI server (/v1/chat/completions SSE + /v1/ttt + /v1/ttt/rollback)
@@ -359,3 +360,10 @@ Replaced `A^k` power-doubling with single-launch Metal forward-substitution `inv
 | **`Givens-SO(d)` (12th Metal Kernel)** 🏆 | **`524K`** | **`100.0%` (`100.0%`)** | **`100.0%` (`100.0%`)** | **`100.0%` (`100.0%`)** | 🏆 **`99.1%` (`96.4%`!)** | 🏆 **`75.6%` (`29.7%`!)** |
 
 2. **Showdown 22B — Real `45.4M` FineWeb-Edu LM (`16.4M` tok, `T=1024`, `2000` steps, `seed=2026`, `768 KB` `S` RAM):** `Givens-SO(d) Matched` reached `Val@1K = 4.3093 (ppl 74.39)`, `8K = 67.10`, `HS = 31.5%`, `AE = 34.0%`, `AC = 22.5%`, `PIQA = 52.5%`, `NIAH 2K = +6.001 (66.7%)`, trailing `DP-2 Matched` (`73.65 ppl`, `51.7k/540 tok/s`) and `Горыныч v2 DK=128` (`72.39 ppl`, `49.4k/610 tok/s`) at `35.9k/303 tok/s`. **Takeaway:** exact $SO(d)$ isometry dominates long-horizon symbolic state tracking (`99.1%` vs `48.8%` @ `8×`), while associative prose prefers wide keys (`DK=128`) or rank-2 writes (`DP-2`) — pointing directly to **hybrid** layer allocation for from-scratch `v5`.
+
+### Showdowns 23 & 24: **Trig-Free Cayley $SO(2)$ (`100% @ 8×`, `97.3% @ 16×`), `Горыныч v5 Hybrid` & Nonlinear `Titans-MLP`** ([`titans_memory.py`](hydra_omega/titans_memory.py), [`bench_titans_mlp.py`](benchmarks/bench_titans_mlp.py))
+
+1. **Showdown 23 — Cayley / Weierstrass Rational $SO(2)$ (`single_step_givens_cayley_fast`, default `givens_cayley=True`):** replaces `cos/sin` with `inv = 1/(1+t^2), 1-c = 2t^2*inv, s = 2t*inv` — **`1.288×` faster Metal kernel** (`25.8 → 20.1 µs` @ `H=32, D=128`), `Isometry = 1.91e-06` across `t ∈ [1e-6, 1e4]`, and **sweeps Trig `5/5`** on `S_4` & `Aff-Z8^2`: **`Hybrid-1L Cayley` hits `100.0%` (`100.0%` tail) at `8×` (`L=256`, `+22.4%` vs Trig) and `97.3%` (`90.3%` tail) at `16×` (`L=512`, `+64.8%` vs Trig!)**. On `45.35M` FineWeb-Edu (`16.4M` tok), **`Горыныч v5 Hybrid`** (`4× DeltaNet DK=128 + 2× Givens [L1,L5] + 2× BSA`, `-17%` `S` RAM) sets new 45M records on **`HellaSwag 34.0%`**, **`ARC-Challenge 26.0%`**, **`NIAH 2K +7.29 (86.7%)`**, and **`NIAH 8K +0.813 (66.7%, 2.7× vs v2)`** (`Val@1K = 73.55`, `44.7k/494 tok/s`).
+2. **Showdown 24 — Nonlinear 2-Layer `Titans-MLP + Surprise Momentum` (`W_2 SiLU(W_1 k)` + Meta-Anchor Decay):**
+   - **Overloaded MQAR (`96–128` KV pairs > `DK=32/64`, `2L, D=128`, 0 Attn):** `Titans-Mom (m=32)` (`361.8K`, `-12%` params vs `DeltaNet-2x`) hits **`80.9%` @ `96` pairs (`1.81×`) / `69.1%` @ `128` pairs (`2.02×`)**; **`Titans-2x (m=64 + Mom)`** (`378.1K`) hits **`94.7%` @ `64`, `88.4%` @ `96` (`1.98×`), `76.6%` @ `128` (`2.24×` vs `DeltaNet-2x 34.2%`, `3.19×` vs `DeltaNet-1x 24.0%`)** — with Surprise Momentum alone contributing **`+61.5%`** (`19.4% → 80.9%`)!
+   - **`Горыныч v5 Trinity` (`44.89M`: `4× DeltaNet DK=128 + 1× Cayley Givens [L1] + 1× Titans-Mom [L5] + 2× BSA`):** beats both `v2` (`66.04`) and `Hybrid` (`66.33`) on **`8K` extrapolation (`ppl 65.69`)** and **`NIAH 4K @ 10%` (`+1.12`, `3.4×`)**, `ARC-C = 25.0%`, `NIAH 8K = 66.7% (+0.677)` (`Val@1K = 73.97`, `39.9k/462 tok/s`). All **29/29 GPU invariants** pass.

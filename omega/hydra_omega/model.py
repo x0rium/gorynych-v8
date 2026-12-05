@@ -11,6 +11,7 @@ from .memory import HouseholderPadeMemory, LayerCache, SWACache, SlidingWindowAt
 from .mtp import MTPHead
 from .ple import PLECache, PatternLookupEmbedding
 from .sparse_moe import FineGrainedSparseMoE
+from .titans_memory import TitansCache, TitansMLPMemory
 
 
 class SharedDenseFFN(nn.Module):
@@ -51,7 +52,15 @@ class HydraOmegaBlock(nn.Module):
         3. Optional Implicit Padé (1,1) rational depth contraction
     """
 
-    def __init__(self, cfg: OmegaConfig, n_effective_layers: int, n_pade_banks: int = 1, use_swa: bool = False):
+    def __init__(
+        self,
+        cfg: OmegaConfig,
+        n_effective_layers: int,
+        n_pade_banks: int = 1,
+        use_swa: bool = False,
+        use_givens_override: bool | None = None,
+        use_titans_override: bool | None = None,
+    ):
         super().__init__()
         res_scale = 1.0 / math.sqrt(2.0 * n_effective_layers)
         self.use_swa = use_swa
@@ -69,26 +78,47 @@ class HydraOmegaBlock(nn.Module):
                 res_scale=res_scale,
             )
         else:
-            self.memory = HouseholderPadeMemory(
-                d_model=cfg.d_model,
-                n_heads=cfg.n_heads,
-                key_expand=cfg.key_expand,
-                chunk_size=cfg.chunk_size,
-                householder=cfg.householder,
-                n_householder=cfg.n_householder,
-                use_givens_so=cfg.use_givens_so,
-                beta_bias=cfg.beta_bias,
-                gla_pade=cfg.gla_pade,
-                signed_keys=cfg.signed_keys,
-                qkv_shortconv=cfg.qkv_shortconv,
-                multiscale_decay=cfg.multiscale_decay,
-                gated_decay=cfg.gated_decay,
-                head_norm=cfg.head_norm,
-                output_gate=cfg.output_gate,
-                conv_taps=cfg.conv_taps,
-                res_scale=res_scale,
-                n_pade_banks=n_pade_banks,
-            )
+            use_tit = cfg.use_titans_mlp if use_titans_override is None else use_titans_override
+            if use_tit:
+                self.memory = TitansMLPMemory(
+                    d_model=cfg.d_model,
+                    n_heads=cfg.n_heads,
+                    hidden_mult=cfg.titans_hidden_mult,
+                    chunk_size=cfg.titans_chunk_size,
+                    use_momentum=cfg.titans_momentum,
+                    gla_pade=cfg.gla_pade,
+                    signed_keys=cfg.signed_keys,
+                    multiscale_decay=cfg.multiscale_decay,
+                    conv_taps=cfg.conv_taps,
+                    res_scale=res_scale,
+                    n_pade_banks=n_pade_banks,
+                )
+            else:
+                use_giv = cfg.use_givens_so if use_givens_override is None else use_givens_override
+                # In hybrid mode (givens_layers set & key_expand > 1), use key_expand=1 on Givens layers
+                # so Givens (wq,wk,wv,wu,ww = 5 D^2) is EXACTLY param-matched to DeltaNet (DK=2*DV -> 5 D^2)!
+                ke = 1 if (use_giv and len(cfg.givens_layers) > 0 and cfg.key_expand > 1) else cfg.key_expand
+                self.memory = HouseholderPadeMemory(
+                    d_model=cfg.d_model,
+                    n_heads=cfg.n_heads,
+                    key_expand=ke,
+                    chunk_size=cfg.chunk_size,
+                    householder=cfg.householder,
+                    n_householder=cfg.n_householder,
+                    use_givens_so=use_giv,
+                    givens_cayley=cfg.givens_cayley,
+                    beta_bias=cfg.beta_bias,
+                    gla_pade=cfg.gla_pade,
+                    signed_keys=cfg.signed_keys,
+                    qkv_shortconv=cfg.qkv_shortconv,
+                    multiscale_decay=cfg.multiscale_decay,
+                    gated_decay=cfg.gated_decay,
+                    head_norm=cfg.head_norm,
+                    output_gate=cfg.output_gate,
+                    conv_taps=cfg.conv_taps,
+                    res_scale=res_scale,
+                    n_pade_banks=n_pade_banks,
+                )
         self.ln2 = nn.RMSNorm(cfg.d_model, eps=1e-5)
         if cfg.sparse_moe:
             self.moe = FineGrainedSparseMoE(
@@ -181,7 +211,14 @@ class HydraOmega(nn.Module):
             in_core = cfg.n_prelude <= idx < (cfg.n_layers - cfg.n_coda)
             banks = core_banks if in_core else 1
             use_swa = (cfg.swa_every > 0) and (((idx + 1) % cfg.swa_every) == 0)
-            self.layers.append(HydraOmegaBlock(cfg, n_eff, n_pade_banks=banks, use_swa=use_swa))
+            use_giv = cfg.use_givens_so or (idx in cfg.givens_layers)
+            use_tit = cfg.use_titans_mlp or (idx in cfg.titans_layers)
+            self.layers.append(
+                HydraOmegaBlock(
+                    cfg, n_eff, n_pade_banks=banks, use_swa=use_swa,
+                    use_givens_override=use_giv, use_titans_override=use_tit,
+                )
+            )
 
         if cfg.n_loops > 1:
             # Anchor injection gate: h_in = (1 - g) * h_anchor + g * h_prev (sigmoid(1.0) ~ 0.73)

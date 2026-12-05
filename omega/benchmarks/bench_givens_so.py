@@ -248,6 +248,10 @@ def run_part_b(steps: int = 2000, batch_size: int = 8, seq_len: int = 1024, lr: 
             cfg.key_expand = 1
             cfg.use_givens_so = True
             lbl = "Givens-SO(d) Matched (DK=64, 45.4M active, 768 KB S RAM — exact param match to DP-2!)"
+        elif v == "givens_hybrid":
+            cfg.key_expand = 2
+            cfg.givens_layers = (1, 5)
+            lbl = "Gorynych v5 Hybrid (4x DeltaNet DK=128 + 2x Givens-SO(d) DK=64 [L1,L5] + 2x BSA, 45.5M!)"
         elif v == "givens_boost":
             cfg.key_expand = 2
             cfg.use_givens_so = True

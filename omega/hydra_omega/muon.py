@@ -40,7 +40,7 @@ def _is_muon_param(path: str, param: mx.array) -> bool:
     if param.ndim not in (2, 3):
         return False
     excluded = (
-        "tok_emb", "lm_head", "router", "w_beta", "w_alpha", "ple.table", "pade",
+        "tok_emb", "lm_head", "router", "w_beta", "w_alpha", "w_theta", "w_eta", "w_mu", "ple.table", "pade",
         "s1", "s2", "s3", "s4", "s5", "diags", "conv_w", "q_conv", "k_conv", "v_conv", "loop_gates", "routing_bias",
     )
     for key in excluded:

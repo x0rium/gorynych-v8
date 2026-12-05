@@ -1700,3 +1700,118 @@ def single_step_givens_delta_fast(q_hat, k1_hat, v1, beta1, alpha, u_vec, w_vec,
         output_dtypes=[q_hat.dtype, mx.float32],
     )
     return c_out.reshape(B, H, 1, DV), S_new.reshape(B, H, DK, DV)
+
+
+_STEP_GIVENS_CAYLEY_CACHE: dict[tuple[int, int], object] = {}
+
+
+def _get_step_givens_cayley_kernel(DK: int, DV: int):
+    """Trig-free Cayley / Weierstrass SO(d) rotation kernel:
+        inv = 1 / (1 + t^2),  1 - c = 2 t^2 * inv,  s = 2 t * inv
+    Exact c^2 + s^2 === 1.000000, zero trig (no cos/sin), zero catastrophic cancellation at t -> 0!
+    """
+    key = (DK, DV)
+    cached = _STEP_GIVENS_CAYLEY_CACHE.get(key)
+    if cached is not None:
+        return cached
+    src = f"""
+        uint bh = threadgroup_position_in_grid.x;
+        uint j = thread_position_in_threadgroup.x; // 0..DV-1
+        uint k_base = bh * {DK}u;
+        uint v_base = bh * {DV}u;
+        uint s_base = bh * {DK * DV}u;
+
+        threadgroup float q_sh[{DK}];
+        threadgroup float k1_sh[{DK}];
+        threadgroup float u_sh[{DK}];
+        threadgroup float w_sh[{DK}];
+        for (uint i = j; i < {DK}u; i += {DV}u) {{
+            q_sh[i]  = float(q_hat[k_base + i]);
+            k1_sh[i] = float(k1_hat[k_base + i]);
+            u_sh[i]  = float(u_vec[k_base + i]);
+            w_sh[i]  = float(w_vec[k_base + i]);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float ah  = float(alpha[bh]);
+        float bt1 = float(beta1[bh]);
+        float t   = float(t_slope[bh]);
+        float v1j = float(v1[v_base + j]);
+        float dvj = float(dv[v_base + j]);
+
+        float vp1 = 0.0f;
+        float us0 = 0.0f;
+        float ws0 = 0.0f;
+        float uk1 = 0.0f;
+        float wk1 = 0.0f;
+        for (uint i = 0u; i < {DK}u; ++i) {{
+            float sij = float(S[s_base + i * {DV}u + j]);
+            float k1i = k1_sh[i];
+            float ui  = u_sh[i];
+            float wi  = w_sh[i];
+            vp1 += k1i * sij;
+            us0 += ui * sij;
+            ws0 += wi * sij;
+            uk1 += ui * k1i;
+            wk1 += wi * k1i;
+        }}
+        float b_delta1 = bt1 * (v1j - ah * vp1);
+        float pu = ah * us0 + b_delta1 * uk1;
+        float pw = ah * ws0 + b_delta1 * wk1;
+
+        // Pure rational Cayley / Weierstrass SO(2): ZERO cos/sin, ZERO cancellation at t -> 0!
+        float t2   = t * t;
+        float inv  = 1.0f / (1.0f + t2);
+        float cm1  = -2.0f * t2 * inv;   // exact (c - 1) = -2 t^2 / (1 + t^2)
+        float s_th =  2.0f * t  * inv;   // exact s = 2 t / (1 + t^2)
+        float inv_r = (dvj != 0.0f) ? rsqrt(1.0f + t2) : 0.0f;
+
+        float coeff_u = cm1 * pu - s_th * pw + 2.0f * dvj * inv_r;
+        float coeff_w = s_th * pu + cm1 * pw + 2.0f * dvj * (t * inv_r);
+
+        float co = 0.0f;
+        for (uint i = 0u; i < {DK}u; ++i) {{
+            uint idx = s_base + i * {DV}u + j;
+            float s1 = ah * float(S[idx]) + k1_sh[i] * b_delta1;
+            float s_new = s1 + coeff_u * u_sh[i] + coeff_w * w_sh[i];
+            S_new[idx] = s_new;
+            co += q_sh[i] * s_new;
+        }}
+        c_out[v_base + j] = T(co);
+    """
+    k = mx.fast.metal_kernel(
+        name=f"hydra_step_givens_cayley_{DK}_{DV}",
+        input_names=["q_hat", "k1_hat", "v1", "beta1", "alpha", "u_vec", "w_vec", "t_slope", "dv", "S"],
+        output_names=["c_out", "S_new"],
+        source=src,
+    )
+    _STEP_GIVENS_CAYLEY_CACHE[key] = k
+    return k
+
+
+def single_step_givens_cayley_fast(q_hat, k1_hat, v1, beta1, alpha, u_vec, w_vec, t_slope, dv, S):
+    """Trig-free Cayley rational SO(d) + DeltaNet Metal kernel (c=(1-t^2)/(1+t^2), s=2t/(1+t^2), 1x S traffic!)."""
+    B, H, _, DK = q_hat.shape
+    DV = v1.shape[-1]
+    BH = B * H
+    k = _get_step_givens_cayley_kernel(DK, DV)
+    c_out, S_new = k(
+        inputs=[
+            mx.contiguous(q_hat.reshape(BH, DK)),
+            mx.contiguous(k1_hat.reshape(BH, DK)),
+            mx.contiguous(v1.reshape(BH, DV)),
+            mx.contiguous(beta1.reshape(BH).astype(mx.float32)),
+            mx.contiguous(alpha.reshape(BH).astype(mx.float32)),
+            mx.contiguous(u_vec.reshape(BH, DK)),
+            mx.contiguous(w_vec.reshape(BH, DK)),
+            mx.contiguous(t_slope.reshape(BH).astype(mx.float32)),
+            mx.contiguous(dv.reshape(BH, DV)),
+            mx.contiguous(S.reshape(BH, DK, DV).astype(mx.float32)),
+        ],
+        template=[("T", q_hat.dtype)],
+        grid=(BH * DV, 1, 1),
+        threadgroup=(DV, 1, 1),
+        output_shapes=[(BH, DV), (BH, DK, DV)],
+        output_dtypes=[q_hat.dtype, mx.float32],
+    )
+    return c_out.reshape(B, H, 1, DV), S_new.reshape(B, H, DK, DV)

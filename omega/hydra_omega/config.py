@@ -35,7 +35,14 @@ class OmegaConfig:
     chunk_size: int = 32          # WY-chunkwise parallel block size (power of 2: 32 or 64)
     householder: bool = True      # True -> beta in (0, 2) full O(d); False -> beta in (0, 1)
     n_householder: int = 1        # DeltaProduct rank per token: 1 = DeltaNet; 2 = rank-2 SO(d) reflections (0 extra S RAM!)
-    use_givens_so: bool = False   # Cartan-Dieudonne decoupled 2D Givens SO(d) rotation R(u,w,theta) after Delta step!
+    use_givens_so: bool = False   # Cartan-Dieudonne decoupled 2D Givens SO(d) rotation R(u,w,theta) on ALL memory layers
+    givens_layers: tuple[int, ...] = ()  # Hybrid v5: apply Givens SO(d) ONLY on specific layer indices (best of both worlds!)
+    givens_cayley: bool = True    # Trig-free Cayley/Weierstrass rational SO(2): c=(1-t^2)/(1+t^2), s=2t/(1+t^2) (default!)
+    use_titans_mlp: bool = False  # Showdown 24: 2-Layer Nonlinear Titans-MLP Fast-Weight Memory (breaks O(DK) linear rank!)
+    titans_layers: tuple[int, ...] = ()  # Optional hybrid layer indices for Titans-MLP
+    titans_hidden_mult: float = 1.0      # m / d (1.0 -> exact same 8192 floats/head as DK=128 DeltaNet!)
+    titans_chunk_size: int = 16          # Chunkwise closed-form TTT-MLP update size C
+    titans_momentum: bool = True         # Titans surprise momentum (M1, M2)
     beta_bias: float = -0.5       # Initial write/reflection gate bias (-0.5 v3-v6; -1.2 v7 sparser writes)
     gla_pade: bool = True         # Learnable Padé(3,2) key/query kernel
     signed_keys: bool = False     # v6+: Full signed S^{DK-1} orthogonal Padé keys

@@ -307,8 +307,14 @@ def main():
     # V5-A: Exact Cartan-Dieudonne Givens SO(d) Rotation R(theta) = H(k_b) H(k_a) + 12th Metal Kernel!
     test_cartan_dieudonne_givens_so()
 
-    # Showdown 22: From-Scratch Gorynych Givens SO(d) (Metal TrilInv(48) + Metal WY-Scan(48) + Kernel #12 + Extreme Angle Stress!)
+    # Showdown 22: From-Scratch Gorynych Givens SO(d) (Metal TrilInv(24) + Metal WY-Scan(24) + Kernel #12 + Extreme Angle Stress!)
     test_from_scratch_givens_so()
+
+    # Showdown 23: Trig-Free Cayley/Weierstrass Rational SO(2) Kernel #12b (Exact Isometry across t in [1e-6, 1e4]!)
+    test_cayley_givens_so()
+
+    # Showdown 24: Nonlinear 2-Layer Titans-MLP Fast-Weight Memory (Causality == 0, Prefill == T=1 Decode, Grads & Muon!)
+    test_titans_mlp_memory()
 
     print("\nALL MATHEMATICAL INVARIANTS PASSED!")
 
@@ -776,6 +782,46 @@ def test_from_scratch_givens_so():
     ext_mean = float(mx.mean(mx.abs(lg_full - lg_step)).item())
     assert nan_cnt == 0 and ext_err < 5e-3 and ext_mean < 1e-3, f"Extreme theta stress failed: nan={nan_cnt}, err={ext_err}, mean={ext_mean}"
     print(f"[TEST] Showdown 22 Givens Extreme   | ParamMatch(DP2)={p_giv} | |theta|~pi NaN=0 | WY24==K12={ext_err:.2e} (mean {ext_mean:.2e}) OK")
+
+
+def test_cayley_givens_so():
+    import math
+    from hydra_omega.kernels import single_step_givens_cayley_fast, single_step_givens_delta_fast
+
+    mx.random.seed(2323)
+    B, H, DK, DV = 1, 8, 64, 64
+    q = mx.random.normal((B, H, 1, DK)); q = q / mx.linalg.norm(q, axis=-1, keepdims=True)
+    k = mx.random.normal((B, H, 1, DK)); k = k / mx.linalg.norm(k, axis=-1, keepdims=True)
+    v = mx.random.normal((B, H, 1, DV))
+    u = mx.random.normal((B, H, 1, DK)); u = u / mx.linalg.norm(u, axis=-1, keepdims=True)
+    w = mx.random.normal((B, H, 1, DK)); w = w - mx.sum(w * u, axis=-1, keepdims=True) * u
+    w = w / mx.linalg.norm(w, axis=-1, keepdims=True)
+    S = mx.random.normal((B, H, DK, DV))
+    zb, oa, zdv = mx.zeros((B, H, 1)), mx.ones((B, H)), mx.zeros((B, H, 1, DV))
+
+    max_iso, max_eq = 0.0, 0.0
+    for t_val in (1e-6, 0.5, 1.0, math.sqrt(3.0), 10.0, 1e4):
+        _, S_c = single_step_givens_cayley_fast(q, k, v, zb, oa, u, w, mx.full((B, H, 1), t_val), zdv, S)
+        _, S_t = single_step_givens_delta_fast(q, k, v, zb, oa, u, w, mx.full((B, H, 1), 2.0 * math.atan(t_val)), zdv, S)
+        mx.eval(S_c, S_t)
+        max_iso = max(max_iso, float(mx.max(mx.abs(mx.linalg.norm(S_c, axis=-2) - mx.linalg.norm(S, axis=-2))).item()))
+        max_eq = max(max_eq, float(mx.max(mx.abs(S_c - S_t)).item()))
+    assert max_iso < 1e-5 and max_eq < 1e-5, f"Cayley SO(d) failed: iso={max_iso}, eq={max_eq}"
+    print(f"[TEST] Showdown 23 Cayley SO(2) K12 | t in [1e-6..1e4] Isometry={max_iso:.2e} | Cayley==Trig(2atan t)={max_eq:.2e} OK")
+
+
+def test_titans_mlp_memory():
+    mx.random.seed(2424)
+    cfg_tit = OmegaConfig(
+        vocab_size=256, d_model=256, n_layers=4, n_heads=4, key_expand=1,
+        use_titans_mlp=True, titans_hidden_mult=1.0, titans_chunk_size=16, titans_momentum=True,
+        swa_every=2, swa_window=16, swa_kv_heads=2, qk_norm=True, rope_base=1_000_000.0,
+        bsa_block_size=8, bsa_top_blocks=2, ple_layer=2, ple_table_size=4096, ple_dim=64,
+        n_experts=8, moe_balance=True, shared_ffn_dim=256,
+        gated_decay=True, signed_keys=True, tie_embeddings=True,
+    )
+    test_causality_and_prefill_decode_equivalence(cfg_tit, "Showdown 24 Titans-MLP(T=64)", seq_len=64)
+    test_causality_and_prefill_decode_equivalence(cfg_tit, "Showdown 24 Titans-MLP(T=75)", seq_len=75)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ from .kernels import (
     pade_signed_l2_norm_fast,
     single_step_delta2_fast,
     single_step_delta_fast,
+    single_step_givens_cayley_fast,
     single_step_givens_delta_fast,
     wy_chunk_scan_fast,
 )
@@ -385,6 +386,7 @@ class HouseholderPadeMemory(nn.Module):
         householder: bool = True,
         n_householder: int = 1,
         use_givens_so: bool = False,
+        givens_cayley: bool = True,
         beta_bias: float = -0.5,
         gla_pade: bool = True,
         signed_keys: bool = False,
@@ -407,6 +409,7 @@ class HouseholderPadeMemory(nn.Module):
         self.chunk_size = chunk_size
         self.householder = householder
         self.use_givens_so = bool(use_givens_so)
+        self.givens_cayley = bool(givens_cayley)
         self.n_householder = 1 if self.use_givens_so else max(1, int(n_householder))
         self.beta_scale = 2.0 if householder else 1.0
         self.gla_pade = gla_pade
@@ -714,8 +717,15 @@ class HouseholderPadeMemory(nn.Module):
         p_q = mx.exp(g)                                       # [B, H, NC, C]
         p_tail = mx.exp(g_end - g)                            # [B, H, NC, C]
 
-        c1m = 1.0 - mx.cos(tc)
-        sin_t = mx.sin(tc)
+        if self.givens_cayley:
+            # Trig-free Cayley / Weierstrass rational SO(2): inv = 1/(1+t^2), 1-c = 2t^2*inv, s = 2t*inv
+            t2 = tc * tc
+            inv_t = 1.0 / (1.0 + t2)
+            c1m = (2.0 * t2) * inv_t
+            sin_t = (2.0 * tc) * inv_t
+        else:
+            c1m = 1.0 - mx.cos(tc)
+            sin_t = mx.sin(tc)
 
         Y = mx.stack([kc, uc, wc], axis=4).reshape(B, H, NC, M, DK)
         by0 = bc[..., None] * kc
@@ -795,6 +805,8 @@ class HouseholderPadeMemory(nn.Module):
         alpha_bh = mx.exp(log_alpha[:, :, 0].astype(mx.float32))
         if can_use_step_delta(self.key_dim, self.head_dim):
             dv_z = mx.zeros_like(v)
+            if self.givens_cayley:
+                return single_step_givens_cayley_fast(q_hat, k_hat, v, beta, alpha_bh, u_g, w_g, theta_g, dv_z, S)
             return single_step_givens_delta_fast(q_hat, k_hat, v, beta, alpha_bh, u_g, w_g, theta_g, dv_z, S)
 
         compute_dtype = q_hat.dtype
@@ -812,8 +824,14 @@ class HouseholderPadeMemory(nn.Module):
         S1 = ah * S_f + (bt[:, :, None] * kh)[:, :, :, None] * (vt - ah[:, :, 0, :] * v_pred)[:, :, None, :]
         pu = (ug[:, :, None, :] @ S1)[:, :, 0, :]
         pw = (wg[:, :, None, :] @ S1)[:, :, 0, :]
-        c1 = (mx.cos(th) - 1.0)[:, :, None]
-        st = mx.sin(th)[:, :, None]
+        if self.givens_cayley:
+            t2 = th * th
+            inv_t = 1.0 / (1.0 + t2)
+            c1 = (-2.0 * t2 * inv_t)[:, :, None]
+            st = (2.0 * th * inv_t)[:, :, None]
+        else:
+            c1 = (mx.cos(th) - 1.0)[:, :, None]
+            st = mx.sin(th)[:, :, None]
         cu = c1 * pu - st * pw
         cw = st * pu + c1 * pw
         S_new = S1 + ug[:, :, :, None] * cu[:, :, None, :] + wg[:, :, :, None] * cw[:, :, None, :]
@@ -928,7 +946,11 @@ class HouseholderPadeMemory(nn.Module):
             u_g = u0 * mx.rsqrt(mx.sum(u0 * u0, axis=-1, keepdims=True) + 1e-6)
             w_orth = w0 - mx.sum(w0 * u_g, axis=-1, keepdims=True) * u_g
             w_g = w_orth * mx.rsqrt(mx.sum(w_orth * w_orth, axis=-1, keepdims=True) + 1e-6)
-            theta_g = (math.pi * mx.tanh(self.w_theta(xc).astype(mx.float32))).transpose(0, 2, 1)
+            if self.givens_cayley:
+                # Unconstrained Cayley slope t = tan(theta/2) in R: zero tanh saturation, zero trig!
+                theta_g = self.w_theta(xc).astype(mx.float32).transpose(0, 2, 1)
+            else:
+                theta_g = (math.pi * mx.tanh(self.w_theta(xc).astype(mx.float32))).transpose(0, 2, 1)
             la0 = (
                 mx.broadcast_to(nn.log_sigmoid(self.decay_logits.astype(mx.float32))[None, :, None], (B, H, T))
                 if log_alpha is None
