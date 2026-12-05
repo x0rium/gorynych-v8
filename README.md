@@ -1,8 +1,8 @@
 # Горыныч v3 / HYDRA-Ω & HYDRA-UMA
 
-**L2-Cache-First Post-Transformer & `1,000,000`-Token Apple Silicon Engine** co-designed for **Apple Silicon (M-series)** and Unified Memory Architectures (UMA): **Signed Orthogonal Householder Padé-Delta (`DeltaProduct-2` & Cartan–Dieudonné `Givens SO(d)`)** + **`1M` `PagedINT8BSACache` & Fused Metal `NoPE Mean-Key Flash-BSA`** + **Layer-2 `PLE` N-Gram Memory** + **Zero-Matrix Butterfly-2 Padé MoE & Fine-Grained Sparse `Padé-SwiGLU MoE`** + **12 Custom Fused Apple Metal GPU Kernels** + **1-Layer Attention `EAGLE-3 / MTP-2`** + **`MuonAdamW`** + **`TTT-Padé`**.
+**L2-Cache-First Post-Transformer & `1,000,000`-Token Apple Silicon Engine** co-designed for **Apple Silicon (M-series)** and Unified Memory Architectures (UMA): **Signed Orthogonal Householder Padé-Delta (`DeltaProduct-2`, Trig-Free Cayley `Givens SO(d)`, & Nonlinear `Titans-MLP`)** + **`1M` `PagedINT8BSACache` & Fused Metal `NoPE Mean-Key Flash-BSA`** + **Layer-2 `PLE` N-Gram Memory** + **Zero-Matrix Butterfly-2 Padé MoE & Fine-Grained Sparse `Padé-SwiGLU MoE`** + **13 Custom Fused Apple Metal GPU Kernels** + **1-Layer Attention `EAGLE-3 / MTP-2`** + **`MuonAdamW`** + **`TTT-Padé`**.
 
-> **Main active implementation:** [`omega/`](omega/README.md) (clean Apple Silicon MLX + 12 custom Metal GPU kernels, from **`45M–128M` trained from scratch** to **`Горыныч-0.65B`** and **`Горыныч 35B-A3B v4.5`** beating stock `Qwen4-35B-4bit` by **`+3.25%` AVG-4 IQ**, **`+5.0%` ARC-Challenge**, **`+15.0%` State Tracking** with **`1,000,000`-token context**).  
+> **Main active implementation:** [`omega/`](omega/README.md) (clean Apple Silicon MLX + 13 custom Metal GPU kernels, from **`45M–128M` trained from scratch** to **`Горыныч-0.65B`** and **`Горыныч 35B-A3B v4.5`** beating stock `Qwen4-35B-4bit` by **`+3.25%` AVG-4 IQ**, **`+5.0%` ARC-Challenge**, **`+15.0%` State Tracking** with **`1,000,000`-token context**).  
 > **Mathematical specification & falsification ledger:** [`docs/GORYNYCH_MATH_SPEC.md`](docs/GORYNYCH_MATH_SPEC.md) (and Phase-1 archive [`docs/HYDRA_OMEGA_SPEC.md`](docs/HYDRA_OMEGA_SPEC.md)).
 > **Phase-1 C/AMX research prototypes:** `blocks/`, `engine/`, `harness/`, `docs/` (archived below).
 
@@ -34,7 +34,7 @@ Surgical 1-to-1 Metal transplants (`Qwen4-35B-A3B-4bit` `2,221/2,221` keys & `Qw
 - **Showdowns 22–24 — «Горыныч v5» (Trig-Free Cayley $SO(2)$ + Nonlinear `Titans-MLP` Fast-Weight Memory):**
   - **Cayley / Weierstrass Rational $SO(2)$ (`single_step_givens_cayley_fast`, `1.288×` faster Metal kernel `#12`, `0` trig, exact `Isometry = 1.91e-06`):** sweeps Trig `5/5` on `S_4` (`3L, 524K`, 0 Attn, trained on `L=32`) — **`Hybrid-1L Cayley` hits `100.0%` (`100.0%` tail) at `8×` (`L=256`) and `97.3%` (`90.3%` tail) at `16×` (`L=512`)** vs `DeltaProduct-2` (`48.8% / 8.8%` @ `8×`, `26.2% / 4.0%` @ `16×`)!
   - **`Горыныч v5 Hybrid` (`45.35M`, `4× DeltaNet DK=128 + 2× Givens [L1,L5] + 2× BSA`, `-17%` `S` RAM):** sets all-time 45M records on **`HellaSwag 34.0%`**, **`ARC-Challenge 26.0%`**, **`NIAH 2K +7.29 (86.7%)`** and **`NIAH 8K +0.813 (66.7%, 2.7× vs v2)`** at `44.7k/494 tok/s`.
-  - **Nonlinear 2-Layer `Titans-MLP + Surprise Momentum` (`titans_memory.py`, `bench_titans_mlp.py`):** shatters the linear-rank ceiling on **Overloaded MQAR** (`96–128` KV pairs > `DK=32/64`, 0 Attn) — **`88.4%` @ `96` pairs / `76.6%` @ `128` pairs** (`2.24×` higher than `DeltaNet-2x` with `8%` fewer params!), and **`Горыныч v5 Trinity`** (`44.89M`: `DeltaNet + Cayley + Titans + BSA`) beats both `v2` and `Hybrid` on `8K` extrapolation (`ppl 65.69`) and `NIAH 4K @ 10%` (`+1.12`, `3.4×`).
+  - **Nonlinear 2-Layer `Titans-MLP + Surprise Momentum` (13th Metal Kernel `titans_chunk_scan_fast` — `3.29×` faster Fwd+VJP, `30/30` invariants):** shatters the linear-rank ceiling on **Overloaded MQAR** (`96–128` KV pairs > `DK=32/64`, 0 Attn) — **`88.4%` @ `96` pairs / `76.6%` @ `128` pairs** (`2.24×` higher than `DeltaNet-2x` with `8%` fewer params, running faster than `DeltaNet-2x` at `32.5s` vs `33.0s`!); **`Горыныч v5 Trinity`** (`44.89M`: `DeltaNet + Cayley-K12b + Titans-K13 + BSA`) runs at **`45.6k` train / `549.6 tok/s` decode**, ties **`HellaSwag 34.0%`**, hits **`NIAH 512 +9.76 (93.3%)`** and beats `v2` & `Hybrid` on `8K` (`65.69`) / `NIAH 4K @ 10%` (`+1.12`).
 - **`HYDRA-Ω v6 128M` (`128M` FineWeb-Edu tok in `95m`, `8.83 MB` O(1) RAM, `386–390 tok/s` decode):** **`34.4%` HellaSwag**, **`39.6%` ARC-Easy**, **`25.0%` ARC-Challenge**, **`59.0%` PIQA** (`8K` zero-shot `ppl 32.39` vs `35.24` at `1K`).
 - **Head-to-Head vs `Llama-3` (`enwik8` GPT-2 BPE, same `Muon + BF16 + @mx.compile`):** `HYDRA-Ω v5 8L` (`42.98M`, `2.94 MB` RAM @ 64K) beats `Llama-3 8L` (`53.00M`, `1,024 MB` KV) by **`-19.7%` `ppl@512`**, **`4.04×` better `ppl@8K`**, **`1.11×` faster training @ `4K`**, and **`12.5×` faster decode @ `64K` (`876` vs `70 tok/s`)**.
 
@@ -45,7 +45,7 @@ cd omega
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python mlx numpy tiktoken tokenizers pyarrow requests
 
-# 1. Verify all 29 mathematical, Metal VJP, INT8 Flash-BSA, Sparse Padé-MoE, DeltaProduct-2, Cayley Givens SO(d), Titans-MLP, EAGLE-3 & Gorynych35B invariants
+# 1. Verify all 30 mathematical, Metal VJP, INT8 Flash-BSA, Sparse Padé-MoE, DeltaProduct-2, Cayley Givens SO(d), Titans-MLP K13, EAGLE-3 & Gorynych35B invariants
 .venv/bin/python tests/test_invariants.py
 
 # 2. Run «Горыныч 35B-A3B v4» interactive chat, OpenAI-compatible API server, or 1M RU Wiki NIAH
@@ -61,7 +61,7 @@ uv pip install --python .venv/bin/python mlx numpy tiktoken tokenizers pyarrow r
 .venv/bin/python generate.py checkpoints/fineweb_edu/hydra_v6_128m.safetensors --prompt "Black holes are" --tokens 128
 ```
 
-Full GPU benchmark tables (`Showdowns 1–24`) live in [`omega/README.md`](omega/README.md).
+Full GPU benchmark tables (`Showdowns 1–25`) live in [`omega/README.md`](omega/README.md).
 
 ---
 

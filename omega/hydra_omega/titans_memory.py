@@ -29,10 +29,12 @@ from .kernels import (
     can_use_dilconv,
     can_use_pade_l2,
     dilconv_softsign_fast,
+    invert_unit_lower_tri_fast,
     pade_pos_l2_norm_fast,
     pade_signed_l2_norm_fast,
 )
 from .pade import init_gla_pade, pade_positive_kernel, pade_rational
+from .titans_kernels import can_use_titans_scan, titans_chunk_scan_fast
 
 
 @dataclass
@@ -79,6 +81,8 @@ class TitansMLPMemory(nn.Module):
         chunk_size: int = 16,
         use_momentum: bool = True,
         trust_tau: float = 1.0,
+        use_o_norm: bool = True,
+        intra_delta: bool = False,
         gla_pade: bool = True,
         signed_keys: bool = True,
         multiscale_decay: bool = True,
@@ -94,6 +98,8 @@ class TitansMLPMemory(nn.Module):
         self.chunk_size = int(chunk_size)
         self.use_momentum = bool(use_momentum)
         self.trust_tau = float(trust_tau)
+        self.use_o_norm = bool(use_o_norm)
+        self.intra_delta = bool(intra_delta)
         self.gla_pade = gla_pade
         self.signed_keys = signed_keys
         self.conv_taps = conv_taps
@@ -148,8 +154,8 @@ class TitansMLPMemory(nn.Module):
         self.W1_init = mx.random.normal((n_heads, m, d)) * (1.0 / math.sqrt(d))
         self.W2_init = mx.random.normal((n_heads, d, m)) * (0.10 / math.sqrt(m))
 
-        # Per-head RMSNorm equalizing nonlinear long-range + intra-chunk local streams
-        self.o_norm = nn.RMSNorm(self.head_dim, eps=1e-5)
+        # Optional per-head RMSNorm (disabled by default: Showdown 11 showed o_norm amplifies unmatched noise at HD=64!)
+        self.o_norm = nn.RMSNorm(self.head_dim, eps=1e-5) if self.use_o_norm else None
 
         # Learnable Signed Orthogonal Padé(3, 2) key/query feature map (runs on Metal kernel!)
         if gla_pade:
@@ -277,14 +283,33 @@ class TitansMLPMemory(nn.Module):
         return Hq @ mx.swapaxes(W2, -1, -2)
 
     def _read_intralocal(self, qc: mx.array, kc: mx.array, vc: mx.array, etac: mx.array, lac: mx.array) -> mx.array:
-        """Exact causal intra-chunk associative read over tokens j <= i inside the current chunk."""
+        """Exact causal intra-chunk read over tokens j <= i inside the current chunk.
+
+        When intra_delta=True, applies exact Householder/Delta intra-chunk erasure via (I + A)^{-1}
+        so intra-chunk tokens get exact key-value overwrite (zero additive interference!).
+        """
         L_q = qc.shape[2]
         L_k = kc.shape[2]
         g_k = mx.cumsum(lac, axis=-1)             # [B, H, L_k]
-        # Query positions align with the tail L_q tokens of the buffer (L_q == L_k in prefill; L_q == 1 in decode!)
         g_q = g_k[:, :, L_k - L_q :]              # [B, H, L_q]
+        if self.intra_delta:
+            idx_k = mx.arange(L_k)
+            strict = idx_k[:, None] > idx_k[None, :]
+            D_s = mx.where(strict, mx.exp(mx.minimum(g_k[..., :, None] - g_k[..., None, :], 0.0)), 0.0)
+            A = (etac[..., :, None] * D_s) * (kc @ mx.swapaxes(kc, -1, -2))
+            if L_k == self.chunk_size:
+                T_inv = invert_unit_lower_tri_fast(A)
+            else:
+                # Pad to chunk_size for exact Metal TrilInv (or small loop for partial chunk)
+                pad = self.chunk_size - L_k
+                A_p = mx.pad(A, [(0, 0), (0, 0), (0, pad), (0, pad)])
+                T_inv = invert_unit_lower_tri_fast(A_p)[..., :L_k, :L_k]
+            v_eff = T_inv @ (etac[..., None] * vc)
+        else:
+            v_eff = etac[..., None] * vc
+
         if L_q == 1:
-            decay = mx.exp(mx.minimum(g_q[..., :, None] - g_k[..., None, :], 0.0))  # [B, H, 1, L_k]
+            decay = mx.exp(mx.minimum(g_q[..., :, None] - g_k[..., None, :], 0.0))
             qk = (qc @ mx.swapaxes(kc, -1, -2)) * decay
         else:
             idx_q = mx.arange(L_k - L_q, L_k)[:, None]
@@ -292,7 +317,7 @@ class TitansMLPMemory(nn.Module):
             tril = idx_k <= idx_q
             decay = mx.where(tril, mx.exp(mx.minimum(g_q[..., :, None] - g_k[..., None, :], 0.0)), 0.0)
             qk = (qc @ mx.swapaxes(kc, -1, -2)) * decay
-        return qk @ (etac[..., None] * vc)
+        return qk @ v_eff
 
     def __call__(
         self,
@@ -326,25 +351,54 @@ class TitansMLPMemory(nn.Module):
         if cache is None:
             W1 = mx.broadcast_to(self.W1_init[None, ...].astype(mx.float32), (B, H, self.mem_hidden, d))
             W2 = mx.broadcast_to(self.W2_init[None, ...].astype(mx.float32), (B, H, d, self.mem_hidden))
-            M1 = mx.zeros((B, H, self.mem_hidden, d), dtype=mx.float32) if self.use_momentum else None
-            M2 = mx.zeros((B, H, d, self.mem_hidden), dtype=mx.float32) if self.use_momentum else None
+            M1 = mx.zeros((B, H, self.mem_hidden, d), dtype=mx.float32)
+            M2 = mx.zeros((B, H, d, self.mem_hidden), dtype=mx.float32)
 
             n_full = T // C
             rem = T % C
             outs = []
-            for ci in range(n_full):
-                s0, s1 = ci * C, (ci + 1) * C
-                qc = q_f[:, :, s0:s1, :]
-                kc = k_f[:, :, s0:s1, :]
-                vc = v_f[:, :, s0:s1, :]
-                etac = eta[:, :, s0:s1]
-                lac = log_alpha[:, :, s0:s1]
-                # Cross-chunk nonlinear read (from W before chunk ci) + exact intra-chunk causal read!
-                y_nl = self._read_nonlinear(qc, W1, W2)
-                y_loc = self._read_intralocal(qc, kc, vc, etac, lac)
-                outs.append((y_nl + y_loc).astype(compute_dtype))
-                muc = mu_seq[:, :, s1 - 1] if mu_seq is not None else None
-                W1, W2, M1, M2 = self._chunk_update(W1, W2, M1, M2, kc, vc, etac, lac, muc)
+            if n_full > 0 and can_use_titans_scan(C, d, self.mem_hidden) and not self.intra_delta:
+                T_full = n_full * C
+                qf = q_f[:, :, :T_full, :].reshape(B, H, n_full, C, d)
+                kf = k_f[:, :, :T_full, :].reshape(B, H, n_full, C, d)
+                vf = v_f[:, :, :T_full, :].reshape(B, H, n_full, C, d)
+                ef = eta[:, :, :T_full].reshape(B, H, n_full, C)
+                lf = log_alpha[:, :, :T_full].reshape(B, H, n_full, C)
+                aC = mx.exp(mx.sum(lf, axis=-1))
+                muC = (
+                    mu_seq[:, :, :T_full].reshape(B, H, n_full, C)[..., -1]
+                    if mu_seq is not None
+                    else mx.zeros((B, H, n_full), dtype=mx.float32)
+                )
+                # 13th Custom Apple Metal Kernel: single-launch fused forward + exact Metal VJP across all NC chunks!
+                y_nl_all, W1, W2, M1, M2 = titans_chunk_scan_fast(
+                    qf, kf, vf, ef, aC, muC,
+                    self.W1_init.astype(mx.float32), self.W2_init.astype(mx.float32),
+                    W1, W2, M1, M2,
+                    trust_tau=self.trust_tau, use_momentum=self.use_momentum,
+                )
+                # Parallel batched intra-chunk causal linear read across ALL NC chunks simultaneously (0 Python loop!)
+                g_k = mx.cumsum(lf, axis=-1)
+                idx = mx.arange(C)
+                tril = (idx[None, :] <= idx[:, None])[None, None, None, :, :]
+                decay = mx.where(tril, mx.exp(mx.minimum(g_k[..., :, None] - g_k[..., None, :], 0.0)), 0.0)
+                y_loc_all = ((qf @ mx.swapaxes(kf, -1, -2)) * decay) @ (ef[..., None] * vf)
+                outs.append((y_nl_all + y_loc_all).reshape(B, H, T_full, d).astype(compute_dtype))
+            else:
+                if not self.use_momentum:
+                    M1 = M2 = None
+                for ci in range(n_full):
+                    s0, s1 = ci * C, (ci + 1) * C
+                    qc = q_f[:, :, s0:s1, :]
+                    kc = k_f[:, :, s0:s1, :]
+                    vc = v_f[:, :, s0:s1, :]
+                    etac = eta[:, :, s0:s1]
+                    lac = log_alpha[:, :, s0:s1]
+                    y_nl = self._read_nonlinear(qc, W1, W2)
+                    y_loc = self._read_intralocal(qc, kc, vc, etac, lac)
+                    outs.append((y_nl + y_loc).astype(compute_dtype))
+                    muc = mu_seq[:, :, s1 - 1] if mu_seq is not None else None
+                    W1, W2, M1, M2 = self._chunk_update(W1, W2, M1, M2, kc, vc, etac, lac, muc)
 
             if rem > 0:
                 s0 = n_full * C
@@ -402,6 +456,7 @@ class TitansMLPMemory(nn.Module):
                 k_buf=kb, v_buf=vb, eta_buf=eb, la_buf=lb, pos=cache.pos + T,
             )
 
-        c_out = self.o_norm(c_out)
+        if self.o_norm is not None:
+            c_out = self.o_norm(c_out)
         ctx = c_out.transpose(0, 2, 1, 3).reshape(B, T, D)
         return self.wo(ctx), conv_delta, new_cache

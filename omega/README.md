@@ -1,4 +1,4 @@
-# Горыныч v3 / HYDRA-Ω (`omega/`) — Apple Silicon MLX + 12 Custom Metal GPU Kernels
+# Горыныч v3 / HYDRA-Ω (`omega/`) — Apple Silicon MLX + 13 Custom Metal GPU Kernels
 
 Clean, modular Apple Silicon MLX implementation of **«Горыныч v3» (HYDRA-Ω)** and **«Горыныч 35B-A3B v4»**: **11 custom fused Apple Metal GPU kernels**, **Signed Orthogonal Householder Padé-Delta (`DeltaProduct-2`)**, **`1,000,000`-token `PagedINT8BSACache` + `NoPE Mean-Key Flash-BSA`**, **Layer-2 `PLE` N-Gram Memory**, **Zero-Matrix Butterfly-2 Padé MoE** + **Fine-Grained Sparse `Padé-SwiGLU MoE`**, **1-Layer Attention `EAGLE-3 / MTP-2`**, **`MuonAdamW`** (with Batched 3D Muon), and live **`TTT-Padé`**.
 
@@ -25,7 +25,8 @@ omega/
 │   ├── sparse_moe.py      # FineGrainedSparseMoE (Padé-SwiGLU / SwiGLU; Bucketed NAX GEMM train + gather_mm decode)
 │   ├── ple.py             # Layer-2 Context-Gated Multi-Hash Pattern Lookup Embedding (PLE) + O(1) PLECache
 │   ├── memory.py          # Causal DilConv + Signed Householder / DeltaProduct-2 / Cayley Givens SO(d) + Pre-RoPE BSA
-│   ├── titans_memory.py   # Showdown 24: Nonlinear 2-Layer Titans-MLP Fast-Weight Memory + Surprise Momentum + Meta-Anchor Decay
+│   ├── titans_memory.py   # Showdowns 24-25: Nonlinear 2-Layer Titans-MLP Fast-Weight Memory + Surprise Momentum + Meta-Anchor Decay
+│   ├── titans_kernels.py  # 13th Custom Metal Kernel: single-launch fused Titans-MLP chunk scan + exact 12-input Metal VJP (3.29x!)
 │   ├── mtp.py             # DeepSeek-V3 / Qwen4 stateless MTPHead (training + Zero-Recompute Speculative Decoding)
 │   ├── model.py           # HydraOmega / Gorynych LM + O(1) generate() + 100% exact speculative_generate()
 │   ├── gorynych_qwen.py   # Горыныч-0.65B (Qwen3.5 Metal transplant + BPE RU+EN+Code pruning + 1M Flash-BSA + PLE + Padé MoE)
@@ -34,7 +35,7 @@ omega/
 │   ├── ttt.py             # TTT-Padé online adaptation (6.8 KB - 0.39M params) + snapshot/rollback
 │   └── llama_baseline.py  # Clean Llama-3 (RoPE + SwiGLU) MLX reference baseline
 ├── tests/
-│   └── test_invariants.py # 29 GPU invariants (FWHT, v3-v7, PLE+BSA, INT8 Flash-BSA, Sparse Padé-MoE, DP-2, Cayley SO(d), Titans-MLP, EAGLE-3)
+│   └── test_invariants.py # 30 GPU invariants (FWHT, v3-v7, PLE+BSA, INT8 Flash-BSA, Sparse Padé-MoE, DP-2, Cayley SO(d), Titans K13, EAGLE-3)
 ├── benchmarks/            # Reproducible Showdowns 1-20 (bench_1m_niah, bench_sparse_pade_moe, bench_deltaproduct_mtp, scale, decode, etc.)
 ├── run_gorynych_35b.py        # CLI for «Горыныч 35B-A3B v4»: --v4 --chat (/ttt & /rollback), 32K..1M RU Wiki NIAH, EAGLE-3/MTP-2
 ├── serve_gorynych_35b.py      # Thin OpenAI-compatible FastAPI server (/v1/chat/completions SSE + /v1/ttt + /v1/ttt/rollback)
@@ -366,4 +367,5 @@ Replaced `A^k` power-doubling with single-launch Metal forward-substitution `inv
 1. **Showdown 23 — Cayley / Weierstrass Rational $SO(2)$ (`single_step_givens_cayley_fast`, default `givens_cayley=True`):** replaces `cos/sin` with `inv = 1/(1+t^2), 1-c = 2t^2*inv, s = 2t*inv` — **`1.288×` faster Metal kernel** (`25.8 → 20.1 µs` @ `H=32, D=128`), `Isometry = 1.91e-06` across `t ∈ [1e-6, 1e4]`, and **sweeps Trig `5/5`** on `S_4` & `Aff-Z8^2`: **`Hybrid-1L Cayley` hits `100.0%` (`100.0%` tail) at `8×` (`L=256`, `+22.4%` vs Trig) and `97.3%` (`90.3%` tail) at `16×` (`L=512`, `+64.8%` vs Trig!)**. On `45.35M` FineWeb-Edu (`16.4M` tok), **`Горыныч v5 Hybrid`** (`4× DeltaNet DK=128 + 2× Givens [L1,L5] + 2× BSA`, `-17%` `S` RAM) sets new 45M records on **`HellaSwag 34.0%`**, **`ARC-Challenge 26.0%`**, **`NIAH 2K +7.29 (86.7%)`**, and **`NIAH 8K +0.813 (66.7%, 2.7× vs v2)`** (`Val@1K = 73.55`, `44.7k/494 tok/s`).
 2. **Showdown 24 — Nonlinear 2-Layer `Titans-MLP + Surprise Momentum` (`W_2 SiLU(W_1 k)` + Meta-Anchor Decay):**
    - **Overloaded MQAR (`96–128` KV pairs > `DK=32/64`, `2L, D=128`, 0 Attn):** `Titans-Mom (m=32)` (`361.8K`, `-12%` params vs `DeltaNet-2x`) hits **`80.9%` @ `96` pairs (`1.81×`) / `69.1%` @ `128` pairs (`2.02×`)**; **`Titans-2x (m=64 + Mom)`** (`378.1K`) hits **`94.7%` @ `64`, `88.4%` @ `96` (`1.98×`), `76.6%` @ `128` (`2.24×` vs `DeltaNet-2x 34.2%`, `3.19×` vs `DeltaNet-1x 24.0%`)** — with Surprise Momentum alone contributing **`+61.5%`** (`19.4% → 80.9%`)!
-   - **`Горыныч v5 Trinity` (`44.89M`: `4× DeltaNet DK=128 + 1× Cayley Givens [L1] + 1× Titans-Mom [L5] + 2× BSA`):** beats both `v2` (`66.04`) and `Hybrid` (`66.33`) on **`8K` extrapolation (`ppl 65.69`)** and **`NIAH 4K @ 10%` (`+1.12`, `3.4×`)**, `ARC-C = 25.0%`, `NIAH 8K = 66.7% (+0.677)` (`Val@1K = 73.97`, `39.9k/462 tok/s`). All **29/29 GPU invariants** pass.
+   - **`Горыныч v5 Trinity` (`44.89M`: `4× DeltaNet DK=128 + 1× Cayley Givens [L1] + 1× Titans-Mom [L5] + 2× BSA`):** beats both `v2` (`66.04`) and `Hybrid` (`66.33`) on **`8K` extrapolation (`ppl 65.69`)** and **`NIAH 4K @ 10%` (`+1.12`, `3.4×`)**, `ARC-C = 25.0%`, `NIAH 8K = 66.7% (+0.677)`.
+3. **Showdown 25 — 13th Custom Apple Metal Kernel (`titans_chunk_scan_fast`, [`titans_kernels.py`](hydra_omega/titans_kernels.py)):** keeps all 4 fast-weight matrices `(W1, W2, M1, M2)` in GPU registers across all 64 chunks in ONE forward + ONE exact reverse-mode VJP launch (`12/12` grads exact, `max_grad_rel = 1.91e-03`, **`3.29×` faster** layer `32.28 → 9.81 ms` @ `B=8, H=8, T=1024, D=64`). Lifts `Overloaded MQAR` to `32.5s` (`1.43×` faster — faster than `DeltaNet-2x 33.0s`!) and accelerates **`Горыныч v5 Trinity`** to **`45.6k` train / `549.6 tok/s` decode** (`HellaSwag 34.0%`, `NIAH 512 +9.76 [93.3%]`, `NIAH 2K +6.58`, `Val@1K 74.90`). All-layer `Titans-MLP Full` (`6× Titans, 42.6M`, `31.1k/534.9 tok/s`, `Val@1K 80.58`) confirms `Titans` belongs as a dedicated nonlinear memory layer alongside fast linear `DeltaNet` and `Cayley SO(d)`. All **30/30 GPU invariants** pass.

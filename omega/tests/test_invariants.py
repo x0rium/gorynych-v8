@@ -313,8 +313,9 @@ def main():
     # Showdown 23: Trig-Free Cayley/Weierstrass Rational SO(2) Kernel #12b (Exact Isometry across t in [1e-6, 1e4]!)
     test_cayley_givens_so()
 
-    # Showdown 24: Nonlinear 2-Layer Titans-MLP Fast-Weight Memory (Causality == 0, Prefill == T=1 Decode, Grads & Muon!)
+    # Showdown 24: Nonlinear 2-Layer Titans-MLP Fast-Weight Memory (13th Metal Kernel Fwd+VJP, Causality==0, Prefill==Decode!)
     test_titans_mlp_memory()
+    test_titans_metal_kernel_vjp()
 
     print("\nALL MATHEMATICAL INVARIANTS PASSED!")
 
@@ -822,6 +823,62 @@ def test_titans_mlp_memory():
     )
     test_causality_and_prefill_decode_equivalence(cfg_tit, "Showdown 24 Titans-MLP(T=64)", seq_len=64)
     test_causality_and_prefill_decode_equivalence(cfg_tit, "Showdown 24 Titans-MLP(T=75)", seq_len=75)
+
+
+def test_titans_metal_kernel_vjp():
+    from hydra_omega.titans_kernels import titans_chunk_scan_fast
+    from hydra_omega.titans_memory import _silu_and_grad, _smooth_clip_frob
+
+    def ref_scan(Q, K, V, eta, aC, muC, W1_0, W2_0, W1_in, W2_in, M1_in, M2_in):
+        W1, W2, M1, M2 = W1_in, W2_in, M1_in, M2_in
+        ys = []
+        for ci in range(Q.shape[2]):
+            qc, kc, vc, etac = Q[:, :, ci], K[:, :, ci], V[:, :, ci], eta[:, :, ci]
+            ys.append(nn.silu(qc @ mx.swapaxes(W1, -1, -2)) @ mx.swapaxes(W2, -1, -2))
+            Z = kc @ mx.swapaxes(W1, -1, -2)
+            A, dA = _silu_and_grad(Z)
+            E = etac[..., None] * (A @ mx.swapaxes(W2, -1, -2) - vc)
+            G2 = _smooth_clip_frob(mx.swapaxes(E, -1, -2) @ A, 1.0)
+            G1 = _smooth_clip_frob(mx.swapaxes((E @ W2) * dA, -1, -2) @ kc, 1.0)
+            ac, mu = aC[:, :, ci][..., None, None], muC[:, :, ci][..., None, None]
+            M1, M2 = mu * M1 - G1, mu * M2 - G2
+            W1 = ac * W1 + (1.0 - ac) * W1_0[None] + M1
+            W2 = ac * W2 + (1.0 - ac) * W2_0[None] + M2
+        return mx.stack(ys, axis=2), W1, W2, M1, M2
+
+    mx.random.seed(1313)
+    B, H, NC, C, D = 2, 4, 4, 16, 64
+    args = (
+        mx.random.normal((B, H, NC, C, D)) * 0.3,
+        mx.random.normal((B, H, NC, C, D)) * 0.3,
+        mx.random.normal((B, H, NC, C, D)) * 0.3,
+        mx.sigmoid(mx.random.normal((B, H, NC, C))) * 0.4,
+        mx.sigmoid(mx.random.normal((B, H, NC)) + 2.0),
+        mx.sigmoid(mx.random.normal((B, H, NC))) * 0.8,
+        mx.random.normal((H, D, D)) * 0.125,
+        mx.random.normal((H, D, D)) * 0.025,
+        mx.random.normal((B, H, D, D)) * 0.125,
+        mx.random.normal((B, H, D, D)) * 0.025,
+        mx.random.normal((B, H, D, D)) * 0.05,
+        mx.random.normal((B, H, D, D)) * 0.05,
+    )
+    w_y = mx.random.normal((B, H, NC, C, D))
+    w_s = mx.random.normal((B, H, D, D))
+    lf, gf = mx.value_and_grad(
+        lambda *a: (lambda r: mx.sum(r[0] * w_y) + 0.3 * mx.sum((r[1] + r[2] + r[3] + r[4]) * w_s))(
+            titans_chunk_scan_fast(*a, trust_tau=1.0, use_momentum=True)
+        ),
+        argnums=tuple(range(12)),
+    )(*args)
+    lr, gr = mx.value_and_grad(
+        lambda *a: (lambda r: mx.sum(r[0] * w_y) + 0.3 * mx.sum((r[1] + r[2] + r[3] + r[4]) * w_s))(ref_scan(*a)),
+        argnums=tuple(range(12)),
+    )(*args)
+    mx.eval(lf, lr, gf, gr)
+    max_rel = max(float(mx.max(mx.abs(g1 - g2)).item()) / (float(mx.max(mx.abs(g2)).item()) + 1e-8) for g1, g2 in zip(gf, gr))
+    fwd_rel = abs(float(lf.item()) - float(lr.item())) / (abs(float(lr.item())) + 1e-8)
+    assert fwd_rel < 5e-3 and max_rel < 5e-3, f"Metal Titans K13 VJP mismatch: fwd={fwd_rel}, grad={max_rel}"
+    print(f"[TEST] Kernel #13 Titans Metal VJP  | D=64 12/12 Grads Exact | fwd_rel={fwd_rel:.2e} | max_grad_rel={max_rel:.2e} OK")
 
 
 if __name__ == "__main__":
