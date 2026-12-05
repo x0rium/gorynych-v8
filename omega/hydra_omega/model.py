@@ -76,6 +76,7 @@ class HydraOmegaBlock(nn.Module):
                 chunk_size=cfg.chunk_size,
                 householder=cfg.householder,
                 n_householder=cfg.n_householder,
+                use_givens_so=cfg.use_givens_so,
                 beta_bias=cfg.beta_bias,
                 gla_pade=cfg.gla_pade,
                 signed_keys=cfg.signed_keys,

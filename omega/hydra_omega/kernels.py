@@ -328,7 +328,7 @@ def _tril_inv_metal_vjp(primals, cotangent, output):
 def invert_unit_lower_tri_fast(A: mx.array) -> mx.array:
     """Exact inverse T = (I + A)^{-1} for strictly lower-triangular A [..., C, C]."""
     C = A.shape[-1]
-    if _use_metal() and C in (16, 32, 64):
+    if _use_metal() and C in (16, 24, 32, 48, 64):
         return _tril_inv_metal_fn(A)
     return _invert_unit_lower_tri_fallback(A)
 
@@ -730,7 +730,7 @@ def _get_wy_scan_kernels(C: int, DK: int, DV: int):
     def reg_decl(prefix, val="0.0f"):
         return ", ".join(f"{prefix}{j} = {val}" for j in cs)
 
-    if DK >= 2 * C:
+    if DK >= 2 * C and DK % C == 0:
         splits = DK // C
         k_chunk = DK // splits
         part_decl = f"threadgroup float part_sh[{C}][{splits}][{COLS}];"
@@ -957,7 +957,7 @@ def _wy_scan_metal_vjp(primals, cotangents, outputs):
 
 def can_use_wy_scan(C: int, DK: int, DV: int | None = None) -> bool:
     dv = DK if DV is None else DV
-    return _use_metal() and C in (16, 32, 64) and DK in (32, 64, 128) and dv in (32, 64, 128)
+    return _use_metal() and C in (16, 24, 32, 48, 64) and DK in (32, 64, 128) and dv in (32, 64, 128)
 
 
 def wy_chunk_scan_fast(U, W, K_tail, aC, S_init):

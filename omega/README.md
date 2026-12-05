@@ -33,7 +33,7 @@ omega/
 │   ├── ttt.py             # TTT-Padé online adaptation (6.8 KB - 0.39M params) + snapshot/rollback
 │   └── llama_baseline.py  # Clean Llama-3 (RoPE + SwiGLU) MLX reference baseline
 ├── tests/
-│   └── test_invariants.py # 26 GPU invariants (FWHT, v3-v7, PLE+BSA, INT8 Flash-BSA, Sparse Padé-MoE, DeltaProduct-2, Givens SO(d), EAGLE-3)
+│   └── test_invariants.py # 27 GPU invariants (FWHT, v3-v7, PLE+BSA, INT8 Flash-BSA, Sparse Padé-MoE, DeltaProduct-2, Givens SO(d), EAGLE-3)
 ├── benchmarks/            # Reproducible Showdowns 1-20 (bench_1m_niah, bench_sparse_pade_moe, bench_deltaproduct_mtp, scale, decode, etc.)
 ├── run_gorynych_35b.py        # CLI for «Горыныч 35B-A3B v4»: --v4 --chat (/ttt & /rollback), 32K..1M RU Wiki NIAH, EAGLE-3/MTP-2
 ├── serve_gorynych_35b.py      # Thin OpenAI-compatible FastAPI server (/v1/chat/completions SSE + /v1/ttt + /v1/ttt/rollback)
@@ -344,3 +344,18 @@ Post-training architectural surgery directly on the 40-layer 35B-A3B brain (`gra
 
 - **Mathematical Falsification Ledger (`docs/GORYNYCH_MATH_SPEC.md`):** includes full proofs & falsification results for `V5-A` (Cartan–Dieudonné Givens `SO(d)` + 12th Metal kernel: exact `Isometry=9.54e-07`, `Block-WY==K12=2.21e-06`, falsified for frozen-donor post-training due to rotating `S` vs fixed `Q/K` basis), `V5-B` (`Anchor KL`: confirmed — `ARC-C 60%`, `StateTrack 80%`, `59.2–61.4 tok/s`, clean Russian), and `V5-C` (`Layer-39 EAGLE-3`: falsified on small `370K` data for `V=248K`).
 - **End-to-End Long-Context & Live-Verified API:** `run_gorynych_35b.py --v4 --niah-lens 131072` scores **`HIT`** (`749281.`, `1.37 GB` cache, `34.13 GB` peak UMA), and all 5 endpoints of `serve_gorynych_35b.py` (`/v1/models`, `/v1/chat/completions` JSON & SSE, `/v1/ttt` [`0.71s`], `/v1/ttt/rollback` [`0.0` drift]) are verified live on M5 Max.
+
+### Showdown 22: **From-Scratch Cartan–Dieudonné `Givens SO(d)` vs `DeltaNet` vs `DeltaProduct-2`** ([`bench_givens_so.py`](benchmarks/bench_givens_so.py), [`memory.py`](hydra_omega/memory.py), [`kernels.py`](hydra_omega/kernels.py))
+
+Replaced `A^k` power-doubling with single-launch Metal forward-substitution `invert_unit_lower_tri_fast(M=24)` + fused Metal `wy_chunk_scan_fast(M=24)` + 12th Metal kernel `single_step_givens_delta_fast` (`7.58e-8` vs FP64; exact param match to `DeltaProduct-2` when `DK == DV`; **27/27 GPU invariants passed**, `NaN=0` even at `|theta| ~ pi`):
+
+1. **Showdown 22A — Pure Non-Abelian `S_4` State-Tracking (`3L, D=128`, `0` Attention, trained ONLY on `L=32`, zero-shot `16×` extrapolation to `L=512`, `MuonAdamW lr=2e-3`):**
+
+| Architecture (`0` Attention) | Params | `L=32` (tail) | `L=64` (tail) | `L=128` (`4×`) | **`L=256` (`8×`)** | **`L=512` (`16×`)** |
+|---|---:|---:|---:|---:|---:|---:|
+| `DeltaNet-Pos` ($\beta \in (0,1)$, Mamba/GLA) | `424K` | `23.0%` (`4.2%`) | `13.9%` (`4.4%`) | `8.9%` (`3.9%`) | `6.4%` (`4.1%`) | `5.4%` (`4.1%`) |
+| `DeltaNet-HH1` (`nh=1`, Qwen3.5/4) | `424K` | `50.3%` (`23.7%`) | `37.4%` (`23.6%`) | `23.4%` (`4.6%`) | `13.7%` (`4.3%`) | `9.1%` (`4.1%`) |
+| `DeltaProd-2` (`nh=2`, rank-2 reflections) | `524K` | `100.0%` (`100.0%`) | `99.1%` (`97.1%`) | `81.8%` (`46.5%`) | `48.8%` (`8.8%`) | `26.2%` (`4.0%`) |
+| **`Givens-SO(d)` (12th Metal Kernel)** 🏆 | **`524K`** | **`100.0%` (`100.0%`)** | **`100.0%` (`100.0%`)** | **`100.0%` (`100.0%`)** | 🏆 **`99.1%` (`96.4%`!)** | 🏆 **`75.6%` (`29.7%`!)** |
+
+2. **Showdown 22B — Real `45.4M` FineWeb-Edu LM (`16.4M` tok, `T=1024`, `2000` steps, `seed=2026`, `768 KB` `S` RAM):** `Givens-SO(d) Matched` reached `Val@1K = 4.3093 (ppl 74.39)`, `8K = 67.10`, `HS = 31.5%`, `AE = 34.0%`, `AC = 22.5%`, `PIQA = 52.5%`, `NIAH 2K = +6.001 (66.7%)`, trailing `DP-2 Matched` (`73.65 ppl`, `51.7k/540 tok/s`) and `Горыныч v2 DK=128` (`72.39 ppl`, `49.4k/610 tok/s`) at `35.9k/303 tok/s`. **Takeaway:** exact $SO(d)$ isometry dominates long-horizon symbolic state tracking (`99.1%` vs `48.8%` @ `8×`), while associative prose prefers wide keys (`DK=128`) or rank-2 writes (`DP-2`) — pointing directly to **hybrid** layer allocation for from-scratch `v5`.

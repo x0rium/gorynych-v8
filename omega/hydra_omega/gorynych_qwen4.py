@@ -669,17 +669,8 @@ class Gorynych4DeltaNet(nn.Module):
         )
         A = mx.where(a_mask, (BY @ mx.swapaxes(Y, -1, -2)) * decay_3, 0.0)  # [B, H, NC, M, M]
 
-        # Exact unit-lower-triangular inverse T_inv = (I + A)^{-1} via Neumann / 5-step Newton-Schulz on nilpotent A!
-        # Since A is strictly lower-triangular with ||G(theta)|| << 1, 5 block-doublings give exact (I+A)^{-1} in FP32!
-        # Even cleaner & exact for ANY theta: row-by-row forward substitution in 16 token steps (exact to 1e-7)!
-        I_m = mx.eye(M, dtype=mx.float32)
-        # Use 6-step exact power-series doubling: (I+A)^{-1} = (I-A)(I+A^2)(I+A^4)(I+A^8)(I+A^16)(I+A^32)
-        # Since A is strictly lower triangular of size 48 (actually nilpotent of order <= 32!), this is 100% EXACT!
-        T_inv = I_m - A
-        Ap = A @ A
-        for _ in range(5):
-            T_inv = T_inv @ (I_m + Ap)
-            Ap = Ap @ Ap
+        # Single-launch exact on-chip Metal forward substitution T_inv = (I + A)^{-1} (zero A^k power overflow!)
+        T_inv = invert_unit_lower_tri_fast(A)
 
         p_q_3 = mx.repeat(p_q, 3, axis=-1)[..., None]          # [B, H, NC, M, 1]
         p_tail_3 = mx.repeat(p_tail, 3, axis=-1)[..., None]

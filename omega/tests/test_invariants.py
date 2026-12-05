@@ -307,6 +307,9 @@ def main():
     # V5-A: Exact Cartan-Dieudonne Givens SO(d) Rotation R(theta) = H(k_b) H(k_a) + 12th Metal Kernel!
     test_cartan_dieudonne_givens_so()
 
+    # Showdown 22: From-Scratch Gorynych Givens SO(d) (Metal TrilInv(48) + Metal WY-Scan(48) + Kernel #12 + Extreme Angle Stress!)
+    test_from_scratch_givens_so()
+
     print("\nALL MATHEMATICAL INVARIANTS PASSED!")
 
 
@@ -728,6 +731,51 @@ def test_cartan_dieudonne_givens_so():
         f"[TEST] V5-A Cartan-Dieudonne SO(d)  | Isometry={iso_err:.2e} | Step0={drift0:.2e} "
         f"| Grad@0(th={th_grad_max:.2e},dv={dv_grad_max:.2e}) | Causal={causal:.2e} | 3T==K12={dec_mean:.2e} OK"
     )
+
+
+def test_from_scratch_givens_so():
+    mx.random.seed(2222)
+    base_kw = dict(
+        vocab_size=256, d_model=256, n_layers=4, n_heads=4, key_expand=1,
+        swa_every=2, swa_window=16, swa_kv_heads=2, qk_norm=True, rope_base=1_000_000.0,
+        bsa_block_size=8, bsa_top_blocks=2, ple_layer=2, ple_table_size=4096, ple_dim=64,
+        n_experts=8, moe_balance=True, shared_ffn_dim=256,
+        gated_decay=True, signed_keys=True, tie_embeddings=True,
+    )
+    cfg_dp2 = OmegaConfig(**base_kw, n_householder=2)
+    cfg_giv = OmegaConfig(**base_kw, use_givens_so=True)
+
+    # 1. Exact parameter parity against DeltaProduct-2 when key_expand == 1
+    p_dp2 = sum(v.size for _, v in tree_flatten(HydraOmega(cfg_dp2).parameters()))
+    p_giv = sum(v.size for _, v in tree_flatten(HydraOmega(cfg_giv).parameters()))
+    assert p_dp2 == p_giv, f"Param mismatch vs DeltaProduct-2: Givens={p_giv} vs DP2={p_dp2}"
+
+    # 2. Full causality, Metal WY-Scan(48) == Metal Kernel #12, Chunk == Full, Grads & Muon drop (T=64 & T=75)
+    test_causality_and_prefill_decode_equivalence(cfg_giv, "Showdown 22 Givens(T=64)", seq_len=64)
+    test_causality_and_prefill_decode_equivalence(cfg_giv, "Showdown 22 Givens(T=75)", seq_len=75)
+
+    # 3. Extreme rotation stress test (|theta| ~ pi on every token, pure 4L Givens! Tests zero FP32 overflow in TrilInv(48))
+    mx.random.seed(2299)
+    cfg_ext = OmegaConfig(**{**base_kw, "swa_every": 0, "use_givens_so": True})
+    m_ext = HydraOmega(cfg_ext)
+    for b in m_ext.layers:
+        b.memory.w_theta.weight = mx.random.normal(b.memory.w_theta.weight.shape) * 4.0
+        b.memory.w_theta.bias = mx.array([2.5, -2.5, 1.5, -1.5], dtype=mx.float32)
+    mx.eval(m_ext.parameters())
+    tok = mx.random.randint(0, 256, shape=(1, 64), dtype=mx.int32)
+    lg_full, _ = m_ext(tok)
+    cache = m_ext.init_cache(batch_size=1, dtype=mx.float32)
+    steps = []
+    for t in range(64):
+        lt, cache = m_ext(tok[:, t : t + 1], cache)
+        steps.append(lt)
+    lg_step = mx.concatenate(steps, axis=1)
+    mx.eval(lg_full, lg_step)
+    nan_cnt = int(mx.sum(mx.isnan(lg_full) | mx.isinf(lg_full)).item())
+    ext_err = float(mx.max(mx.abs(lg_full - lg_step)).item())
+    ext_mean = float(mx.mean(mx.abs(lg_full - lg_step)).item())
+    assert nan_cnt == 0 and ext_err < 5e-3 and ext_mean < 1e-3, f"Extreme theta stress failed: nan={nan_cnt}, err={ext_err}, mean={ext_mean}"
+    print(f"[TEST] Showdown 22 Givens Extreme   | ParamMatch(DP2)={p_giv} | |theta|~pi NaN=0 | WY24==K12={ext_err:.2e} (mean {ext_mean:.2e}) OK")
 
 
 if __name__ == "__main__":

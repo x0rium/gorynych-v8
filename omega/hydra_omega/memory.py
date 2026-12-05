@@ -14,7 +14,9 @@ from .kernels import (
     invert_unit_lower_tri_fast,
     pade_pos_l2_norm_fast,
     pade_signed_l2_norm_fast,
+    single_step_delta2_fast,
     single_step_delta_fast,
+    single_step_givens_delta_fast,
     wy_chunk_scan_fast,
 )
 from .pade import init_gla_pade, pade_positive_kernel, pade_rational
@@ -382,6 +384,7 @@ class HouseholderPadeMemory(nn.Module):
         chunk_size: int = 32,
         householder: bool = True,
         n_householder: int = 1,
+        use_givens_so: bool = False,
         beta_bias: float = -0.5,
         gla_pade: bool = True,
         signed_keys: bool = False,
@@ -403,7 +406,8 @@ class HouseholderPadeMemory(nn.Module):
         self.qk_total_dim = self.n_heads * self.key_dim
         self.chunk_size = chunk_size
         self.householder = householder
-        self.n_householder = max(1, int(n_householder))
+        self.use_givens_so = bool(use_givens_so)
+        self.n_householder = 1 if self.use_givens_so else max(1, int(n_householder))
         self.beta_scale = 2.0 if householder else 1.0
         self.gla_pade = gla_pade
         self.signed_keys = signed_keys
@@ -468,6 +472,17 @@ class HouseholderPadeMemory(nn.Module):
         self.w_beta = nn.Linear(d_model, nh * n_heads, bias=True)
         self.w_beta.weight = mx.random.uniform(-0.25 / math.sqrt(d_model), 0.25 / math.sqrt(d_model), shape=(nh * n_heads, d_model))
         self.w_beta.bias = mx.full((nh * n_heads,), beta_bias if householder else -1.0, dtype=mx.float32)
+
+        if self.use_givens_so:
+            # Decoupled Cartan-Dieudonne 2D Givens SO(d) rotation R(u, w, theta) applied after Delta step:
+            # Exact parameter match to DeltaProduct-2 (nh=2) when DK == DV!
+            self.wu = nn.Linear(d_model, self.qk_total_dim, bias=False)
+            self.ww = nn.Linear(d_model, self.qk_total_dim, bias=False)
+            self.wu.weight = mx.random.uniform(-s_d, s_d, shape=(self.qk_total_dim, d_model))
+            self.ww.weight = mx.random.uniform(-s_d, s_d, shape=(self.qk_total_dim, d_model))
+            self.w_theta = nn.Linear(d_model, n_heads, bias=True)
+            self.w_theta.weight = mx.random.uniform(-0.10 / math.sqrt(d_model), 0.10 / math.sqrt(d_model), shape=(n_heads, d_model))
+            self.w_theta.bias = mx.zeros((n_heads,), dtype=mx.float32)
 
         # Optional v4 per-head RMSNorm & SiLU output gate
         if head_norm:
@@ -644,6 +659,167 @@ class HouseholderPadeMemory(nn.Module):
         out = ((q_scaled @ S_all) + (qk_causal @ vt_all)).reshape(B, H, T_pad, DV)[:, :, :T, :]
         return out, S
 
+    def _wy_chunkwise_givens(
+        self,
+        q_hat: mx.array,      # [B, H, T, DK]
+        k_hat: mx.array,      # [B, H, T, DK]
+        v: mx.array,          # [B, H, T, DV]
+        beta: mx.array,       # [B, H, T]
+        log_alpha: mx.array,  # [B, H, T] fp32 <= 0
+        u_g: mx.array,        # [B, H, T, DK] unit vector
+        w_g: mx.array,        # [B, H, T, DK] unit vector orthogonal to u_g
+        theta_g: mx.array,    # [B, H, T] fp32 rotation angle in (-pi, pi)
+        S_init: mx.array | None = None,
+    ) -> tuple[mx.array, mx.array]:
+        """Exact Block-WY Givens SO(d) chunkwise scan on fused Metal TrilInv(48) + Metal WY-Scan(48)!
+
+        State recurrence (decoupled Delta write + exact SO(d) isometry):
+            S_t^(1) = alpha_t * (I - beta_t k_t k_t^T) S_{t-1} + beta_t k_t v_t^T
+            S_t     = R(u_t, w_t, theta_t) S_t^(1)
+                    = (I - [u_t, w_t] G(theta_t) [u_t, w_t]^T) S_t^(1)
+        where G(theta) = [[1 - cos(theta), sin(theta)], [-sin(theta), 1 - cos(theta)]].
+        G(0) === 0 gives O(1) condition number and zero overflow at ANY angle theta in (-pi, pi)!
+        """
+        B, H, T, DK = q_hat.shape
+        DV = v.shape[-1]
+        compute_dtype = q_hat.dtype
+        C = 8
+        M = 3 * C  # 24 (runs directly on single-launch Metal TrilInv(24) + Metal WY-Scan(24), rock-solid even at |theta|=pi!)
+
+        pad = (C - (T % C)) % C
+        if pad > 0:
+            q_hat = mx.pad(q_hat, [(0, 0), (0, 0), (0, pad), (0, 0)])
+            k_hat = mx.pad(k_hat, [(0, 0), (0, 0), (0, pad), (0, 0)])
+            v = mx.pad(v, [(0, 0), (0, 0), (0, pad), (0, 0)])
+            beta = mx.pad(beta, [(0, 0), (0, 0), (0, pad)])
+            log_alpha = mx.pad(log_alpha, [(0, 0), (0, 0), (0, pad)])
+            u_g = mx.pad(u_g, [(0, 0), (0, 0), (0, pad), (0, 0)])
+            w_g = mx.pad(w_g, [(0, 0), (0, 0), (0, pad), (0, 0)])
+            theta_g = mx.pad(theta_g, [(0, 0), (0, 0), (0, pad)])
+        T_pad = T + pad
+        NC = T_pad // C
+
+        qc = q_hat.reshape(B, H, NC, C, DK).astype(mx.float32)
+        kc = k_hat.reshape(B, H, NC, C, DK).astype(mx.float32)
+        vc = v.reshape(B, H, NC, C, DV).astype(mx.float32)
+        bc = beta.reshape(B, H, NC, C).astype(mx.float32)
+        lc = log_alpha.reshape(B, H, NC, C).astype(mx.float32)
+        uc = u_g.reshape(B, H, NC, C, DK).astype(mx.float32)
+        wc = w_g.reshape(B, H, NC, C, DK).astype(mx.float32)
+        tc = theta_g.reshape(B, H, NC, C).astype(mx.float32)
+
+        g = mx.cumsum(lc, axis=-1)                            # [B, H, NC, C]
+        g_end = g[..., -1:]
+        aC = mx.exp(g_end[..., 0])                            # [B, H, NC]
+        p_q = mx.exp(g)                                       # [B, H, NC, C]
+        p_tail = mx.exp(g_end - g)                            # [B, H, NC, C]
+
+        c1m = 1.0 - mx.cos(tc)
+        sin_t = mx.sin(tc)
+
+        Y = mx.stack([kc, uc, wc], axis=4).reshape(B, H, NC, M, DK)
+        by0 = bc[..., None] * kc
+        by1 = c1m[..., None] * uc + sin_t[..., None] * wc
+        by2 = -sin_t[..., None] * uc + c1m[..., None] * wc
+        BY = mx.stack([by0, by1, by2], axis=4).reshape(B, H, NC, M, DK)
+
+        val0 = bc[..., None] * vc
+        valz = mx.zeros_like(val0)
+        VAL = mx.stack([val0, valz, valz], axis=4).reshape(B, H, NC, M, DV)
+
+        ti = mx.arange(C)[:, None]
+        tj = mx.arange(C)[None, :]
+        tok_tril = tj <= ti
+        tok_decay = mx.where(tok_tril, mx.exp(mx.minimum(g[..., :, None] - g[..., None, :], 0.0)), 0.0)
+        decay_3 = mx.repeat(mx.repeat(tok_decay, 3, axis=-2), 3, axis=-1)
+
+        idx_m = mx.arange(M)
+        tok_id = idx_m // 3
+        sub_id = idx_m % 3
+        a_mask = (tok_id[None, :] < tok_id[:, None]) | (
+            (tok_id[None, :] == tok_id[:, None]) & (sub_id[:, None] > 0) & (sub_id[None, :] == 0)
+        )
+        A = mx.where(a_mask, (BY @ mx.swapaxes(Y, -1, -2)) * decay_3, 0.0)
+        T_inv = invert_unit_lower_tri_fast(A)
+
+        p_q_3 = mx.repeat(p_q, 3, axis=-1)[..., None]
+        p_tail_3 = mx.repeat(p_tail, 3, axis=-1)[..., None]
+        U_wy = (T_inv @ VAL).astype(compute_dtype)
+        W_wy = (T_inv @ (BY * p_q_3)).astype(compute_dtype)
+        Y_tail = (Y * p_tail_3).astype(compute_dtype)
+
+        q_decay_3 = mx.repeat(tok_decay, 3, axis=-1)
+        qy_causal = ((qc @ mx.swapaxes(Y, -1, -2)) * q_decay_3).astype(compute_dtype)
+        q_scaled = (qc * p_q[..., None]).astype(compute_dtype)
+
+        S0 = mx.zeros((B, H, DK, DV), dtype=mx.float32) if S_init is None else S_init.astype(mx.float32)
+        if pad == 0 and can_use_wy_scan(M, DK, DV):
+            S_all, vt_all, S = wy_chunk_scan_fast(U_wy, W_wy, Y_tail, aC, S0)
+        else:
+            Y_tail_T = mx.swapaxes(Y_tail, -1, -2)
+            S = S0
+            S_list, vt_list = [], []
+            for ci in range(NC):
+                S_c = S.astype(compute_dtype)
+                vt = U_wy[:, :, ci] - (W_wy[:, :, ci] @ S_c)
+                S_list.append(S_c)
+                vt_list.append(vt)
+                if ci < NC - 1 or pad == 0:
+                    S = aC[:, :, ci][:, :, None, None] * S + (Y_tail_T[:, :, ci] @ vt).astype(mx.float32)
+                else:
+                    rem = C - pad
+                    g_rem = g[:, :, ci, rem - 1 : rem]
+                    a_rem = mx.exp(g_rem)[..., None]
+                    p_rem = mx.repeat(mx.exp(g_rem - g[:, :, ci, :rem]), 3, axis=-1)[..., None]
+                    y_rem = (Y[:, :, ci, : 3 * rem, :] * p_rem).astype(compute_dtype)
+                    S = a_rem * S + (mx.swapaxes(y_rem, -1, -2) @ vt[:, :, : 3 * rem, :]).astype(mx.float32)
+            S_all = mx.stack(S_list, axis=2)
+            vt_all = mx.stack(vt_list, axis=2)
+
+        out = ((q_scaled @ S_all) + (qy_causal @ vt_all)).reshape(B, H, T_pad, DV)[:, :, :T, :]
+        return out, S
+
+    def _single_step_givens(
+        self,
+        q_hat: mx.array,      # [B, H, 1, DK]
+        k_hat: mx.array,      # [B, H, 1, DK]
+        v: mx.array,          # [B, H, 1, DV]
+        beta: mx.array,       # [B, H, 1]
+        log_alpha: mx.array,  # [B, H, 1] fp32
+        u_g: mx.array,        # [B, H, 1, DK]
+        w_g: mx.array,        # [B, H, 1, DK]
+        theta_g: mx.array,    # [B, H, 1] fp32
+        S: mx.array,          # [B, H, DK, DV]
+    ) -> tuple[mx.array, mx.array]:
+        """Single-launch fused Metal Kernel #12 Delta + SO(d) rotation decode (exact match to Block-WY!)."""
+        alpha_bh = mx.exp(log_alpha[:, :, 0].astype(mx.float32))
+        if can_use_step_delta(self.key_dim, self.head_dim):
+            dv_z = mx.zeros_like(v)
+            return single_step_givens_delta_fast(q_hat, k_hat, v, beta, alpha_bh, u_g, w_g, theta_g, dv_z, S)
+
+        compute_dtype = q_hat.dtype
+        ah = alpha_bh[:, :, None, None]
+        qh = q_hat[:, :, 0, :].astype(mx.float32)
+        kh = k_hat[:, :, 0, :].astype(mx.float32)
+        vt = v[:, :, 0, :].astype(mx.float32)
+        bt = beta[:, :, 0].astype(mx.float32)
+        ug = u_g[:, :, 0, :].astype(mx.float32)
+        wg = w_g[:, :, 0, :].astype(mx.float32)
+        th = theta_g[:, :, 0].astype(mx.float32)
+        S_f = S.astype(mx.float32)
+
+        v_pred = (kh[:, :, None, :] @ S_f)[:, :, 0, :]
+        S1 = ah * S_f + (bt[:, :, None] * kh)[:, :, :, None] * (vt - ah[:, :, 0, :] * v_pred)[:, :, None, :]
+        pu = (ug[:, :, None, :] @ S1)[:, :, 0, :]
+        pw = (wg[:, :, None, :] @ S1)[:, :, 0, :]
+        c1 = (mx.cos(th) - 1.0)[:, :, None]
+        st = mx.sin(th)[:, :, None]
+        cu = c1 * pu - st * pw
+        cw = st * pu + c1 * pw
+        S_new = S1 + ug[:, :, :, None] * cu[:, :, None, :] + wg[:, :, :, None] * cw[:, :, None, :]
+        c_out = (qh[:, :, None, :] @ S_new).astype(compute_dtype)
+        return c_out, S_new
+
     def _single_step_delta(
         self,
         q_hat: mx.array,      # [B, H, 1, DK]
@@ -746,7 +922,49 @@ class HouseholderPadeMemory(nn.Module):
         q_hat, k_hat = self._feature_map_and_norm(q, k, loop_idx=loop_idx)
 
         step_history = None
-        if nh == 1:
+        if self.use_givens_so:
+            u0 = self.wu(xc).reshape(B, T, H, DK).transpose(0, 2, 1, 3).astype(mx.float32)
+            w0 = self.ww(xc).reshape(B, T, H, DK).transpose(0, 2, 1, 3).astype(mx.float32)
+            u_g = u0 * mx.rsqrt(mx.sum(u0 * u0, axis=-1, keepdims=True) + 1e-6)
+            w_orth = w0 - mx.sum(w0 * u_g, axis=-1, keepdims=True) * u_g
+            w_g = w_orth * mx.rsqrt(mx.sum(w_orth * w_orth, axis=-1, keepdims=True) + 1e-6)
+            theta_g = (math.pi * mx.tanh(self.w_theta(xc).astype(mx.float32))).transpose(0, 2, 1)
+            la0 = (
+                mx.broadcast_to(nn.log_sigmoid(self.decay_logits.astype(mx.float32))[None, :, None], (B, H, T))
+                if log_alpha is None
+                else log_alpha
+            )
+            if cache is not None and T <= 4:
+                if T == 1:
+                    c_out, S_new = self._single_step_givens(q_hat, k_hat, v, beta, la0, u_g, w_g, theta_g, cache.S)
+                else:
+                    S_cur = cache.S
+                    outs = []
+                    step_history = []
+                    R = self.ring_size
+                    hist_ring = mx.concatenate([cache.ring.astype(xn1.dtype), xn1], axis=1) if not self.qkv_shortconv else None
+                    for ti in range(T):
+                        co_t, S_cur = self._single_step_givens(
+                            q_hat[:, :, ti : ti + 1, :],
+                            k_hat[:, :, ti : ti + 1, :],
+                            v[:, :, ti : ti + 1, :],
+                            beta[:, :, ti : ti + 1],
+                            la0[:, :, ti : ti + 1],
+                            u_g[:, :, ti : ti + 1, :],
+                            w_g[:, :, ti : ti + 1, :],
+                            theta_g[:, :, ti : ti + 1],
+                            S_cur,
+                        )
+                        outs.append(co_t)
+                        if hist_ring is not None:
+                            r_ti = hist_ring[:, ti + 1 : ti + 1 + R, :]
+                            step_history.append(LayerCache(ring=r_ti, S=S_cur, pos=cache.pos + ti + 1))
+                    c_out = mx.concatenate(outs, axis=2)
+                    S_new = S_cur
+            else:
+                S_in = cache.S if cache is not None else None
+                c_out, S_new = self._wy_chunkwise_givens(q_hat, k_hat, v, beta, la0, u_g, w_g, theta_g, S_in)
+        elif nh == 1:
             if cache is not None and T <= 4:
                 if T == 1:
                     c_out, S_new = self._single_step_delta(q_hat, k_hat, v, beta, log_alpha, cache.S)
@@ -783,15 +1001,29 @@ class HouseholderPadeMemory(nn.Module):
             else:
                 la0 = log_alpha
             if cache is not None and T == 1:
-                S_cur = cache.S
-                la_zero = mx.zeros((B, H, 1), dtype=mx.float32)
-                for r in range(nh):
-                    q_r = q_hat if r == nh - 1 else mx.zeros_like(q_hat)
-                    la_r = la0 if r == 0 else la_zero
-                    c_out, S_cur = self._single_step_delta(
-                        q_r, k_hat[:, :, r : r + 1, :], v[:, :, r : r + 1, :], beta[:, :, r : r + 1], la_r, S_cur
+                if nh == 2 and can_use_step_delta(self.key_dim, self.head_dim):
+                    alpha_bh = mx.exp(la0[:, :, 0].astype(mx.float32))
+                    c_out, S_new = single_step_delta2_fast(
+                        q_hat,
+                        k_hat[:, :, 0:1, :],
+                        v[:, :, 0:1, :],
+                        beta[:, :, 0:1],
+                        alpha_bh,
+                        k_hat[:, :, 1:2, :],
+                        v[:, :, 1:2, :],
+                        beta[:, :, 1:2],
+                        cache.S,
                     )
-                S_new = S_cur
+                else:
+                    S_cur = cache.S
+                    la_zero = mx.zeros((B, H, 1), dtype=mx.float32)
+                    for r in range(nh):
+                        q_r = q_hat if r == nh - 1 else mx.zeros_like(q_hat)
+                        la_r = la0 if r == 0 else la_zero
+                        c_out, S_cur = self._single_step_delta(
+                            q_r, k_hat[:, :, r : r + 1, :], v[:, :, r : r + 1, :], beta[:, :, r : r + 1], la_r, S_cur
+                        )
+                    S_new = S_cur
             else:
                 # Interleave into length (T * nh) -> runs directly on our fused Apple Metal WY-Scan!
                 q_inter = mx.concatenate(

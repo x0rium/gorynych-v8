@@ -35,6 +35,7 @@ class OmegaConfig:
     chunk_size: int = 32          # WY-chunkwise parallel block size (power of 2: 32 or 64)
     householder: bool = True      # True -> beta in (0, 2) full O(d); False -> beta in (0, 1)
     n_householder: int = 1        # DeltaProduct rank per token: 1 = DeltaNet; 2 = rank-2 SO(d) reflections (0 extra S RAM!)
+    use_givens_so: bool = False   # Cartan-Dieudonne decoupled 2D Givens SO(d) rotation R(u,w,theta) after Delta step!
     beta_bias: float = -0.5       # Initial write/reflection gate bias (-0.5 v3-v6; -1.2 v7 sparser writes)
     gla_pade: bool = True         # Learnable Padé(3,2) key/query kernel
     signed_keys: bool = False     # v6+: Full signed S^{DK-1} orthogonal Padé keys

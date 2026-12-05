@@ -31,6 +31,7 @@ Surgical 1-to-1 Metal transplants (`Qwen4-35B-A3B-4bit` `2,221/2,221` keys & `Qw
 ### 2. From-Scratch Post-Transformer Scaling (`45M–128M`, FineWeb-Edu & `enwik8`)
 
 - **`Горыныч v2 + MTP-2` (`45.3M` active + `33.5M` `PLE`, `16.4M` FineWeb-Edu tok):** new all-time records at `1K` (`ppl 71.83`), `4K` (`73.17`), `8K` (`65.08`), `ARC-Easy 38.5%`, plus **`902.9 tok/s` (`1.48×` 100% bit-exact Speculative Decoding)**; **`DeltaProduct-2`** (`n_householder=2`) gives **`3×` stronger `8K` NIAH (`+0.900 / 66.7%`)**; **Fine-Grained Sparse `Padé-SwiGLU MoE`** (`1,300×` faster Bucketed NAX GEMM + Batched 3D Muon) sweeps standard `SwiGLU MoE` **`5/5`** on zero-shot IQ (`ARC-C 25.5%`).
+- **Showdown 22 — From-Scratch Cartan–Dieudonné `Givens SO(d)` (12th Metal Kernel, `bench_givens_so.py`):** on pure non-abelian `S_4` state tracking (`3L`, `0` Attention, trained ONLY on `L=32`), **`Givens-SO(d)` holds `99.1%` (`96.4%` tail) at `8×` length (`L=256`) and `75.6%` at `16×` (`L=512`)** vs `DeltaProduct-2` (`48.8% / 8.8%` @ `8×`, `26.2% / 4.0%` @ `16×`) and `DeltaNet` (`13.7%` @ `8×`) at **exact same `524K` params**; on `45.4M` FineWeb-Edu LM (`16.4M` tok), pure all-layer `Givens-SO(d)` (`74.39 ppl`) trails `DP-2` (`73.65`) and `DK=128` (`72.39`), proving the optimal from-scratch design is **hybrid** (associative `DeltaNet/DP-2` + dedicated `Givens-SO(d)` state-tracking layers).
 - **`HYDRA-Ω v6 128M` (`128M` FineWeb-Edu tok in `95m`, `8.83 MB` O(1) RAM, `386–390 tok/s` decode):** **`34.4%` HellaSwag**, **`39.6%` ARC-Easy**, **`25.0%` ARC-Challenge**, **`59.0%` PIQA** (`8K` zero-shot `ppl 32.39` vs `35.24` at `1K`).
 - **Head-to-Head vs `Llama-3` (`enwik8` GPT-2 BPE, same `Muon + BF16 + @mx.compile`):** `HYDRA-Ω v5 8L` (`42.98M`, `2.94 MB` RAM @ 64K) beats `Llama-3 8L` (`53.00M`, `1,024 MB` KV) by **`-19.7%` `ppl@512`**, **`4.04×` better `ppl@8K`**, **`1.11×` faster training @ `4K`**, and **`12.5×` faster decode @ `64K` (`876` vs `70 tok/s`)**.
 
@@ -41,7 +42,7 @@ cd omega
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python mlx numpy tiktoken tokenizers pyarrow requests
 
-# 1. Verify all 26 mathematical, Metal VJP, INT8 Flash-BSA, Sparse Padé-MoE, DeltaProduct-2, Givens SO(d), EAGLE-3 & Gorynych35B invariants
+# 1. Verify all 27 mathematical, Metal VJP, INT8 Flash-BSA, Sparse Padé-MoE, DeltaProduct-2, Givens SO(d), EAGLE-3 & Gorynych35B invariants
 .venv/bin/python tests/test_invariants.py
 
 # 2. Run «Горыныч 35B-A3B v4» interactive chat, OpenAI-compatible API server, or 1M RU Wiki NIAH
@@ -57,7 +58,7 @@ uv pip install --python .venv/bin/python mlx numpy tiktoken tokenizers pyarrow r
 .venv/bin/python generate.py checkpoints/fineweb_edu/hydra_v6_128m.safetensors --prompt "Black holes are" --tokens 128
 ```
 
-Full GPU benchmark tables (`Showdowns 1–21`) live in [`omega/README.md`](omega/README.md).
+Full GPU benchmark tables (`Showdowns 1–22`) live in [`omega/README.md`](omega/README.md).
 
 ---
 
