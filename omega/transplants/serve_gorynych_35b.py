@@ -15,11 +15,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any
+
+OMEGA_DIR = Path(__file__).resolve().parents[1]
+ROOT_DIR = OMEGA_DIR.parent
+if str(OMEGA_DIR) not in sys.path:
+    sys.path.insert(0, str(OMEGA_DIR))
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -30,10 +36,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from tokenizers import Tokenizer
 
-from hydra_omega.gorynych_qwen4 import Gorynych35B, extract_gorynych35b_upgrades, load_gorynych_35b
-
-OMEGA_DIR = Path(__file__).resolve().parent
-ROOT_DIR = OMEGA_DIR.parent
+from transplants.gorynych_qwen4 import Gorynych35B, extract_gorynych35b_upgrades, load_gorynych_35b
 
 
 class ChatMessage(BaseModel):

@@ -27,14 +27,14 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
-from .bsa_kernels import (
+from hydra_omega.bsa_kernels import (
     PagedINT8BSACache,
     bsa_int8_flash_decode_fast,
     bsa_mean_score_fast,
     dequantize_int8_per_token,
 )
-from .fwht import Butterfly2PadeMoE
-from .kernels import (
+from hydra_omega.fwht import Butterfly2PadeMoE
+from hydra_omega.kernels import (
     can_use_step_delta,
     can_use_wy_scan,
     fused_pade_swiglu_indexed_fast,
@@ -44,8 +44,8 @@ from .kernels import (
     single_step_givens_delta_fast,
     wy_chunk_scan_fast,
 )
-from .memory import LayerCache, SWACache, _get_chunk_tables
-from .mtp import Eagle3DraftModel, MTPHead
+from hydra_omega.memory import LayerCache, SWACache, _get_chunk_tables
+from hydra_omega.mtp import Eagle3DraftModel, MTPHead
 
 # Exact splitmix64 constants matching Qwen4 PLE n-gram hashing
 _MASK64 = (1 << 64) - 1

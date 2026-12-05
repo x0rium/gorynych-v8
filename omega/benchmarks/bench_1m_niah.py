@@ -26,7 +26,7 @@ import numpy as np
 from tokenizers import Tokenizer
 
 from hydra_omega.bsa_kernels import PagedINT8BSACache
-from hydra_omega.gorynych_qwen import (
+from transplants.gorynych_qwen import (
     GorynychQwen,
     load_gorynych_adapters,
     load_gorynych_checkpoint,

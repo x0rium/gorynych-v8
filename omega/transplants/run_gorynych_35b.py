@@ -12,8 +12,13 @@ from __future__ import annotations
 
 import argparse
 import math
+import sys
 import time
 from pathlib import Path
+
+OMEGA_DIR = Path(__file__).resolve().parents[1]
+if str(OMEGA_DIR) not in sys.path:
+    sys.path.insert(0, str(OMEGA_DIR))
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -22,7 +27,7 @@ import numpy as np
 from tokenizers import Tokenizer
 
 from hydra_omega.bsa_kernels import PagedINT8BSACache
-from hydra_omega.gorynych_qwen4 import (
+from transplants.gorynych_qwen4 import (
     Gorynych35B,
     Qwen4PLECache,
     extract_gorynych35b_upgrades,
@@ -210,7 +215,7 @@ def run_ttt_pade_35b(model: Gorynych35B, tok: Tokenizer, steps: int = 8, lr: flo
 
 
 def main() -> None:
-    ROOT_DIR = Path(__file__).resolve().parents[1]
+    ROOT_DIR = Path(__file__).resolve().parents[2]
     p = argparse.ArgumentParser(description="Горыныч 35B-A3B (Qwen4-35B-A3B-4bit + 1M INT8 Flash-BSA + TTT-Padé)")
     p.add_argument("--donor", type=Path, default=ROOT_DIR / "data/donors/qwen4_35b_4bit")
     p.add_argument("--wiki-npy", type=Path, default=ROOT_DIR / "data/ru_corpus/tok_cache/ru_wiki_train_u32.npy")

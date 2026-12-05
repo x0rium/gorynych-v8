@@ -22,8 +22,13 @@ from __future__ import annotations
 
 import argparse
 import math
+import sys
 import time
 from pathlib import Path
+
+OMEGA_DIR = Path(__file__).resolve().parents[1]
+if str(OMEGA_DIR) not in sys.path:
+    sys.path.insert(0, str(OMEGA_DIR))
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -32,13 +37,13 @@ import numpy as np
 from mlx.utils import tree_flatten, tree_map
 from tokenizers import Tokenizer
 
-from hydra_omega.gorynych_qwen import (
+from transplants.gorynych_qwen import (
     GorynychQwen,
     load_gorynych_adapters,
     load_gorynych_checkpoint,
     save_gorynych_adapters,
 )
-from transplant_qwen35 import generate_text, run_russian_niah
+from transplants.transplant_qwen35 import generate_text, run_russian_niah
 
 
 def prepare_token_caches(
@@ -293,7 +298,7 @@ def run_ttt_pade_russian_demo(model: GorynychQwen, tok: Tokenizer, steps: int = 
 
 
 def main() -> None:
-    ROOT_DIR = Path(__file__).resolve().parents[1]
+    ROOT_DIR = Path(__file__).resolve().parents[2]
     p = argparse.ArgumentParser(description="Train Gorynych-0.65B RU+EN PLE + Butterfly-2 Padé MoE heads")
     p.add_argument("--ckpt", type=Path, default=ROOT_DIR / "data/gorynych_065b_ru")
     p.add_argument("--ru-parquet", type=Path, default=ROOT_DIR / "data/ru_corpus/20231101.ru/train-00000-of-00021.parquet")

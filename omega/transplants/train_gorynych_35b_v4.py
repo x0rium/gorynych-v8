@@ -17,8 +17,14 @@ from __future__ import annotations
 import argparse
 import math
 import random
+import sys
 import time
 from pathlib import Path
+
+OMEGA_DIR = Path(__file__).resolve().parents[1]
+ROOT_DIR = OMEGA_DIR.parent
+if str(OMEGA_DIR) not in sys.path:
+    sys.path.insert(0, str(OMEGA_DIR))
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -27,16 +33,13 @@ import numpy as np
 from mlx.utils import tree_flatten, tree_map
 from tokenizers import Tokenizer
 
-from hydra_omega.gorynych_qwen4 import (
+from transplants.gorynych_qwen4 import (
     Gorynych35B,
     extract_gorynych35b_upgrades,
     load_gorynych_35b,
     save_gorynych35b_upgrades,
 )
-from run_gorynych_35b import format_chat, generate
-
-OMEGA_DIR = Path(__file__).resolve().parent
-ROOT_DIR = OMEGA_DIR.parent
+from transplants.run_gorynych_35b import format_chat, generate
 
 
 # ==============================================================================

@@ -7,20 +7,23 @@ from __future__ import annotations
 
 import argparse
 import random
+import sys
 import time
 from pathlib import Path
+
+OMEGA_DIR = Path(__file__).resolve().parents[1]
+ROOT_DIR = OMEGA_DIR.parent
+if str(OMEGA_DIR) not in sys.path:
+    sys.path.insert(0, str(OMEGA_DIR))
 
 import mlx.core as mx
 import mlx.nn as nn
 import pyarrow.parquet as pq
 from tokenizers import Tokenizer
 
-from hydra_omega.gorynych_qwen4 import Gorynych35B, load_gorynych_35b
-from run_gorynych_35b import format_chat, generate
-from train_gorynych_35b_v4 import eval_state_tracking
-
-OMEGA_DIR = Path(__file__).resolve().parent
-ROOT_DIR = OMEGA_DIR.parent
+from transplants.gorynych_qwen4 import Gorynych35B, load_gorynych_35b
+from transplants.run_gorynych_35b import format_chat, generate
+from transplants.train_gorynych_35b_v4 import eval_state_tracking
 
 
 def _score_continuation(model: Gorynych35B, ctx_ids: list[int], cont_ids: list[int]) -> float:

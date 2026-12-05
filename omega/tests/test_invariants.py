@@ -11,8 +11,6 @@ from mlx.utils import tree_flatten
 
 from hydra_omega import (
     FineGrainedSparseMoE,
-    Gorynych35B,
-    Gorynych35BConfig,
     HydraOmega,
     MuonAdamW,
     OmegaConfig,
@@ -22,6 +20,7 @@ from hydra_omega import (
     fwht,
 )
 from hydra_omega.bsa_kernels import dequantize_int8_per_token
+from transplants import Gorynych35B, Gorynych35BConfig
 
 
 def test_fwht_isometry():

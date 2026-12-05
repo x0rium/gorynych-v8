@@ -15,8 +15,13 @@ from __future__ import annotations
 
 import argparse
 import math
+import sys
 import time
 from pathlib import Path
+
+OMEGA_DIR = Path(__file__).resolve().parents[1]
+if str(OMEGA_DIR) not in sys.path:
+    sys.path.insert(0, str(OMEGA_DIR))
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -25,8 +30,8 @@ import numpy as np
 from mlx.utils import tree_flatten
 from tokenizers import Tokenizer
 
-from hydra_omega.gorynych_qwen4 import Gorynych35B, load_gorynych_35b
-from run_gorynych_35b import format_chat, generate
+from transplants.gorynych_qwen4 import Gorynych35B, load_gorynych_35b
+from transplants.run_gorynych_35b import format_chat, generate
 
 
 def load_bilingual_tokens(donor_dir: Path, tok: Tokenizer, n_ru: int = 80_000, n_en: int = 40_000, n_code: int = 40_000) -> list[np.ndarray]:
@@ -74,7 +79,7 @@ def load_bilingual_tokens(donor_dir: Path, tok: Tokenizer, n_ru: int = 80_000, n
 
 
 def main() -> None:
-    ROOT_DIR = Path(__file__).resolve().parents[1]
+    ROOT_DIR = Path(__file__).resolve().parents[2]
     p = argparse.ArgumentParser(description="Train EAGLE/MTP-2 heads for Горыныч 35B-A3B")
     p.add_argument("--donor", type=Path, default=ROOT_DIR / "data/donors/qwen4_35b_4bit")
     p.add_argument("--out", type=Path, default=ROOT_DIR / "data/donors/qwen4_35b_4bit/gorynych_35b_mtp2.safetensors")

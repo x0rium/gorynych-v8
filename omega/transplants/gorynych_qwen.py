@@ -20,22 +20,22 @@ from pathlib import Path
 import mlx.core as mx
 import mlx.nn as nn
 
-from .bsa_kernels import (
+from hydra_omega.bsa_kernels import (
     PagedINT8BSACache,
     bsa_int8_flash_decode_fast,
     bsa_mean_score_fast,
     dequantize_int8_per_token,
 )
-from .fwht import Butterfly2PadeMoE
-from .kernels import (
+from hydra_omega.fwht import Butterfly2PadeMoE
+from hydra_omega.kernels import (
     can_use_step_delta,
     can_use_wy_scan,
     invert_unit_lower_tri_fast,
     single_step_delta_fast,
     wy_chunk_scan_fast,
 )
-from .memory import LayerCache, SWACache, _get_chunk_tables
-from .ple import PLECache, PatternLookupEmbedding
+from hydra_omega.memory import LayerCache, SWACache, _get_chunk_tables
+from hydra_omega.ple import PLECache, PatternLookupEmbedding
 
 
 @dataclass

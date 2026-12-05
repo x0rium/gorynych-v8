@@ -15,13 +15,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import time
 from pathlib import Path
+
+OMEGA_DIR = Path(__file__).resolve().parents[1]
+if str(OMEGA_DIR) not in sys.path:
+    sys.path.insert(0, str(OMEGA_DIR))
 
 import mlx.core as mx
 from tokenizers import Tokenizer
 
-from hydra_omega.gorynych_qwen import (
+from transplants.gorynych_qwen import (
     GorynychQwen,
     load_qwen35_into_gorynych,
     save_gorynych_checkpoint,
@@ -201,7 +206,7 @@ def run_russian_niah(
 
 
 def main() -> None:
-    ROOT_DIR = Path(__file__).resolve().parents[1]
+    ROOT_DIR = Path(__file__).resolve().parents[2]
     p = argparse.ArgumentParser(description="Surgical Qwen3.5 -> Gorynych v2 Transplant & Benchmark")
     p.add_argument("--donor", type=Path, default=ROOT_DIR / "data/donors/qwen35_08b")
     p.add_argument("--bsa-top-blocks", type=int, default=32)
