@@ -46,6 +46,7 @@ class OmegaConfig:
     mhc_streams: int = 1                 # DeepSeek-V4 Manifold-Constrained Hyper-Connections (1=standard, 4=Sinkhorn Birkhoff!)
     value_residual: bool = False         # Showdown 30: ResFormer / Modded-NanoGPT cross-layer Value-Residual (v_l = (1-lam)*v_l + lam*v_0)
     x0_residual: bool = False            # Showdown 30: Modded-NanoGPT learnable per-layer x_0 embedding anchor residual
+    canon_conv: bool = False             # Showdown 31: Allen-Zhu (2025) Canon-A/C residual causal depthwise Conv1D (k=4) before BSA & FFN/MoE!
     beta_bias: float = -0.5       # Initial write/reflection gate bias (-0.5 v3-v6; -1.2 v7 sparser writes)
     gla_pade: bool = True         # Learnable Padé(3,2) key/query kernel
     signed_keys: bool = False     # v6+: Full signed S^{DK-1} orthogonal Padé keys
@@ -121,6 +122,36 @@ class OmegaConfig:
         cfg.mhc_streams = 4
         cfg.value_residual = True
         cfg.x0_residual = True
+        cfg.n_mtp_heads = n_mtp_heads
+        return cfg
+
+    @classmethod
+    def gorynych_v7_45m(cls, vocab_size: int = 50257, n_mtp_heads: int = 0) -> "OmegaConfig":
+        """~45.12M active (+33.7M PLE) Showdown 31 Flagship «Горыныч v7»:
+        4x DeltaNet DK=128 + 1x Cayley SO(d) K12b + 1x Titans-MLP K13 + 2x Pre-RoPE BSA
+        + 4-stream Sinkhorn mHC K14 + ResFormer Value-Residual + x0_residual + Allen-Zhu Canon-AC (+ optional MTP-2)!
+        Hits Val@1K=69.04 (-10.08 vs DeepSeek-V4-Mini), Val@8K=61.32 (4.89x!), HS=34.5%, LAMBADA=1114.2, 390.5 tok/s SpecDecode!
+        """
+        cfg = cls.gorynych_v65_45m(vocab_size=vocab_size, n_mtp_heads=n_mtp_heads)
+        cfg.canon_conv = True
+        return cfg
+
+    @classmethod
+    def gorynych_v7_125m(cls, vocab_size: int = 50257, n_mtp_heads: int = 0) -> "OmegaConfig":
+        """~135M active (+33.7M PLE) 12-layer D=1024 «Горыныч v7» scale preset:
+        6x DeltaNet + 2x Cayley SO(d) [L1,L9] + 1x Titans-MLP [L5] + 3x Pre-RoPE BSA [L3,L7,L11]
+        + 4-stream Sinkhorn mHC K14 + ResFormer VRes + x0_residual + Allen-Zhu Canon-AC!
+        """
+        cfg = cls.gorynych_125m(vocab_size=vocab_size)
+        cfg.givens_layers = (1, 9)
+        cfg.titans_layers = (5,)
+        cfg.titans_hidden_mult = 1.0
+        cfg.titans_chunk_size = 16
+        cfg.titans_momentum = True
+        cfg.mhc_streams = 4
+        cfg.value_residual = True
+        cfg.x0_residual = True
+        cfg.canon_conv = True
         cfg.n_mtp_heads = n_mtp_heads
         return cfg
 

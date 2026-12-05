@@ -30,6 +30,8 @@ class LayerCache:
     S: mx.array      # [B, H, DK, DV] Householder Padé-Delta associative memory matrix
     pos: int = 0     # streaming step counter
     step_history: list | None = None  # optional per-step caches for zero-recompute MTP rollback!
+    canon_a: mx.array | None = None   # optional Canon-A causal conv ring [B, 3, D]
+    canon_c: mx.array | None = None   # optional Canon-C causal conv ring [B, 3, D]
 
 
 @dataclass
@@ -40,6 +42,8 @@ class SWACache:
     pos: int = 0                       # total tokens seen so far (for exact RoPE offset)
     k_sum: mx.array | None = None      # [B, H_kv, N_blk, HD] L2-resident Pre-RoPE 1/B block-summary index (BSA)
     k_sem_tail: mx.array | None = None # [B, H_kv, <B_blk, HD] partial block buffer for incremental Pre-RoPE k_sum
+    canon_a: mx.array | None = None    # optional Canon-A causal conv ring [B, 3, D]
+    canon_c: mx.array | None = None    # optional Canon-C causal conv ring [B, 3, D]
 
 
 class SlidingWindowAttention(nn.Module):

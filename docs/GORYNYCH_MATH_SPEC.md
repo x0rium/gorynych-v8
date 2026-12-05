@@ -414,3 +414,21 @@ $$f_W(k) = W_2\,\text{SiLU}(W_1 k), \qquad W_1 \in \mathbb{R}^{m \times d},\ W_2
 
 **Итоговый канон «Горыныч v6.5» (`GorynychConfig.gorynych_v65_45m`, 30 Showdowns, 37/37 GPU-инвариантов):**
 `DeltaNet (DK=128)` + `Cayley Givens SO(d)` (`#12b`) + `Titans-MLP + Surprise Momentum` (`#13`) + `Pre-RoPE NoPE Flash-BSA` (`#8–9`) + `Layer-2 Engram/PLE` + `4-stream Sinkhorn–Knopp mHC` (`#14`) + **`ResFormer Value-Residual` + `x0_residual`** + `Butterfly-2 / Sparse Padé-SwiGLU MoE` (`#11`) + `EAGLE-3 / MTP-2` + стандартный `MuonAdamW`.
+
+---
+
+## 13. Showdown 31 — **«Горыныч v7»**: `Allen-Zhu Canon-AC` (`69.04 @ 1K`, `HS 34.5%`, `LAMBADA 1114.2`) & Закон масштабирования `Sparse Padé-MoE`
+
+Реализовали `CausalCanonConv1D` (`k=4`, `+0.02M` параметров, `0` лишних GEMM, точный `O(1)` ring-кэш) перед `BSA` (`Canon-A`) и перед `FFN/MoE` каждого слоя (`Canon-C`) в [model.py](../omega/hydra_omega/model.py), а также проверили `FineGrainedSparseMoE (90M-A45M)` с `Bucketed NAX GEMM` и `3D Batched Muon` (**38/38 GPU-инвариантов PASSED**, `Causality=0.00e+00`, `WY==Decode=7.92e-06`, `SpecDecode exact=True`):
+
+| Архитектура (`seed=2026`, `16.4M` FineWeb-Edu) | Active | Train / Decode | **`Val@1K`** | **`Val@2K`** | **`Val@4K`** | **`Val@8K` (`8×`)** | **`HellaSwag`** | **`LAMBADA` (`ppl`)** |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| `DeepSeek-V4-Mini` (`MLA + mHC + Engram`) | `48.95M` | `38.1k` / `118.4` | `79.12` | `88.81` | `154.31` | `300.04` (коллапс) | `31.0%` | `3.5%` (`2194.9`) |
+| `Горыныч v6.5` (`+VRes + x0`, Showdown 30A) | `45.10M` | `35.7k` / `264.3` | `71.52` | `75.37` | `70.88` | `62.87` | `31.5%` | `6.5%` (`1147.1`) |
+| **31A: `Горыныч v7-Canon` (`+Canon-AC`, без MTP!)** 🏆🏆 | **`45.12M`** | **`31.9k`** / `272` | 🏆 **`69.04`** (**`-10.08`!**) | `73.98` | 🏆 **`68.89`** | 🏆 **`61.32`** (**`4.89×`!**) | 🏆 **`34.5%`!** | 🏆 **`6.5%` (`1114.2`!)** |
+| **31B: `Горыныч v7 Sparse Padé-MoE` (`90M-A45M`)** | `45.84M` (`89.9M`) | `27.9k` / `202.7` | `75.37` | `80.54` | `75.54` | `66.44` | `29.5%` | `5.0%` (`1506.6`) |
+| **31C: `Горыныч v7 + MTP-2` (`SpecDecode 390.5!`)** 🏆 | **`45.12M`** (`+3.15M`) | `25.4k` / 🏆 **`390.5*`** | 🏆 **`69.06`** | 🏆 **`72.77`** | `69.26` | 🏆 **`61.32`** (**`4.89×`!**) | `32.5%` | `5.0%` (`1196.5`) |
+
+- **Прорыв `Canon-AC` (`31A`, `+0.02M` параметров):** снизил `Val@1K` ещё на **`-2.48 ppl`** (`71.52 → 69.04`, **`-10.08 ppl` от `DeepSeek-V4-Mini`** при `-8%` параметров — побил финальный `DeepSeek-V4-Mini` уже на шаге `1500` за `396s` против `430s`!), поставил абсолютные рекорды проекта на **`4K` (`68.89`)**, **`8K` (`61.32` = `4.89×` лучше `DeepSeek-V4-Mini`)**, **`HellaSwag` (`34.5%` — выше `GPT-2 124M 31.1%` и нашего `128M` `34.4%`!)** и **`LAMBADA` (`1114.2`, в `1.97×` ниже `DeepSeek-V4-Mini`)** — причём полностью забрал весь прирост `MTP-2` по `Val@1K` (`69.04` vs `69.06`) на **`+26%` быстрее**!
+- **Роль `MTP-2` поверх `v7` (`31C`):** ставит рекорд `2K` (`72.77`), поднимает `ARC-E` до `37.5%`, и даёт **побитово-точный `Speculative Decoding` `390.5 tok/s` (`274.7 → 390.5`, `1.42×`, `K=2, acc=2.69/3.0`, `exact=True` — в `3.30×` быстрее `DeepSeek-V4-Mini 118.4 tok/s`!)**.
+- **Закон масштабирования `Sparse Padé-SwiGLU MoE` (`31B`, `89.9M-A45M`):** поднял `ARC-E 38.5%`, `ARC-C 23.5%`, `PIQA 53.0%` (и побил `DeepSeek-V4-Mini` `75.37` vs `79.12`), но при `16.4M` токенов (`~2M` токенов на эксперта) недоучился против плотного `SharedDenseFFN + Butterfly-2 Padé MoE` (`31A`). Правило: `< 200M` токенов → `Butterfly-2 Padé MoE + SharedDenseFFN` (`gorynych_v7_45m / gorynych_v7_125m`); `>= 2B+` токенов → включать `sparse_moe=True`.

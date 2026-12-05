@@ -57,7 +57,7 @@ def _no_weight_decay(path: str, param: mx.array) -> bool:
     no_wd_keys = (
         "bias", "ln1", "ln2", "ln_f", "q_norm", "k_norm", "o_norm", "h_norm", "kv_norm", "mhc1.norm", "mhc2.norm",
         "alpha_pre", "alpha_post", "alpha_res", "b_pre", "b_post", "b_res", "ple.table",
-        "pade", "gla_pade_c", "conv_w", "q_conv", "k_conv", "v_conv",
+        "pade", "gla_pade_c", "conv_w", "q_conv", "k_conv", "v_conv", "canon_a", "canon_c",
         "s1", "s2", "s3", "s4", "s5", "decay_logits", "imp_res_logits", "loop_gates",
     )
     return any(k in path for k in no_wd_keys)

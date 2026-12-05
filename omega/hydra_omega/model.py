@@ -15,6 +15,31 @@ from .sparse_moe import FineGrainedSparseMoE
 from .titans_memory import TitansCache, TitansMLPMemory
 
 
+class CausalCanonConv1D(nn.Module):
+    """Allen-Zhu (2025) Canon-A/C residual causal depthwise Conv1D (k=4, <0.02M params, exact O(1) ring cache)."""
+
+    def __init__(self, d_model: int, kernel_size: int = 4):
+        super().__init__()
+        self.d_model = d_model
+        self.k = kernel_size
+        self.w = mx.random.uniform(-0.05, 0.05, shape=(kernel_size, d_model))
+
+    def __call__(self, x: mx.array, ring: mx.array | None = None) -> tuple[mx.array, mx.array | None]:
+        B, T, D = x.shape
+        k = self.k
+        w = self.w.astype(x.dtype)
+        if ring is None:
+            hist = mx.pad(x, [(0, 0), (k - 1, 0), (0, 0)])
+            new_ring = None
+        else:
+            hist = mx.concatenate([ring.astype(x.dtype), x], axis=1)
+            new_ring = hist[:, -(k - 1) :, :]
+        delta = hist[:, k - 1 : k - 1 + T, :] * w[0]
+        for j in range(1, k):
+            delta = delta + hist[:, k - 1 - j : k - 1 - j + T, :] * w[j]
+        return x + delta, new_ring
+
+
 class SharedDenseFFN(nn.Module):
     """Compact dense FFN anchor (SiLU or v7 param-matched SwiGLU, 2D weights optimized by Muon)."""
 
@@ -68,6 +93,8 @@ class HydraOmegaBlock(nn.Module):
         self.use_swa = use_swa
         has_v_res = cfg.value_residual and (layer_idx > 0)
         self.x0_scale = mx.zeros((1,), dtype=mx.float32) if (cfg.x0_residual and layer_idx > 0) else None
+        self.canon_a = CausalCanonConv1D(cfg.d_model, 4) if (cfg.canon_conv and use_swa) else None
+        self.canon_c = CausalCanonConv1D(cfg.d_model, 4) if cfg.canon_conv else None
         self.ln1 = nn.RMSNorm(cfg.d_model, eps=1e-5)
         if use_swa:
             self.memory = SlidingWindowAttention(
@@ -191,9 +218,15 @@ class HydraOmegaBlock(nn.Module):
     ):
         if x0 is not None and self.x0_scale is not None:
             x = x + self.x0_scale.astype(x.dtype) * x0
+        ca_in = getattr(cache, "canon_a", None) if cache is not None else None
+        cc_in = getattr(cache, "canon_c", None) if cache is not None else None
+        ca_out = None
+        cc_out = None
         if self.use_mhc:
             x_in1, g1 = self.mhc1.read(x)
             xn1 = self.ln1(x_in1)
+            if self.canon_a is not None:
+                xn1, ca_out = self.canon_a(xn1, ca_in)
             mem_res = self.memory(xn1, cache, loop_idx=loop_idx, v0=v0, return_v=return_v)
             if return_v:
                 gla_out, conv_delta, new_cache, v_raw = mem_res
@@ -203,15 +236,22 @@ class HydraOmegaBlock(nn.Module):
 
             x_in2, g2 = self.mhc2.read(mid)
             xm = self.ln2(x_in2)
+            if self.canon_c is not None:
+                xm, cc_out = self.canon_c(xm, cc_in)
             ffn_delta = self.moe(xm, loop_idx=loop_idx)
             if self.butterfly is not None:
                 ffn_delta = ffn_delta + self.butterfly(xm, loop_idx=loop_idx)
             if self.shared_ffn is not None:
                 ffn_delta = ffn_delta + self.shared_ffn(xm)
             out = self.mhc2.write(mid, ffn_delta, g2)
+            if new_cache is not None:
+                new_cache.canon_a = ca_out
+                new_cache.canon_c = cc_out
             return (out, new_cache, v_raw) if return_v else (out, new_cache)
 
         xn1 = self.ln1(x)
+        if self.canon_a is not None:
+            xn1, ca_out = self.canon_a(xn1, ca_in)
         mem_res = self.memory(xn1, cache, loop_idx=loop_idx, v0=v0, return_v=return_v)
         if return_v:
             gla_out, conv_delta, new_cache, v_raw = mem_res
@@ -220,6 +260,8 @@ class HydraOmegaBlock(nn.Module):
         mid = x + conv_delta + gla_out
 
         xm = self.ln2(mid)
+        if self.canon_c is not None:
+            xm, cc_out = self.canon_c(xm, cc_in)
         out = mid + self.moe(xm, loop_idx=loop_idx)
         if self.butterfly is not None:
             out = out + self.butterfly(xm, loop_idx=loop_idx)
@@ -229,6 +271,9 @@ class HydraOmegaBlock(nn.Module):
         if self.implicit_pade_res:
             cd = 0.25 * mx.sigmoid(self.imp_res_logits)
             out = out / (1.0 + cd * mx.sqrt(out * out + 1e-4))
+        if new_cache is not None:
+            new_cache.canon_a = ca_out
+            new_cache.canon_c = cc_out
         return (out, new_cache, v_raw) if return_v else (out, new_cache)
 
 
@@ -303,14 +348,22 @@ class HydraOmega(nn.Module):
         if dtype is None:
             dtype = self.tok_emb.weight.dtype
         K = self.cfg.n_loops if n_loops is None else n_loops
+        def _init_layer_c(layer: HydraOmegaBlock):
+            c = layer.memory.init_cache(batch_size, dtype=dtype)
+            if layer.canon_a is not None:
+                c.canon_a = mx.zeros((batch_size, layer.canon_a.k - 1, self.cfg.d_model), dtype=dtype)
+            if layer.canon_c is not None:
+                c.canon_c = mx.zeros((batch_size, layer.canon_c.k - 1, self.cfg.d_model), dtype=dtype)
+            return c
+
         caches: list[LayerCache] = []
         for layer in self._prelude_layers():
-            caches.append(layer.memory.init_cache(batch_size, dtype=dtype))
+            caches.append(_init_layer_c(layer))
         for _ in range(K):
             for layer in self._core_layers():
-                caches.append(layer.memory.init_cache(batch_size, dtype=dtype))
+                caches.append(_init_layer_c(layer))
         for layer in self._coda_layers():
-            caches.append(layer.memory.init_cache(batch_size, dtype=dtype))
+            caches.append(_init_layer_c(layer))
         if self.ple is not None:
             caches.append(self.ple.init_cache(batch_size))
         return caches
@@ -591,6 +644,9 @@ class HydraOmega(nn.Module):
                 rolled = []
                 can_zero_rollback = True
                 for c_old, c_new in zip(cache_snap, cache_after_all):
+                    if getattr(c_new, "canon_a", None) is not None or getattr(c_new, "canon_c", None) is not None:
+                        can_zero_rollback = False
+                        break
                     if isinstance(c_new, LayerCache):
                         if c_new.step_history is not None:
                             rolled.append(c_new.step_history[n_match])
@@ -724,6 +780,8 @@ class HydraOmega(nn.Module):
             if self.use_mhc:
                 x_in1, g1 = blk.mhc1.read(x)
                 xn1 = blk.ln1(x_in1)
+                if blk.canon_a is not None:
+                    xn1, _ = blk.canon_a(xn1)
                 mr = blk.memory(xn1, v0=v0, return_v=ret_v)
                 if ret_v:
                     gla_out, conv_delta, _, v0 = mr
@@ -732,8 +790,12 @@ class HydraOmega(nn.Module):
                 mid = blk.mhc1.write(x, conv_delta + gla_out, g1)
                 x_in2, g2 = blk.mhc2.read(mid)
                 xm = blk.ln2(x_in2)
+                if blk.canon_c is not None:
+                    xm, _ = blk.canon_c(xm)
             else:
                 xn1 = blk.ln1(x)
+                if blk.canon_a is not None:
+                    xn1, _ = blk.canon_a(xn1)
                 mr = blk.memory(xn1, v0=v0, return_v=ret_v)
                 if ret_v:
                     gla_out, conv_delta, _, v0 = mr
@@ -741,6 +803,8 @@ class HydraOmega(nn.Module):
                     gla_out, conv_delta, _ = mr
                 mid = x + conv_delta + gla_out
                 xm = blk.ln2(mid)
+                if blk.canon_c is not None:
+                    xm, _ = blk.canon_c(xm)
             scores = blk.moe.router(xm).astype(mx.float32)
             sel = scores + blk.moe.routing_bias
             top_idx = mx.argpartition(-sel, kth=K - 1, axis=-1)[..., :K]

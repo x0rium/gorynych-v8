@@ -50,6 +50,8 @@ class TitansCache:
     eta_buf: mx.array   # [B, H, <=C] current unfinished chunk learning rates (FP32)
     la_buf: mx.array    # [B, H, <=C] current unfinished chunk log-decays (FP32)
     pos: int = 0
+    canon_a: mx.array | None = None
+    canon_c: mx.array | None = None
 
 
 def _softsign(x: mx.array) -> mx.array:

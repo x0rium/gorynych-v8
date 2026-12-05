@@ -333,6 +333,9 @@ def main():
     # Showdown 30: ResFormer Value-Residual + Modded-NanoGPT x0_residual + 4-Stream mHC + Joint MTP-2 SpecDecode!
     test_vres_x0_mtp_mhc()
 
+    # Showdown 31: Gorynych v7 (Canon-AC Causal Conv + Fine-Grained Sparse Padé-SwiGLU MoE + mHC + VRes + x0 + MTP-2)!
+    test_v7_canon_sparse_moe()
+
     print("\nALL MATHEMATICAL INVARIANTS PASSED!")
 
 
@@ -1212,6 +1215,48 @@ def test_vres_x0_mtp_mhc():
     print(
         f"[TEST] Showdown 30 VRes+x0+mHC+MTP2 | VResG={vr_nz}/3 x0G={x0_nz}/3 | Loss {float(l0.item()):.3f}->{float(l1.item()):.3f} "
         f"| SpecDecode exact=True (acc={res['mean_accept']:.2f}) OK"
+    )
+
+
+def test_v7_canon_sparse_moe():
+    mx.random.seed(3131)
+    cfg = OmegaConfig(
+        vocab_size=256, d_model=256, n_layers=4, n_heads=4, key_expand=1,
+        givens_layers=(1,), titans_layers=(2,), titans_hidden_mult=1.0, titans_chunk_size=16, titans_momentum=True,
+        mhc_streams=4, value_residual=True, x0_residual=True, canon_conv=True, n_mtp_heads=2,
+        swa_every=4, swa_window=16, swa_kv_heads=2, qk_norm=True, rope_base=1_000_000.0,
+        bsa_block_size=8, bsa_top_blocks=2, ple_layer=2, ple_table_size=4096, ple_dim=64,
+        n_experts=8, top_k=2, sparse_moe=True, sparse_pade_glu=True,
+        sparse_expert_dim=64, sparse_shared_dim=64, moe_balance=True,
+        gated_decay=True, signed_keys=True, tie_embeddings=True,
+    )
+    # 1. Strict Causality, WY==Decode (exercises Bucketed NAX GEMM vs gather_mm + Canon-AC ring!), Chunk==Full!
+    test_causality_and_prefill_decode_equivalence(cfg, "Showdown 31 v7 Canon+SpMoE", seq_len=64)
+
+    # 2. Verify non-zero grads into canon_a, canon_c, sparse_moe (3D Batched Muon), VRes, x0 + Bit-Exact MTP-2 SpecDecode!
+    m = HydraOmega(cfg); mx.eval(m.parameters())
+    opt = MuonAdamW(m, lr=3e-3)
+    seq = mx.random.randint(0, 256, shape=(2, 64 + 1 + 2), dtype=mx.int32)
+    lg_fn = nn.value_and_grad(m, lambda mod, s: mod.loss_with_mtp(s, mtp_lambda=0.3))
+    l0, g0 = lg_fn(m, seq); mx.eval(l0, g0)
+    fg = dict(tree_flatten(g0))
+    ca_nz = sum(1 for k, g in fg.items() if "canon_a" in k and float(mx.max(mx.abs(g)).item()) > 0.0)
+    cc_nz = sum(1 for k, g in fg.items() if "canon_c" in k and float(mx.max(mx.abs(g)).item()) > 0.0)
+    sp_nz = sum(1 for k, g in fg.items() if "moe.w_gu" in k and float(mx.max(mx.abs(g)).item()) > 0.0)
+    assert ca_nz == 1 and cc_nz == 4 and sp_nz == 4, f"Zero grad in v7: ca={ca_nz}/1, cc={cc_nz}/4, sp={sp_nz}/4"
+    opt.update(m, g0)
+    for _ in range(4):
+        l1, g1 = lg_fn(m, seq)
+        opt.update(m, g1)
+    m.update_moe_biases(seq[:1, :64], gamma=0.02)
+    mx.eval(l1, m.parameters())
+    assert float(l1.item()) < float(l0.item())
+    prompt = [int(v) for v in seq[0, :35].tolist()]
+    res = m.benchmark_speculative_decode(prompt, n_tokens=20)
+    assert res["exact_match"], f"Showdown 31 v7 Canon+SpMoE+MTP2 SpecDecode mismatch: {res}"
+    print(
+        f"[TEST] Showdown 31 v7 Canon+SpMoE   | CanonG(A={ca_nz}/1,C={cc_nz}/4) SpMoEG={sp_nz}/4 "
+        f"| Loss {float(l0.item()):.3f}->{float(l1.item()):.3f} | SpecDecode exact=True OK"
     )
 
 

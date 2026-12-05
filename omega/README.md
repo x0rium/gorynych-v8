@@ -38,7 +38,7 @@ omega/
 │   ├── ttt.py             # TTT-Padé online adaptation (6.8 KB - 0.39M params) + snapshot/rollback
 │   └── llama_baseline.py  # Clean Llama-3 (RoPE + SwiGLU) MLX reference baseline
 ├── tests/
-│   └── test_invariants.py # 37 GPU invariants (FWHT, v3-v7, BSA, Padé-MoE, DP-2, Cayley SO(d), Titans K13, mHC K14, Stiefel, Byte H-Net EMA, VRes+x0+MTP-2, DeepSeek-V4-Mini)
+│   └── test_invariants.py # 38 GPU invariants (FWHT, v3-v7, BSA, Padé-MoE, DP-2, Cayley SO(d), Titans K13, mHC K14, Stiefel, Byte H-Net EMA, VRes+x0, Canon-AC, DeepSeek-V4-Mini)
 ├── benchmarks/            # Reproducible Showdowns 1-20 (bench_1m_niah, bench_sparse_pade_moe, bench_deltaproduct_mtp, scale, decode, etc.)
 ├── run_gorynych_35b.py        # CLI for «Горыныч 35B-A3B v4»: --v4 --chat (/ttt & /rollback), 32K..1M RU Wiki NIAH, EAGLE-3/MTP-2
 ├── serve_gorynych_35b.py      # Thin OpenAI-compatible FastAPI server (/v1/chat/completions SSE + /v1/ttt + /v1/ttt/rollback)
@@ -423,4 +423,19 @@ Ablated on exact same `16.4M` FineWeb-Edu (`T=1024`, `2000` steps, `seed=2026`, 
 - `VRes + x0` (+51 floats, `0` extra GEMMs) lifts `L5 Titans` (`λ=0.586`) and `L3/L7 BSA` (`λ=0.523/0.451`), cutting `-1.16 ppl @ 1K`, `-2.32 ppl @ 8K`, and `-268 ppl` on `LAMBADA` (`1147.1`).
 - Stacking **Joint `MTP-2`** shatters the **sub-70 `Val@1K` barrier (`69.64`)**, surpasses `DeepSeek-V4-Mini` (`79.12`) with **`25%` less data** (`78.12` @ step 1500), hits all-time **`8K = 61.76` (`4.86×` vs `DeepSeek-V4-Mini`)** and **`NIAH 8K = +1.543`**, plus **`1.48×` 100% bit-exact Speculative Decoding (`acc=1.95, exact=True`)**.
 
-All **37/37 GPU invariants** pass.
+### Showdown 31: **«Горыныч v7» — `Allen-Zhu Canon-AC` (`69.04 @ 1K`, `HS 34.5%`, `LAMBADA 1114.2`, `390.5 tok/s` SpecDecode) & `Sparse Padé-MoE` Scaling** ([`model.py`](hydra_omega/model.py), [`config.py`](hydra_omega/config.py))
+
+Ablated on exact same `16.4M` FineWeb-Edu (`T=1024`, `2000` steps, `seed=2026`, `MuonAdamW`):
+
+| 2026 Frontier Model | Active | Train / Decode | `Val@1K` | `Val@2K` | `Val@4K` | **`Val@8K` (`8×`)** | **`HellaSwag`** | **`LAMBADA` (`ppl`)** |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| `DeepSeek-V4-Mini` (`MLA+mHC+Engram`) | `48.95M` | `38.1k` / `118.4` | `79.12` | `88.81` | `154.31` | `300.04` | `31.0%` | `3.5%` (`2194.9`) |
+| `Горыныч v6.5` (`+VRes+x0`, 30A) | `45.10M` | `35.7k` / `264.3` | `71.52` | `75.37` | `70.88` | `62.87` | `31.5%` | `6.5%` (`1147.1`) |
+| **31A: `Горыныч v7-Canon` (`+Canon-AC`, no MTP)** 🏆🏆 | **`45.12M`** | **`31.9k`** / `272` | 🏆 **`69.04`** (**`-10.08`!**) | `73.98` | 🏆 **`68.89`** | 🏆 **`61.32`** (**`4.89×`!**) | 🏆 **`34.5%`!** | 🏆 **`6.5%` (`1114.2`!)** |
+| **31B: `Горыныч v7 Sparse Padé-MoE` (`90M-A45M`)** | `45.84M` (`89.9M`) | `27.9k` / `202.7` | `75.37` | `80.54` | `75.54` | `66.44` | `29.5%` | `5.0%` (`1506.6`) |
+| **31C: `Горыныч v7 + MTP-2` (`SpecDecode 390.5!`)** 🏆 | **`45.12M`** (`+3.15M`) | `25.4k` / 🏆 **`390.5*`** | 🏆 **`69.06`** | 🏆 **`72.77`** | `69.26` | 🏆 **`61.32`** (**`4.89×`!**) | `32.5%` | `5.0%` (`1196.5`) |
+
+- **`Canon-AC` (`31A`, `+0.02M` params)** drops `-2.48 ppl` WITHOUT MTP (`69.04 @ 1K`, `68.89 @ 4K`, `61.32 @ 8K`), sets all-time **`HellaSwag 34.5%`** (above `GPT-2 124M 31.1%` & `128M 34.4%`) and **`LAMBADA 1114.2`**, and passes `DeepSeek-V4-Mini` (`79.12`) already at step 1500 (`77.38` in `396s` vs `430s`).
+- **`31C (+MTP-2)`** adds **`390.5 tok/s` (`1.42×`, `K=2, acc=2.69/3`, `exact=True` — `3.30×` faster decode than `DeepSeek-V4-Mini`!)** and `Val@2K = 72.77`. `31B` (`90M-A45M` Sparse Padé-MoE, `ARC-E 38.5% / PIQA 53.0%`) confirms dense `SharedDenseFFN + Butterfly-2 Padé MoE` wins below `~200M` tokens.
+
+All **38/38 GPU invariants** pass.

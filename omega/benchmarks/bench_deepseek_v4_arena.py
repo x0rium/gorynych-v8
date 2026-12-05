@@ -37,10 +37,22 @@ def run_lm_model(tag: str, label: str, model, tr: np.ndarray, va: np.ndarray, en
     tot_p = sum(v.size for _, v in tree_flatten(model.parameters()))
     ple_p = sum(v.size for _, v in tree_flatten(model.ple.parameters())) if getattr(model, "ple", None) is not None else 0
     mtp_p = sum(v.size for h in getattr(model, "mtp", []) for _, v in tree_flatten(h.parameters()))
+    # Compute exact per-token active backbone params (for FineGrainedSparseMoE, only top_k/E routed experts are active!)
+    inactive_moe_p = 0
+    for layer in getattr(model, "layers", []):
+        moe = getattr(layer, "moe", None)
+        if moe is not None and hasattr(moe, "w_gu"):
+            routed_tot = moe.w_gu.size + moe.w_down.size
+            inactive_moe_p += int(routed_tot * (moe.n_experts - moe.top_k) / moe.n_experts)
+    bb_tot = tot_p - ple_p - mtp_p
+    bb_act = bb_tot - inactive_moe_p
 
     print(f"\n{'='*94}", flush=True)
     print(f"  {label}", flush=True)
-    print(f"  Active: {(tot_p - ple_p - mtp_p)/1e6:.2f}M | MTP: {mtp_p/1e6:.2f}M | Engram/PLE: {ple_p/1e6:.2f}M | Stiefel={stiefel}", flush=True)
+    print(
+        f"  Active: {bb_act/1e6:.2f}M (Total BB: {bb_tot/1e6:.2f}M) | MTP: {mtp_p/1e6:.2f}M | Engram/PLE: {ple_p/1e6:.2f}M | Stiefel={stiefel}",
+        flush=True,
+    )
     print(f"{'='*94}", flush=True)
 
     opt = MuonAdamW(model, lr=peak_lr, weight_decay=0.01, stiefel_manifold=stiefel)
@@ -144,7 +156,7 @@ def run_lm_model(tag: str, label: str, model, tr: np.ndarray, va: np.ndarray, en
     del model, opt
     mx.clear_cache()
     return dict(
-        tag=tag, label=label, active_m=(tot_p - ple_p - mtp_p) / 1e6, train_ktps=train_ktps, dec_tps=dec_tps,
+        tag=tag, label=label, active_m=bb_act / 1e6, train_ktps=train_ktps, dec_tps=dec_tps,
         v1k=v1k, ppl1k=math.exp(v1k), ppl2k=math.exp(v2k), ppl4k=math.exp(v4k), ppl8k=math.exp(v8k), iq=iq,
     )
 
@@ -231,6 +243,40 @@ def run_part_a(variants: list[str], steps: int = 2000, batch_size: int = 8, seq_
             cfg.n_mtp_heads = 2
             model = Gorynych(cfg)
             lbl = "Showdown 30C Gorynych v6.5 Hybrid + mHC + VRes + x0 + MTP-2 (Full Stack + SpecDecode)"
+        elif v == "gorynych_v7_canon":
+            cfg = GorynychConfig.gorynych_v65_45m(vocab_size=V, n_mtp_heads=0)
+            cfg.canon_conv = True
+            model = Gorynych(cfg)
+            lbl = "Showdown 31A Gorynych v7-Canon (v6.5 Trinity + mHC + VRes + x0 + Allen-Zhu Canon-AC)"
+        elif v == "gorynych_v7_canon_mtp":
+            cfg = GorynychConfig.gorynych_v65_45m(vocab_size=V, n_mtp_heads=2)
+            cfg.canon_conv = True
+            model = Gorynych(cfg)
+            lbl = "Showdown 31C Gorynych v7 Flagship (Trinity + mHC + VRes + x0 + Canon-AC + MTP-2)"
+        elif v == "gorynych_v7_sparse":
+            cfg = GorynychConfig.gorynych_v65_45m(vocab_size=V, n_mtp_heads=0)
+            cfg.canon_conv = True
+            cfg.sparse_moe = True
+            cfg.sparse_pade_glu = True
+            cfg.n_experts = 16
+            cfg.top_k = 2
+            cfg.sparse_expert_dim = 256
+            cfg.sparse_shared_dim = 256
+            cfg.shared_ffn_dim = 0
+            model = Gorynych(cfg)
+            lbl = "Showdown 31B Gorynych v7 Sparse Padé-SwiGLU MoE (90M-A45M + Canon-AC + VRes + x0 + mHC)"
+        elif v == "gorynych_v7_sparse_mtp":
+            cfg = GorynychConfig.gorynych_v65_45m(vocab_size=V, n_mtp_heads=2)
+            cfg.canon_conv = True
+            cfg.sparse_moe = True
+            cfg.sparse_pade_glu = True
+            cfg.n_experts = 16
+            cfg.top_k = 2
+            cfg.sparse_expert_dim = 256
+            cfg.sparse_shared_dim = 256
+            cfg.shared_ffn_dim = 0
+            model = Gorynych(cfg)
+            lbl = "Showdown 31C Gorynych v7 Flagship (90M-A45M Sparse Padé-MoE + Canon-AC + VRes + x0 + mHC + MTP-2)"
         else:
             raise ValueError(f"Unknown variant: {v}")
         results.append(run_lm_model(v, lbl, model, tr, va, enc, steps, batch_size, seq_len, lr, iq_limit, stiefel=stiefel))
