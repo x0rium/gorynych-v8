@@ -1416,3 +1416,169 @@ def single_step_delta_fast(q_hat, k_hat, v, beta, alpha, S):
         output_dtypes=[q_hat.dtype, mx.float32],
     )
     return c_out.reshape(B, H, 1, DV), S_new.reshape(B, H, DK, DV)
+
+
+# ==============================================================================
+# 8. Single-Launch Fused Rank-2 DeltaProduct-2 Decode Metal Kernel (10th Kernel!)
+#    Uses exact algebraic identity k2^T S1 = alpha1*(k2^T S) + b_delta1*(k2^T k1)
+#    -> Performs BOTH Householder reflections in ONE read & ONE write of S (2x less RAM traffic!)
+# ==============================================================================
+_STEP_DELTA2_CACHE: dict[tuple[int, int], object] = {}
+
+
+def _get_step_delta2_kernel(DK: int, DV: int):
+    key = (DK, DV)
+    cached = _STEP_DELTA2_CACHE.get(key)
+    if cached is not None:
+        return cached
+    src = f"""
+        uint bh = threadgroup_position_in_grid.x;
+        uint j = thread_position_in_threadgroup.x; // 0..DV-1
+        uint k_base = bh * {DK}u;
+        uint v_base = bh * {DV}u;
+        uint s_base = bh * {DK * DV}u;
+
+        threadgroup float q_sh[{DK}];
+        threadgroup float k1_sh[{DK}];
+        threadgroup float k2_sh[{DK}];
+        for (uint i = j; i < {DK}u; i += {DV}u) {{
+            q_sh[i]  = float(q_hat[k_base + i]);
+            k1_sh[i] = float(k1_hat[k_base + i]);
+            k2_sh[i] = float(k2_hat[k_base + i]);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float ah  = float(alpha[bh]);
+        float bt1 = float(beta1[bh]);
+        float bt2 = float(beta2[bh]);
+        float v1j = float(v1[v_base + j]);
+        float v2j = float(v2[v_base + j]);
+
+        // Single pass over S column j computes BOTH k1^T S, k2^T S, and k1^T k2!
+        float vp1 = 0.0f;
+        float vp2_base = 0.0f;
+        float k12 = 0.0f;
+        for (uint i = 0u; i < {DK}u; ++i) {{
+            float sij = float(S[s_base + i * {DV}u + j]);
+            float k1i = k1_sh[i];
+            float k2i = k2_sh[i];
+            vp1 += k1i * sij;
+            vp2_base += k2i * sij;
+            k12 += k1i * k2i;
+        }}
+        float b_delta1 = bt1 * (v1j - ah * vp1);
+        float vp2 = ah * vp2_base + b_delta1 * k12;
+        float b_delta2 = bt2 * (v2j - vp2);
+
+        float co = 0.0f;
+        for (uint i = 0u; i < {DK}u; ++i) {{
+            uint idx = s_base + i * {DV}u + j;
+            float s_new = ah * float(S[idx]) + k1_sh[i] * b_delta1 + k2_sh[i] * b_delta2;
+            S_new[idx] = s_new;
+            co += q_sh[i] * s_new;
+        }}
+        c_out[v_base + j] = T(co);
+    """
+    k = mx.fast.metal_kernel(
+        name=f"hydra_step_delta2_{DK}_{DV}",
+        input_names=["q_hat", "k1_hat", "v1", "beta1", "alpha", "k2_hat", "v2", "beta2", "S"],
+        output_names=["c_out", "S_new"],
+        source=src,
+    )
+    _STEP_DELTA2_CACHE[key] = k
+    return k
+
+
+def single_step_delta2_fast(q_hat, k1_hat, v1, beta1, alpha, k2_hat, v2, beta2, S):
+    """Single-launch fused Rank-2 Householder DeltaProduct-2 decode step (same 1x S memory traffic as rank-1!)."""
+    B, H, _, DK = q_hat.shape
+    DV = v1.shape[-1]
+    BH = B * H
+    k = _get_step_delta2_kernel(DK, DV)
+    c_out, S_new = k(
+        inputs=[
+            mx.contiguous(q_hat.reshape(BH, DK)),
+            mx.contiguous(k1_hat.reshape(BH, DK)),
+            mx.contiguous(v1.reshape(BH, DV)),
+            mx.contiguous(beta1.reshape(BH).astype(mx.float32)),
+            mx.contiguous(alpha.reshape(BH).astype(mx.float32)),
+            mx.contiguous(k2_hat.reshape(BH, DK)),
+            mx.contiguous(v2.reshape(BH, DV)),
+            mx.contiguous(beta2.reshape(BH).astype(mx.float32)),
+            mx.contiguous(S.reshape(BH, DK, DV).astype(mx.float32)),
+        ],
+        template=[("T", q_hat.dtype)],
+        grid=(BH * DV, 1, 1),
+        threadgroup=(DV, 1, 1),
+        output_shapes=[(BH, DV), (BH, DK, DV)],
+        output_dtypes=[q_hat.dtype, mx.float32],
+    )
+    return c_out.reshape(B, H, 1, DV), S_new.reshape(B, H, DK, DV)
+
+
+# ==============================================================================
+# 9. Single-Launch Fused Indexed Residual Padé(3,2)-SwiGLU Metal Kernel (11th Kernel!)
+#    Computes (silu(g) + P_{idx}(g)/Q_{idx}(g)) * u in ONE launch with ZERO gather copies!
+# ==============================================================================
+_PADE_SWIGLU_CACHE: dict[tuple[int, int], object] = {}
+
+
+def _get_pade_swiglu_kernel(H: int, G: int):
+    key = (H, G)
+    cached = _PADE_SWIGLU_CACHE.get(key)
+    if cached is not None:
+        return cached
+    hs = H // G
+    src = f"""
+        uint tid = thread_position_in_grid.x;
+        uint row = tid / {H}u;
+        uint col = tid - row * {H}u;
+        uint grp = col / {hs}u;
+        uint e   = uint(idx[row]);
+        uint c_off = (e * {G}u + grp) * 6u;
+
+        float x  = float(g[tid]);
+        float uv = float(u[tid]);
+        float a0 = pade[c_off + 0u];
+        float a1 = pade[c_off + 1u];
+        float a2 = pade[c_off + 2u];
+        float a3 = pade[c_off + 3u];
+        float b1 = pade[c_off + 4u];
+        float b2 = pade[c_off + 5u];
+
+        float silu_x = x / (1.0f + exp(-x));
+        float p = a0 + x * (a1 + x * (a2 + x * a3));
+        float q = 1.0f + abs(b1 * x) + abs(b2) * (x * x);
+        out[tid] = T((silu_x + p / q) * uv);
+    """
+    k = mx.fast.metal_kernel(
+        name=f"hydra_pade_swiglu_idx_{H}_{G}",
+        input_names=["g", "u", "pade", "idx"],
+        output_names=["out"],
+        source=src,
+    )
+    _PADE_SWIGLU_CACHE[key] = k
+    return k
+
+
+def fused_pade_swiglu_indexed_fast(g: mx.array, u: mx.array, pade: mx.array, idx: mx.array) -> mx.array:
+    """Single-launch fused (silu(g) + Padé_{idx}(g)) * u for streaming decode (zero gather buffers!)."""
+    orig_shape = g.shape
+    H = orig_shape[-1]
+    G = pade.shape[-2]
+    rows = g.size // H
+    k = _get_pade_swiglu_kernel(H, G)
+    (out,) = k(
+        inputs=[
+            mx.contiguous(g.reshape(rows, H)),
+            mx.contiguous(u.reshape(rows, H)),
+            mx.contiguous(pade.astype(mx.float32)),
+            mx.contiguous(idx.reshape(rows).astype(mx.uint32)),
+        ],
+        template=[("T", g.dtype)],
+        grid=(rows * H, 1, 1),
+        threadgroup=(min(256, H), 1, 1),
+        output_shapes=[(rows, H)],
+        output_dtypes=[g.dtype],
+    )
+    return out.reshape(orig_shape)

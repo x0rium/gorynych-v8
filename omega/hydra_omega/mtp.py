@@ -44,3 +44,118 @@ class MTPHead(nn.Module):
         z = self.proj(mx.concatenate([self.h_norm(h_prev), self.e_norm(tok_emb_next)], axis=-1))
         out = z + self.w2(nn.silu(self.w1(self.ln(z))))
         return (h_prev + out) if self.residual_h else out
+
+
+class Eagle3DraftModel(nn.Module):
+    """True 1-Layer Attention EAGLE-3 Draft Model (Multi-Layer Fusion + Causal GQA + SwiGLU + O(1) KV Cache).
+
+    Takes fused features from 3 backbone depths (low, mid, top) + next-token embeddings, attends over the
+    entire prompt & draft prefix via a tiny 1-layer GQA (16Q/4KV, HD=128 -> ~1 KB/tok KV!), and predicts
+    arbitrary K=1..5 speculative tokens autoregressively with Training-Time Test (TTT) multi-step unrolling!
+    """
+
+    def __init__(
+        self,
+        d_model: int = 2048,
+        n_heads: int = 16,
+        n_kv_heads: int = 4,
+        hidden_dim: int = 4096,
+        rope_base: float = 1_000_000.0,
+    ):
+        super().__init__()
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.n_kv_heads = n_kv_heads
+        self.head_dim = d_model // n_heads
+        self.scale = self.head_dim ** -0.5
+
+        # 3-depth feature fusion (L_low, L_mid, L_top -> D) with scale-preserving RMSNorms
+        self.norm_low = nn.RMSNorm(d_model, eps=1e-5)
+        self.norm_mid = nn.RMSNorm(d_model, eps=1e-5)
+        self.norm_top = nn.RMSNorm(d_model, eps=1e-5)
+        self.fc_fuse = nn.Linear(3 * d_model, d_model, bias=False)
+
+        # Combine feature stream + next-token embedding -> attention input
+        self.h_norm = nn.RMSNorm(d_model, eps=1e-5)
+        self.e_norm = nn.RMSNorm(d_model, eps=1e-5)
+        self.fc_in = nn.Linear(2 * d_model, d_model, bias=False)
+
+        # 1-layer Causal GQA Attention + QK-Norm + RoPE
+        self.attn_norm = nn.RMSNorm(d_model, eps=1e-5)
+        self.q_proj = nn.Linear(d_model, n_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(d_model, n_kv_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(d_model, n_kv_heads * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(n_heads * self.head_dim, d_model, bias=False)
+        self.q_norm = nn.RMSNorm(self.head_dim, eps=1e-5)
+        self.k_norm = nn.RMSNorm(self.head_dim, eps=1e-5)
+        self.rope = nn.RoPE(self.head_dim, traditional=False, base=rope_base)
+
+        # SwiGLU FFN
+        self.ffn_norm = nn.RMSNorm(d_model, eps=1e-5)
+        self.gate_proj = nn.Linear(d_model, hidden_dim, bias=False)
+        self.up_proj = nn.Linear(d_model, hidden_dim, bias=False)
+        self.down_proj = nn.Linear(hidden_dim, d_model, bias=False)
+
+        # Output norm directly feeding frozen target lm_head (true EAGLE-3: NO stale hp residual!)
+        self.out_norm = nn.RMSNorm(d_model, eps=1e-5)
+        self.out_norm.weight = mx.full((d_model,), 4.0, dtype=mx.float32)
+
+        self.fc_fuse.weight = mx.zeros((d_model, 3 * d_model), dtype=mx.float32)
+
+    def fuse(self, h_low: mx.array, h_mid: mx.array, h_top: mx.array) -> mx.array:
+        dt = self.fc_fuse.weight.dtype
+        cat = mx.concatenate(
+            [self.norm_low(h_low.astype(dt)), self.norm_mid(h_mid.astype(dt)), self.norm_top(h_top.astype(dt))],
+            axis=-1,
+        )
+        return self.norm_top(h_top.astype(dt)) + self.fc_fuse(cat)
+
+    def to_lm_hidden(self, z: mx.array) -> mx.array:
+        """Project draft hidden state to target lm_head geometry."""
+        return self.out_norm(z)
+
+    def step(
+        self,
+        h_prev: mx.array,      # [B, T, D]
+        tok_emb: mx.array,     # [B, T, D]
+        kv_cache: tuple[mx.array, mx.array] | None = None,
+        pos_offset: int | None = None,
+    ) -> tuple[mx.array, tuple[mx.array, mx.array]]:
+        """Run 1-layer causal GQA + SwiGLU draft step; returns (z_next, new_kv_cache)."""
+        B, T, D = h_prev.shape
+        dt = self.fc_in.weight.dtype
+        hp = h_prev.astype(dt)
+        ep = tok_emb.astype(dt)
+
+        x = self.fc_in(mx.concatenate([self.h_norm(hp), self.e_norm(ep)], axis=-1))
+        xn = self.attn_norm(x)
+
+        q = self.q_norm(self.q_proj(xn).reshape(B, T, self.n_heads, self.head_dim)).transpose(0, 2, 1, 3)
+        k = self.k_norm(self.k_proj(xn).reshape(B, T, self.n_kv_heads, self.head_dim)).transpose(0, 2, 1, 3)
+        v = self.v_proj(xn).reshape(B, T, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+
+        l_prev = kv_cache[0].shape[2] if kv_cache is not None else 0
+        off = l_prev if pos_offset is None else pos_offset
+        q = self.rope(q, offset=off)
+        k = self.rope(k, offset=off)
+
+        if kv_cache is not None and l_prev > 0:
+            k_full = mx.concatenate([kv_cache[0].astype(dt), k], axis=2)
+            v_full = mx.concatenate([kv_cache[1].astype(dt), v], axis=2)
+        else:
+            k_full, v_full = k, v
+
+        if T == 1:
+            mask = None
+        elif l_prev == 0:
+            mask = "causal"
+        else:
+            diff = (mx.arange(T)[:, None] + l_prev) - mx.arange(k_full.shape[2])[None, :]
+            mask = mx.where(diff >= 0, mx.array(0.0, dtype=dt), mx.array(-1e9, dtype=dt))
+
+        attn_out = mx.fast.scaled_dot_product_attention(q, k_full, v_full, scale=self.scale, mask=mask)
+        x = x + self.o_proj(attn_out.transpose(0, 2, 1, 3).reshape(B, T, D))
+
+        fn = self.ffn_norm(x)
+        x = x + self.down_proj(nn.silu(self.gate_proj(fn)) * self.up_proj(fn))
+        return x, (k_full, v_full)

@@ -37,12 +37,14 @@ from .fwht import Butterfly2PadeMoE
 from .kernels import (
     can_use_step_delta,
     can_use_wy_scan,
+    fused_pade_swiglu_indexed_fast,
     invert_unit_lower_tri_fast,
+    single_step_delta2_fast,
     single_step_delta_fast,
     wy_chunk_scan_fast,
 )
 from .memory import LayerCache, SWACache, _get_chunk_tables
-from .mtp import MTPHead
+from .mtp import Eagle3DraftModel, MTPHead
 
 # Exact splitmix64 constants matching Qwen4 PLE n-gram hashing
 _MASK64 = (1 << 64) - 1
@@ -139,10 +141,12 @@ class Gorynych35BConfig:
     ttt_butterfly_layers: int = 0
     ttt_n_experts: int = 8
     ttt_top_k: int = 2
-    # Optional stateless EAGLE/MTP-K heads for 100% lossless Speculative Decoding!
+    # Optional stateless EAGLE/MTP-K heads OR true 1-layer Attention EAGLE-3 draft model!
     n_mtp_heads: int = 0
     mtp_hidden_dim: int = 2048
     eagle_fusion: bool = False
+    eagle3_draft: bool = False
+    eagle3_kv_window: int = 2048
     # Architectural Upgrade #1: Per-Expert Residual Padé(3,2)-SwiGLU across all 40x256 experts (0.0000 drift @ step 0!)
     use_pade_glu: bool = False
     pade_groups: int = 4
@@ -371,9 +375,18 @@ class Qwen4SwitchGLU(nn.Module):
         idx_raw = mx.stop_gradient(indices.astype(mx.uint32))
         g = self.gate_proj(x_in, idx_raw)
         u = self.up_proj(x_in, idx_raw)
-        act = _residual_pade_silu(g, self.pade[idx_raw]) if self.use_pade_glu else nn.silu(g)
-        out = self.down_proj(act * u, idx_raw)
+        if self.use_pade_glu:
+            if mx.default_device().type == mx.DeviceType.gpu and not self._no_grad_fused_off():
+                gu = fused_pade_swiglu_indexed_fast(g, u, self.pade, idx_raw)
+            else:
+                gu = _residual_pade_silu(g, self.pade[idx_raw]) * u
+        else:
+            gu = nn.silu(g) * u
+        out = self.down_proj(gu, idx_raw)
         return out.squeeze(-2)
+
+    def _no_grad_fused_off(self) -> bool:
+        return "pade" in self.trainable_parameters()
 
 
 class Qwen4SharedMLP(nn.Module):
@@ -389,8 +402,16 @@ class Qwen4SharedMLP(nn.Module):
 
     def __call__(self, x: mx.array) -> mx.array:
         g = self.gate_proj(x)
-        act = _residual_pade_silu(g, self.pade) if self.use_pade_glu else nn.silu(g)
-        return self.down_proj(act * self.up_proj(x))
+        u = self.up_proj(x)
+        if self.use_pade_glu:
+            if x.shape[0] * x.shape[1] < 32 and mx.default_device().type == mx.DeviceType.gpu and "pade" not in self.trainable_parameters():
+                idx0 = mx.zeros((x.shape[0] * x.shape[1],), dtype=mx.uint32)
+                gu = fused_pade_swiglu_indexed_fast(g, u, self.pade[None, ...], idx0)
+            else:
+                gu = _residual_pade_silu(g, self.pade) * u
+        else:
+            gu = nn.silu(g) * u
+        return self.down_proj(gu)
 
 
 class Qwen4SparseMoE(nn.Module):
@@ -591,36 +612,41 @@ class Gorynych4DeltaNet(nn.Module):
             beta2 = (1.8 * mx.sigmoid(b2_raw) * mx.sigmoid(self.dp2_gate.astype(mx.float32))[None, None, :]).transpose(0, 2, 1)
 
         step_history = None
-        if cache is not None and T <= 4 and can_use_step_delta(self.dk, self.dv):
+        if cache is not None and T <= 6 and can_use_step_delta(self.dk, self.dv):
             if T == 1:
                 alpha_bh = mx.exp(log_alpha[:, :, 0])
-                c_out, S_new = single_step_delta_fast(q_hat, k_hat, v, beta, alpha_bh, cache.S)
                 if self.use_deltaproduct_2:
-                    ones_bh = mx.ones((B, self.hv), dtype=mx.float32)
-                    c_out, S_new = single_step_delta_fast(q_hat, k2_hat, v2, beta2, ones_bh, S_new)
+                    c_out, S_new = single_step_delta2_fast(
+                        q_hat, k_hat, v, beta, alpha_bh, k2_hat, v2, beta2, cache.S
+                    )
+                else:
+                    c_out, S_new = single_step_delta_fast(q_hat, k_hat, v, beta, alpha_bh, cache.S)
             else:
                 S_cur = cache.S
                 outs = []
                 step_history = []
                 km1 = self.k_conv - 1
-                ones_bh = mx.ones((B, self.hv), dtype=mx.float32) if self.use_deltaproduct_2 else None
                 for ti in range(T):
                     alpha_bh = mx.exp(log_alpha[:, :, ti])
-                    co_t, S_cur = single_step_delta_fast(
-                        q_hat[:, :, ti : ti + 1, :],
-                        k_hat[:, :, ti : ti + 1, :],
-                        v[:, :, ti : ti + 1, :],
-                        beta[:, :, ti : ti + 1],
-                        alpha_bh,
-                        S_cur,
-                    )
                     if self.use_deltaproduct_2:
-                        co_t, S_cur = single_step_delta_fast(
+                        co_t, S_cur = single_step_delta2_fast(
                             q_hat[:, :, ti : ti + 1, :],
+                            k_hat[:, :, ti : ti + 1, :],
+                            v[:, :, ti : ti + 1, :],
+                            beta[:, :, ti : ti + 1],
+                            alpha_bh,
                             k2_hat[:, :, ti : ti + 1, :],
                             v2[:, :, ti : ti + 1, :],
                             beta2[:, :, ti : ti + 1],
-                            ones_bh,
+                            S_cur,
+                        )
+                    else:
+                        co_t, S_cur = single_step_delta_fast(
+                            q_hat[:, :, ti : ti + 1, :],
+                            k_hat[:, :, ti : ti + 1, :],
+                            v[:, :, ti : ti + 1, :],
+                            beta[:, :, ti : ti + 1],
+                            alpha_bh,
                             S_cur,
                         )
                     outs.append(co_t)
@@ -916,7 +942,7 @@ class Qwen4PLELayer(nn.Module):
         new_cstate = mx.contiguous(full[:, -n:, :]) if cache is not None else None
         out = gated + nn.silu(self.conv1d(full))
         ple_hist = None
-        if cache is not None and ids.shape[1] > 1 and ids.shape[1] <= 4:
+        if cache is not None and ids.shape[1] > 1 and ids.shape[1] <= 6:
             T = ids.shape[1]
             ng_m1 = self.ple_embedding.ngram_size - 1
             id_hist = mx.concatenate([cache.prev_ids, ids], axis=1)
@@ -1096,6 +1122,15 @@ class Gorynych35B(nn.Module):
             self.eagle_proj = nn.Linear(3 * D, D, bias=False)
             self.eagle_proj.weight = mx.zeros((D, 3 * D), dtype=mx.bfloat16)
 
+        # True 1-Layer Attention EAGLE-3 Draft Model (GQA 16Q/4KV + SwiGLU + O(1) KV cache -> arbitrary K=1..5!)
+        if cfg.eagle3_draft:
+            D = cfg.hidden_size
+            nh = min(16, max(4, D // 128))
+            nkv = max(2, nh // 4)
+            self.eagle3 = Eagle3DraftModel(d_model=D, n_heads=nh, n_kv_heads=nkv, hidden_dim=D * 2)
+        else:
+            self.eagle3 = None
+
     def fuse_eagle_features(self, h_low: mx.array, h_mid: mx.array, h_top: mx.array) -> mx.array:
         if not self.use_eagle_fusion:
             return h_top
@@ -1126,7 +1161,11 @@ class Gorynych35B(nn.Module):
         draft_k: int | None = None,
         eos_ids: set[int] | None = None,
     ) -> tuple[list[int], dict]:
-        """100% EXACT lossless greedy Speculative Decoding on 35B-A3B with O(1) zero-recompute cache rollback!"""
+        """100% EXACT lossless greedy Speculative Decoding (True 1-Layer Attention EAGLE-3 OR stateless MTP-K)!"""
+        if self.eagle3 is not None:
+            return self._eagle3_speculative_generate(
+                prompt_ids, max_new_tokens=max_new_tokens, draft_k=(3 if draft_k is None else draft_k), eos_ids=eos_ids
+            )
         import time as _time
 
         K = len(self.mtp) if draft_k is None else min(draft_k, len(self.mtp))
@@ -1242,6 +1281,136 @@ class Gorynych35B(nn.Module):
             "tps": max(len(emitted) - 1, 0) / max(dec_s, 1e-6),
         }
 
+    def _eagle3_speculative_generate(
+        self,
+        prompt_ids: list[int],
+        max_new_tokens: int = 128,
+        draft_k: int = 3,
+        eos_ids: set[int] | None = None,
+    ) -> tuple[list[int], dict]:
+        """True 1-Layer Attention EAGLE-3 Speculative Decoding (K=1..5) with drift-free O(1) KV rollback!"""
+        import time as _time
+
+        assert self.eagle3 is not None
+        K = max(1, min(draft_k, 5))
+        eos_set = eos_ids or set()
+        win_kv = self.cfg.eagle3_kv_window
+
+        cap = ((len(prompt_ids) + max_new_tokens + 64) // 32 + 1) * 32
+        caches = self.init_cache(1, dtype=mx.bfloat16, max_seq_len=cap)
+        p_arr = mx.array([prompt_ids], dtype=mx.int32)
+        h, caches, (h_low, h_mid) = self.forward_hidden(p_arr, caches, return_eagle_taps=True)
+        f_prompt = self.eagle3.fuse(h_low, h_mid, h)  # [1, L, D]
+        lg = self.project_logits(h[:, -1:, :])
+        tok = int(mx.argmax(lg[0, 0]).item())
+
+        # Prefill 1-layer EAGLE-3 KV cache on prompt positions [0 .. L-2] paired with emb(prompt[1..L-1])!
+        eagle_kv = None
+        if len(prompt_ids) > 1:
+            start_p = max(0, len(prompt_ids) - 1 - win_kv)
+            e_p = self.model.embed_tokens(p_arr[:, start_p + 1 :])
+            _, eagle_kv = self.eagle3.step(f_prompt[:, start_p:-1, :], e_p, kv_cache=None, pos_offset=start_p)
+        eagle_pos = max(0, len(prompt_ids) - 1)
+        f_anchor = f_prompt[:, -1:, :]
+        mx.eval(f_anchor)
+
+        emitted: list[int] = []
+        if tok in eos_set:
+            return emitted, {"n_steps": 0, "mean_accept": 0.0, "decode_s": 0.0, "tps": 0.0}
+        emitted.append(tok)
+
+        n_steps = 0
+        total_accepted = 0
+        t_dec0 = _time.perf_counter()
+
+        while len(emitted) < max_new_tokens:
+            # 1. Autoregressively draft K tokens using 1-layer Attention EAGLE-3 (~1.2 ms/tok!)
+            h_d = f_anchor
+            t_d = tok
+            kv_d = eagle_kv
+            pos_d = eagle_pos
+            drafts: list[int] = []
+            for _ in range(K):
+                e_d = self.model.embed_tokens(mx.array([[t_d]], dtype=mx.int32))
+                h_d, kv_d = self.eagle3.step(h_d, e_d, kv_cache=kv_d, pos_offset=pos_d)
+                pos_d += 1
+                lg_d = self.project_logits(self.eagle3.to_lm_hidden(h_d).astype(mx.bfloat16))
+                t_d = int(mx.argmax(lg_d[0, 0]).item())
+                drafts.append(t_d)
+
+            # 2. Snapshot PagedINT8BSACache positions for O(1) rollback
+            old_positions = [mc.pos if isinstance(mc, PagedINT8BSACache) else -1 for mc, _ in caches]
+            old_tails = [mc.k_sem_tail if isinstance(mc, PagedINT8BSACache) else None for mc, _ in caches]
+
+            # 3. Verify [tok, d1, ..., dK] in ONE 40-layer pass (T = K + 1 <= 6)!
+            ver_in = [tok] + drafts
+            ver_arr = mx.array([ver_in], dtype=mx.int32)
+            ver_h, caches_after, (vh_low, vh_mid) = self.forward_hidden(ver_arr, caches, return_eagle_taps=True)
+            ver_lg = self.project_logits(ver_h)
+            ver_toks = mx.argmax(ver_lg[0], axis=-1).tolist()
+            n_steps += 1
+
+            n_match = 0
+            for ki in range(K):
+                if ver_toks[ki] == drafts[ki]:
+                    n_match += 1
+                else:
+                    break
+
+            new_toks = drafts[:n_match] + [ver_toks[n_match]]
+            hit_eos = False
+            for t_new in new_toks:
+                if t_new in eos_set:
+                    hit_eos = True
+                    break
+                emitted.append(t_new)
+                if len(emitted) >= max_new_tokens:
+                    break
+            total_accepted += len(new_toks)
+            if hit_eos or len(emitted) >= max_new_tokens:
+                break
+
+            keep = n_match + 1
+            # 4. Commit TRUE 40-layer fused features into EAGLE-3 KV cache (ZERO draft drift accumulation!)
+            ver_f = self.eagle3.fuse(vh_low[:, :keep, :], vh_mid[:, :keep, :], ver_h[:, :keep, :])
+            f_commit = mx.concatenate([f_anchor, ver_f[:, :-1, :]], axis=1) if keep > 1 else f_anchor
+            e_commit = self.model.embed_tokens(ver_arr[:, :keep])
+            _, eagle_kv = self.eagle3.step(f_commit, e_commit, kv_cache=eagle_kv, pos_offset=eagle_pos)
+            eagle_pos += keep
+            if eagle_kv[0].shape[2] > win_kv:
+                eagle_kv = (eagle_kv[0][:, :, -win_kv:, :], eagle_kv[1][:, :, -win_kv:, :])
+            f_anchor = ver_f[:, -1:, :]
+            tok = ver_toks[n_match]
+
+            # 5. O(1) ZERO-RECOMPUTE ROLLBACK across all 40 layers of 35B!
+            if n_match == K:
+                caches = caches_after
+            else:
+                rolled = []
+                for li, (mc, pc) in enumerate(caches_after):
+                    if isinstance(mc, LayerCache) and mc.step_history is not None:
+                        mc_r = mc.step_history[n_match]
+                    elif isinstance(mc, PagedINT8BSACache):
+                        mc.rollback(old_positions[li] + keep, old_tail=old_tails[li])
+                        mc_r = mc
+                    elif isinstance(mc, SWACache):
+                        n_trim = (K + 1) - keep
+                        mc_r = SWACache(k=mc.k[:, :, :-n_trim, :], v=mc.v[:, :, :-n_trim, :], pos=mc.pos - n_trim)
+                    else:
+                        mc_r = mc
+                    pc_r = pc.step_history[n_match] if (isinstance(pc, Qwen4PLECache) and pc.step_history is not None) else pc
+                    rolled.append((mc_r, pc_r))
+                caches = rolled
+            mx.eval(f_anchor, eagle_kv[0], eagle_kv[1])
+
+        dec_s = _time.perf_counter() - t_dec0
+        return emitted[:max_new_tokens], {
+            "n_steps": n_steps,
+            "mean_accept": total_accepted / max(n_steps, 1),
+            "decode_s": dec_s,
+            "tps": max(len(emitted) - 1, 0) / max(dec_s, 1e-6),
+        }
+
     def freeze_for_ttt_pade(self, include_pade_glu: bool = False) -> int:
         """Freeze 100% of 4-bit Qwen4 backbone; unfreeze Butterfly-2 Padé MoE (+ optionally all 40x257 Padé-GLU curves)!"""
         from mlx.utils import tree_flatten
@@ -1272,6 +1441,28 @@ class Gorynych35B(nn.Module):
                     layer.ttt_moe.freeze(keys=["routing_bias"], recurse=False)
         return sum(v.size for _, v in tree_flatten(self.trainable_parameters()))
 
+    def freeze_for_joint_v4(self) -> int:
+        """Freeze 4-bit backbone; unfreeze ALL v4 architectural upgrades (Padé-SwiGLU + Butterfly-2 + DeltaProduct-2)."""
+        from mlx.utils import tree_flatten
+
+        self.freeze()
+        for layer in self.model.layers:
+            if layer.mlp.switch_mlp.use_pade_glu:
+                layer.mlp.switch_mlp.unfreeze(keys=["pade"], recurse=False)
+                layer.mlp.shared_expert.unfreeze(keys=["pade"], recurse=False)
+            if layer.ttt_moe is not None:
+                layer.ttt_moe.unfreeze()
+                if layer.ttt_moe.moe_balance:
+                    layer.ttt_moe.freeze(keys=["routing_bias"], recurse=False)
+            if layer.linear_attn is not None and layer.linear_attn.use_deltaproduct_2:
+                la = layer.linear_attn
+                la.dp2_down.unfreeze()
+                la.dp2_k.unfreeze()
+                la.dp2_v.unfreeze()
+                la.dp2_b.unfreeze()
+                la.unfreeze(keys=["dp2_gate"], recurse=False)
+        return sum(v.size for _, v in tree_flatten(self.trainable_parameters()))
+
     def freeze_for_deltaproduct_2(self) -> int:
         """Freeze 4-bit backbone; unfreeze ONLY Residual DeltaProduct-2 (Rank-2 SO(d)) across all 30 DeltaNet layers."""
         from mlx.utils import tree_flatten
@@ -1300,6 +1491,7 @@ def extract_gorynych35b_upgrades(model: Gorynych35B) -> dict[str, mx.array]:
             or ".ttt_moe." in k
             or k.startswith("mtp.")
             or k.startswith("eagle_")
+            or k.startswith("eagle3.")
         ):
             out[k] = v
     return out
@@ -1328,6 +1520,7 @@ def load_gorynych_35b(
     use_deltaproduct_2: bool = False,
     dp2_rank: int = 64,
     eagle_fusion: bool = False,
+    eagle3_draft: bool = False,
     grad_checkpoint: bool = False,
     upgrades_path: Path | None = None,
 ) -> Gorynych35B:
@@ -1347,6 +1540,7 @@ def load_gorynych_35b(
     cfg.use_deltaproduct_2 = use_deltaproduct_2
     cfg.dp2_rank = dp2_rank
     cfg.eagle_fusion = eagle_fusion
+    cfg.eagle3_draft = eagle3_draft
     cfg.grad_checkpoint = grad_checkpoint
     model = Gorynych35B(cfg, quantized=True)
 
@@ -1357,6 +1551,7 @@ def load_gorynych_35b(
             or ".dp2_" in path
             or path.startswith("mtp.")
             or path.startswith("eagle_")
+            or path.startswith("eagle3.")
             or path.endswith("mlp.gate")
         ):
             return False
@@ -1377,6 +1572,8 @@ def load_gorynych_35b(
     if n_mtp_heads > 0:
         for head in model.mtp:
             head.set_dtype(mx.bfloat16)
+    if model.eagle3 is not None:
+        model.eagle3.set_dtype(mx.bfloat16)
 
     # Stream-load safetensors shards (skipping unused `self_attn.indexer.*` since we run our 1M Flash-BSA!)
     st_files = sorted(donor_dir.glob("model*.safetensors"))

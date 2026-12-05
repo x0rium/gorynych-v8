@@ -616,9 +616,22 @@ def test_gorynych_35b_v4_upgrades():
         base_out.append(int(nxt.item()))
     spec_out, _ = m_v4.speculative_generate(prompt, max_new_tokens=16, draft_k=2)
     assert spec_out == base_out, f"EAGLE-3 + DP2 + Padé SpecDecode mismatch"
+
+    # 4. True 1-Layer Attention EAGLE-3 Draft Model (K=3) exactness + O(1) rollback!
+    m_e3 = Gorynych35B(
+        Gorynych35BConfig(**base_kw, use_pade_glu=True, pade_groups=4, use_deltaproduct_2=True, dp2_rank=32, eagle3_draft=True),
+        quantized=False,
+    )
+    m_e3.load_weights(list(tree_flatten(m_v4.parameters())), strict=False)
+    m_e3.cfg.bsa_int8_paged = True
+    m_e3.model.layers[3].self_attn.bsa_int8_paged = True
+    m_e3.freeze()
+    mx.eval(m_e3.parameters())
+    e3_out, e3_st = m_e3.speculative_generate(prompt, max_new_tokens=16, draft_k=3)
+    assert e3_out == base_out, f"1-Layer Attention EAGLE-3 (K=3) SpecDecode mismatch"
     print(
         f"[TEST] Gorynych 35B v4 Upgrades     | Step0Drift={step0_drift:.2e} | PadéG=8/8 ({n_pade_p}) "
-        f"| DP2 Causal={causal_leak:.2e} Pre==Dec={dec_mean:.2e} G={dp_nz}/15 ({n_dp_p}) | EAGLE-3 exact=True OK"
+        f"| DP2 Causal={causal_leak:.2e} Pre==Dec={dec_mean:.2e} G={dp_nz}/15 ({n_dp_p}) | EAGLE-3-Attn(K=3) exact=True OK"
     )
 
 

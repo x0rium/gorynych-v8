@@ -22,7 +22,7 @@ from .gorynych_qwen4 import (
 from .llama_baseline import LlamaBaseline, LlamaConfig
 from .memory import HouseholderPadeMemory, LayerCache, SWACache, SlidingWindowAttention
 from .model import Gorynych, GorynychBlock, HydraOmega, HydraOmegaBlock
-from .mtp import MTPHead
+from .mtp import Eagle3DraftModel, MTPHead
 from .muon import MuonAdamW, newton_schulz_5
 from .pade import PADE_ARCHETYPES, pade_positive_kernel, pade_rational
 from .ple import PLECache, PatternLookupEmbedding

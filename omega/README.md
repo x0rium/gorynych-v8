@@ -1,8 +1,8 @@
-# Горыныч v3 / HYDRA-Ω (`omega/`) — Apple Silicon MLX + 9 Custom Metal GPU Kernels
+# Горыныч v3 / HYDRA-Ω (`omega/`) — Apple Silicon MLX + 11 Custom Metal GPU Kernels
 
-Clean, modular Apple Silicon MLX implementation of **«Горыныч v3» (HYDRA-Ω)** and **«Горыныч 35B-A3B»**: **9 custom fused Apple Metal GPU kernels**, **Signed Orthogonal Householder Padé-Delta (`DeltaProduct-2`)**, **`1,000,000`-token `PagedINT8BSACache` + `NoPE Mean-Key Flash-BSA`**, **Layer-2 `PLE` N-Gram Memory**, **Zero-Matrix Butterfly-2 Padé MoE** + **Fine-Grained Sparse `Padé-SwiGLU MoE`**, **DeepSeek-V3/Qwen4 `MTP-2` Lossless Speculative Decoding**, **`MuonAdamW`** (with Batched 3D Muon), and live **`TTT-Padé`**.
+Clean, modular Apple Silicon MLX implementation of **«Горыныч v3» (HYDRA-Ω)** and **«Горыныч 35B-A3B v4»**: **11 custom fused Apple Metal GPU kernels**, **Signed Orthogonal Householder Padé-Delta (`DeltaProduct-2`)**, **`1,000,000`-token `PagedINT8BSACache` + `NoPE Mean-Key Flash-BSA`**, **Layer-2 `PLE` N-Gram Memory**, **Zero-Matrix Butterfly-2 Padé MoE** + **Fine-Grained Sparse `Padé-SwiGLU MoE`**, **1-Layer Attention `EAGLE-3 / MTP-2`**, **`MuonAdamW`** (with Batched 3D Muon), and live **`TTT-Padé`**.
 
-Verified end-to-end across **21 controlled GPU Showdowns** on a single Apple M5 Max (`16 MB L2`, `64 GB UMA`): from **`45M–128M`** from-scratch models (`902.9 tok/s` exact MTP-2 decode) to **`Горыныч-0.65B`** (`1,000,000` RU Wiki NIAH `HIT @ 160.8 tok/s`) and **`Горыныч 35B-A3B v4`** (`1,000,000` RU Wiki NIAH **`HIT @ 55.5 tok/s`**, `10,240× Padé-SwiGLU` + `30× Residual DeltaProduct-2` beating stock `Qwen4-35B-4bit` by **`-48.4%` RU PPL**, **`+6.7%` HellaSwag**, **`+12.5%` State Tracking**, and **`-52.5%` live `1.38s` `TTT-Padé`**).
+Verified end-to-end across **21 controlled GPU Showdowns** on a single Apple M5 Max (`16 MB L2`, `64 GB UMA`): from **`45M–128M`** from-scratch models (`902.9 tok/s` exact MTP-2 decode) to **`Горыныч-0.65B`** (`1,000,000` RU Wiki NIAH `HIT @ 160.8 tok/s`) and **`Горыныч 35B-A3B v4`** (`1,000,000` RU Wiki NIAH **`HIT @ 55.5 tok/s`**, sweeping stock `Qwen4-35B-4bit` **`5/5`** on 400 Zero-Shot IQ + 40 StateTrack tasks: **`AVG-4 IQ +3.25%` [`71.00% → 74.25%`]**, **`StateTrack +12.5%` [`65.0% → 77.5%`]**, `56–59 tok/s` base / `65.2 tok/s` EAGLE-3, and `-52.5%` live `1.38s` `TTT-Padé`).
 
 ## Architecture
 
@@ -18,7 +18,7 @@ Verified end-to-end across **21 controlled GPU Showdowns** on a single Apple M5 
 omega/
 ├── hydra_omega/
 │   ├── config.py          # OmegaConfig & GorynychConfig (DeltaProduct-2, BSA, PLE, Sparse Padé-MoE, MTP-2)
-│   ├── kernels.py         # 7 core Metal kernels (FWHT, TrilInv, Butterfly2-Padé, WY-Scan, Signed/Pos Padé+L2, DilConv, StepDelta)
+│   ├── kernels.py         # 9 core Metal kernels (+ Kernel #10 single_step_delta2_fast, Kernel #11 fused_pade_swiglu_indexed_fast)
 │   ├── bsa_kernels.py     # 2 Metal 1M-context kernels (bsa_mean_score_fast, bsa_int8_flash_decode_fast) + PagedINT8BSACache
 │   ├── pade.py            # Smooth Padé(3,2) rational curves & Signed Orthogonal key init
 │   ├── fwht.py            # Butterfly2PadeMoE (zero-matrix fused Metal kernel, D=64..2048)
@@ -36,7 +36,8 @@ omega/
 │   └── test_invariants.py # 25 GPU invariants (FWHT, v3-v7, PLE+BSA, INT8 Flash-BSA, Sparse Padé-MoE, DeltaProduct-2, MTP-2, Gorynych35B v4)
 ├── benchmarks/            # Reproducible Showdowns 1-20 (bench_1m_niah, bench_sparse_pade_moe, bench_deltaproduct_mtp, scale, decode, etc.)
 ├── run_gorynych_35b.py        # CLI for «Горыныч 35B-A3B v4»: --v4 --chat (/ttt & /rollback), 32K..1M RU Wiki NIAH, EAGLE-3/MTP-2
-├── train_gorynych_35b_v4.py   # 4-Stage Architectural Upgrade Trainer (10,240x Padé-SwiGLU, Residual DeltaProduct-2, All-40L TTT, EAGLE-3)
+├── serve_gorynych_35b.py      # Thin OpenAI-compatible FastAPI server (/v1/chat/completions SSE + /v1/ttt + /v1/ttt/rollback)
+├── train_gorynych_35b_v4.py   # Architectural Upgrade Trainer (Padé-SwiGLU, DeltaProduct-2, Deep Joint, TTT, 1-Layer Attention EAGLE-3)
 ├── eval_gorynych_35b_v4.py    # Zero-Shot IQ (ARC-E, ARC-C, PIQA, HellaSwag) + State Tracking + ChatML comparison vs stock 35B
 ├── train_gorynych_35b_mtp.py  # Fast EAGLE/MTP-2 head trainer + SpecDecode benchmark for «Горыныч 35B-A3B»
 ├── transplant_qwen35.py       # Surgical Qwen3.5 -> Горыныч v2 transplant + BPE-closed RU+EN+Code vocab pruner
@@ -326,18 +327,18 @@ Upgraded `Qwen4SwitchGLU` with sorted `mx.gather_qmm` (`5.95×` faster MoE prefi
 | **Unique RU Wikipedia NIAH @ `400,000`** (`dist = 360,000`) | **`2,978 tok/s`** (`2.2m`) | **`58.1 tok/s`** | **`3.96 GB`** (`35.66 GB` peak) | 🏆 **`HIT`** (`749281.`) |
 | **Unique RU Wikipedia NIAH @ `1,000,000` (`1M`!)** (`dist = 900,000`) | **`3,148 tok/s`** (`5.3m`!) | **`55.5 tok/s`** (`90%` full speed!) | **`9.82 GB`** (`41.51 GB` peak) | 🏆 **`HIT`** (`749281.`) |
 
-### Showdown 21: **«Горыныч 35B-A3B v4» — 4 Zero-Drift Architectural Upgrades Directly Inside 35B** ([`train_gorynych_35b_v4.py`](train_gorynych_35b_v4.py), [`eval_gorynych_35b_v4.py`](eval_gorynych_35b_v4.py))
+### Showdown 21: **«Горыныч 35B-A3B v4» — Deep Joint Architectural Upgrades + 11 Metal Kernels (`5/5` Sweep over Stock `Qwen4-35B-4bit`!)** ([`train_gorynych_35b_v4.py`](train_gorynych_35b_v4.py), [`eval_gorynych_35b_v4.py`](eval_gorynych_35b_v4.py), [`serve_gorynych_35b.py`](serve_gorynych_35b.py))
 
-Post-training architectural surgery directly on the 40-layer 35B-A3B brain (`grad_checkpoint=True`, peak `34.6–35.5 GB` out of `64 GB`, **zero-drift Step 0**, all saved into a single unified `gorynych_35b_v4_upgrades.safetensors`, loads in `3.5s` @ `29.23 GB` UMA):
-1. **Upgrade #1 — `10,240×` Per-Expert Residual `Padé(3,2)-SwiGLU` + `4× Butterfly-2 Padé MoE`** (`640,704` FP32 params = `2.56 MB` across ALL 40 layers, `7m23s`, RU Wiki + EN FineWeb-Edu + Code): heals 4-bit quantization error across all `40×(256+1)` experts.
-2. **Upgrade #2 — `30× Residual DeltaProduct-2` (`Rank-2 SO(d)` Householder)** (`15.79M` params across ALL 30 DeltaNet layers, `0` extra `S` cache bytes, strictly positive `beta2 ∈ (0, 1.8)` guaranteeing `|1 - beta2| < 1` at any context length, `6m10s`).
-3. **Upgrade #3 — Weight-Space `TTT-Padé` (`1.38s`):** `Butterfly-2 Top-4L` (`394K` params) cuts unseen RU technical spec Val PPL **`19.72 → 9.38` (`-52.5%`)** with exact `0.0000` snapshot rollback (and beats 40-layer TTT `-41.4%` in `4.07s` at `2.9×` higher speed).
-4. **Upgrade #4 — `EAGLE-3` Multi-Layer Feature Fusion (`L=10, 25, 40 → D`) + `MTP-2`** (offline Top-32 KL + Exact Teacher-Argmax CE on `315K` tokens + `16` on-policy ChatML trajectories): **`62.5 tok/s` (`1.23×`, `accept = 1.53–1.78`)** on `RU-Code`.
+Post-training architectural surgery directly on the 40-layer 35B-A3B brain (`grad_checkpoint=True`, peak `34.9–35.5 GB` out of `64 GB`, **zero-drift Step 0**, unified `gorynych_35b_v4_upgrades.safetensors`, loads in `3.5s` @ `29.23 GB` UMA):
+1. **Upgrade #1 — `10,240×` Per-Expert Residual `Padé(3,2)-SwiGLU` + `4× Butterfly-2 Padé MoE`** (`640,704` FP32 params = `2.56 MB` across ALL 40 layers) + **11th Metal Kernel `fused_pade_swiglu_indexed_fast`** (single-launch indexed Padé-SwiGLU with zero gather copies).
+2. **Upgrade #2 — `30× Residual DeltaProduct-2` (`Rank-2 SO(d)` Householder)** (`15.79M` params across ALL 30 DeltaNet layers, `0` extra `S` cache bytes, strictly positive `beta2 ∈ (0, 1.8)` guaranteeing `|1 - beta2| < 1`) + **10th Metal Kernel `single_step_delta2_fast`** (both Householder reflections in ONE read/write of `S`, `1.73×` faster -> lifts full `v4` base decode to **`56–59.3 tok/s`**!).
+3. **Deep Joint 5-Domain Co-Training (`720` steps, `19m18s`, `16.43M` params, RU Wiki + EN FineWeb-Edu + Code + StateTrack + ChatML QA Anchors):** monotonic improvement across all domains (**RU PPL `10.79 → 6.81` [`-36.8%`]**, **EN PPL `13.20 → 9.71` [`-26.4%`]**, **Code PPL `3.71 → 2.49` [`-32.8%`]**, **StateTrack NLL `0.560 → 0.260` [`-53.6%`]**).
+4. **Upgrade #3 — Live Weight-Space `TTT-Padé` (`1.38s`):** `Butterfly-2 Top-4L` (`394K` params) cuts unseen RU technical spec Val PPL **`19.72 → 9.38` (`-52.5%`)** with exact `0.0000` snapshot rollback.
+5. **Upgrade #4 — True 1-Layer Causal GQA Attention `EAGLE-3` Draft Model (`Eagle3DraftModel`, `K=1..5`, `~1 KB/tok` KV):** **`65.2 tok/s` (`1.13×`, `exact=True`)** on `RU-Code` (`59.3 tok/s` base decode on `RU-Sci`).
 
-| Configuration (Independent Held-Out Evals, Apple M5 Max `64 GB`) | RU Val PPL | EN Val PPL | Code Val PPL | `HellaSwag` | `AVG-4 IQ` (`240 Qs`) | **StateTrack (`8v × 20op`)** |
+| Configuration (`400` Zero-Shot IQ Qs + `40` StateTrack Tasks, M5 Max `64 GB`) | `ARC-E` (`100`) | `ARC-C` (`100`) | `PIQA` (`100`) | `HellaSwag` (`100`) | **`AVG-4 IQ`** | **`StateTrack` (`40×`)** |
 |---|---:|---:|---:|---:|---:|---:|
-| `0. Stock Qwen4-35B-4bit` | `10.788` | `13.197` | `3.709` | `58.3%` | `70.42%` | `66.7%` (`nll 0.521`) |
-| `1. + Stage 1 (10,240× Padé-SwiGLU + 4× Butterfly-2)` | `7.177` (`-33.5%`) | `9.935` (`-24.7%`) | `2.735` (`-26.3%`) | **`65.0%`** (`+6.7%`) | **`70.83%`** | `75.0%` (`nll 0.423`) |
-| **`2. Горыныч 35B-A3B v4 Full (+ 30× DeltaProduct-2 + EAGLE-3)`** 🏆 | **`5.567` (`-48.4%`)** | **`9.799` (`-25.7%`)** | **`2.464` (`-33.6%`)** | **`65.0%`** (`+6.7%`) | **`70.83%`** (`+0.41%`) | 🏆 **`79.2%` (`+12.5%`, `nll 0.318`)** |
+| `Stock Qwen4-35B-A3B-4bit` | `85.0%` | `55.0%` | `84.0%` | `60.0%` | `71.00%` | `65.0%` (`nll 0.560`) |
+| **«Горыныч 35B-A3B v4 Final» (`Deep Joint + K10/11`)** 🏆 | **`86.0%`** (`+1.0%`) | **`58.0%`** (`+3.0%`) | **`87.0%`** (`+3.0%`) | **`66.0%`** (`+6.0%`) | 🏆 **`74.25%` (`+3.25%`!)** | 🏆 **`77.5%` (`+12.5%`, `nll 0.260`)** |
 
-- **End-to-End Unified `v4` Long-Context Check:** `run_gorynych_35b.py --v4 --niah-lens 131072` loads in `3.5s` (`29.23 GB` UMA), generates fluent Russian/Code/English, and scores **`HIT`** (`749281.`) at `131,072` unique Russian Wikipedia tokens (`2,279 tok/s` prefill, `45.8 tok/s` decode, `1.37 GB` cache, `34.13 GB` peak UMA).
+- **End-to-End Long-Context & API Ready:** `run_gorynych_35b.py --v4 --niah-lens 131072` scores **`HIT`** (`749281.`, `1.37 GB` cache, `34.13 GB` peak UMA), and `serve_gorynych_35b.py --v4 --port 8000` exposes an OpenAI-compatible `/v1/chat/completions` (SSE streaming) + `/v1/ttt` + `/v1/ttt/rollback` server.

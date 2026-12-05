@@ -232,7 +232,7 @@ def main() -> None:
     tok = Tokenizer.from_file(str(args.donor / "tokenizer.json"))
     default_v4 = args.donor / "gorynych_35b_v4_upgrades.safetensors"
     upgrades_path = args.upgrades if args.upgrades is not None else (default_v4 if args.v4 and default_v4.exists() else None)
-    use_mtp = args.v4 or (args.mtp_path is not None and args.mtp_path.exists())
+    use_mtp = args.mtp_path is not None and args.mtp_path.exists()
     ttt_layers = max(args.ttt_layers, 4 if args.v4 else 0)
     model = load_gorynych_35b(
         args.donor,
@@ -242,14 +242,15 @@ def main() -> None:
         rope_yarn_factor=args.yarn_factor,
         ttt_butterfly_layers=ttt_layers,
         n_mtp_heads=2 if use_mtp else 0,
-        mtp_path=args.mtp_path if (args.mtp_path is not None and args.mtp_path.exists()) else None,
+        mtp_path=args.mtp_path if use_mtp else None,
         use_pade_glu=args.v4,
         pade_groups=4,
         use_deltaproduct_2=args.v4,
         dp2_rank=64,
-        eagle_fusion=args.v4,
+        eagle3_draft=args.v4,
         upgrades_path=upgrades_path,
     )
+    model.freeze()  # Inference mode -> activates fused Metal Kernel 11 (Padé-SwiGLU) at full speed!
     print(f"Ready in {time.perf_counter()-t0:.1f}s | Active UMA: {mx.get_active_memory()/1024**3:.2f} GB\n", flush=True)
 
     if args.chat:
@@ -288,7 +289,7 @@ def main() -> None:
                 print("  [TTT-Padé] Веса откачены к базовому состоянию (0.0000 drift).")
                 continue
             print("Горыныч: ", end="", flush=True)
-            if args.spec and len(model.mtp) > 0:
+            if args.spec and (model.eagle3 is not None or len(model.mtp) > 0):
                 p_ids = tok.encode(format_chat(user_msg)).ids
                 out_ids, st = model.speculative_generate(p_ids, max_new_tokens=512, draft_k=1, eos_ids=eos_ids)
                 print(tok.decode(out_ids))

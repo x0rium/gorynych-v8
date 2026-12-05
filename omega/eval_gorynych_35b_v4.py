@@ -95,14 +95,14 @@ def evaluate_config(
         bsa_int8_paged=True,
         ttt_butterfly_layers=butterfly_layers,
         ttt_dtype=mx.float32,
-        n_mtp_heads=2 if check_eagle else 0,
         use_pade_glu=use_pade_glu,
         pade_groups=4,
         use_deltaproduct_2=use_dp2,
         dp2_rank=64,
-        eagle_fusion=check_eagle,
+        eagle3_draft=check_eagle,
         upgrades_path=upgrades_path,
     )
+    model.freeze()
 
     scores: dict[str, float] = {}
     t0 = time.perf_counter()
@@ -110,7 +110,7 @@ def evaluate_config(
         acc = eval_mc_task(model, tok, items)
         scores[tname] = acc * 100.0
         print(f"  {tname:<12}: {acc * 100:5.1f}% ({len(items)} Qs)", flush=True)
-    st_acc, st_nll = eval_state_tracking(model, tok, n_tasks=24)
+    st_acc, st_nll = eval_state_tracking(model, tok, n_tasks=40)
     scores["StateTrack"] = st_acc * 100.0
     avg_iq = sum(scores[k] for k in ("ARC-Easy", "ARC-Chal", "PIQA", "HellaSwag")) / 4.0
     print(
@@ -160,14 +160,8 @@ def main() -> None:
     suite = load_eval_suite(limit=args.limit)
 
     s0 = evaluate_config("0. Stock Qwen4-35B-A3B-4bit (Baseline)", args.donor, tok, suite)
-    s1 = evaluate_config(
-        "1. Горыныч 35B-A3B + Stage 1 (10,240x Padé-SwiGLU + 4x Butterfly-2)",
-        args.donor, tok, suite,
-        upgrades_path=args.donor / "gorynych_35b_v4_stage1_pade.safetensors",
-        use_pade_glu=True, butterfly_layers=4,
-    )
     s2 = evaluate_config(
-        "2. Горыныч 35B-A3B v4 Full (+ Residual DeltaProduct-2 + EAGLE-3)",
+        "1. Горыныч 35B-A3B v4 Final (Deep Joint 10,240x Padé + 30x DP2 + Kernel 10+11 + EAGLE-3)",
         args.donor, tok, suite,
         upgrades_path=args.donor / "gorynych_35b_v4_upgrades.safetensors",
         use_pade_glu=True, use_dp2=True, butterfly_layers=4, check_eagle=True,
@@ -176,12 +170,12 @@ def main() -> None:
     print("\n" + "=" * 86)
     print("FINAL HONEST ZERO-SHOT IQ + STATE TRACKING SUMMARY")
     print("=" * 86)
-    hdr = f"{'Config':<42} | {'ARC-E':>6} | {'ARC-C':>6} | {'PIQA':>6} | {'Hella':>6} | {'AVG-4':>6} | {'State':>6}"
+    hdr = f"{'Config':<48} | {'ARC-E':>6} | {'ARC-C':>6} | {'PIQA':>6} | {'Hella':>6} | {'AVG-4':>6} | {'State':>6}"
     print(hdr)
     print("-" * len(hdr))
-    for name, sc in [("Stock Qwen4-35B-4bit", s0), ("+ Stage 1 (Padé-SwiGLU + Butterfly)", s1), ("+ Stage 2 (DeltaProduct-2 + EAGLE-3)", s2)]:
+    for name, sc in [("Stock Qwen4-35B-4bit", s0), ("Горыныч 35B-A3B v4 Final (Deep Joint + K10/11)", s2)]:
         avg = sum(sc[k] for k in ("ARC-Easy", "ARC-Chal", "PIQA", "HellaSwag")) / 4.0
-        print(f"{name:<42} | {sc['ARC-Easy']:5.1f}% | {sc['ARC-Chal']:5.1f}% | {sc['PIQA']:5.1f}% | {sc['HellaSwag']:5.1f}% | {avg:5.2f}% | {sc['StateTrack']:5.1f}%")
+        print(f"{name:<48} | {sc['ARC-Easy']:5.1f}% | {sc['ARC-Chal']:5.1f}% | {sc['PIQA']:5.1f}% | {sc['HellaSwag']:5.1f}% | {avg:5.2f}% | {sc['StateTrack']:5.1f}%")
 
 
 if __name__ == "__main__":
