@@ -38,7 +38,7 @@ omega/
 │   ├── ttt.py             # TTT-Padé online adaptation (6.8 KB - 0.39M params) + snapshot/rollback
 │   └── llama_baseline.py  # Clean Llama-3 (RoPE + SwiGLU) MLX reference baseline
 ├── tests/
-│   └── test_invariants.py # 36 GPU invariants (FWHT, v3-v7, BSA, Padé-MoE, DP-2, Cayley SO(d), Titans K13, mHC K14, Stiefel, Byte H-Net EMA, DeepSeek-V4-Mini)
+│   └── test_invariants.py # 37 GPU invariants (FWHT, v3-v7, BSA, Padé-MoE, DP-2, Cayley SO(d), Titans K13, mHC K14, Stiefel, Byte H-Net EMA, VRes+x0+MTP-2, DeepSeek-V4-Mini)
 ├── benchmarks/            # Reproducible Showdowns 1-20 (bench_1m_niah, bench_sparse_pade_moe, bench_deltaproduct_mtp, scale, decode, etc.)
 ├── run_gorynych_35b.py        # CLI for «Горыныч 35B-A3B v4»: --v4 --chat (/ttt & /rollback), 32K..1M RU Wiki NIAH, EAGLE-3/MTP-2
 ├── serve_gorynych_35b.py      # Thin OpenAI-compatible FastAPI server (/v1/chat/completions SSE + /v1/ttt + /v1/ttt/rollback)
@@ -409,4 +409,18 @@ Upgraded `H-Net` with exact `O(log M)` parallel Hillis–Steele **EMA Smoothing 
 - **Flat `Горыныч v6 Hybrid + mHC Byte`** crushes `DeepSeek-V4-Mini Byte` by **`-0.0937 bpb` @ `2K`** (passing `DeepSeek-V4`'s final BPB with `25%` fewer bytes & `14%` less wall-clock time!), **`-1.6148 bpb` @ `16K` (`8×`)**, and **`2×` `Byte-NIAH 2K` (`88.9%` vs `44.4%`)**.
 - **`H-Net Byte`** learns organic EN (`4.00×`) & zero-shot RU (`4.31×`) morpheme chunks, trains fastest (`57.9 kB/s`), and decodes **`3.40×` faster (`511.6 B/s`, `76.6%` 0-FLOP Core skip)** with zero `16K` collapse (`1.5855 bpb`), but flat $O(T)$ `Горыныч v6` still wins BPB (`1.3941` vs `1.5966`) and NIAH (`88.9%` vs `11.1%`) because our linear-time backbone doesn't suffer the $O(T^2)$ bottleneck `H-Net` was built to fix.
 
-All **36/36 GPU invariants** pass.
+### Showdown 30: **«Горыныч v6.5» — `ResFormer Value-Residual` + `x0_residual` + Joint `MTP-2` (Sub-70 `Val@1K` & `4.86×` @ `8K` vs `DeepSeek-V4-Mini`!)** ([`config.py`](hydra_omega/config.py), [`memory.py`](hydra_omega/memory.py), [`titans_memory.py`](hydra_omega/titans_memory.py), [`model.py`](hydra_omega/model.py))
+
+Ablated on exact same `16.4M` FineWeb-Edu (`T=1024`, `2000` steps, `seed=2026`, `MuonAdamW`):
+
+| 2026 Frontier Model | Active | `Val@1K` | `Val@2K` | `Val@4K` | **`Val@8K` (`8×`)** | **`LAMBADA` (`ppl`)** | **`NIAH 512 / 1K / 8K`** |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `DeepSeek-V4-Mini` (`MLA+mHC+Engram`) | `48.95M` | `79.12` | `88.81` | `154.31` | `300.04` | `3.5%` (`2194.9`) | `86.7%` / `40.0%` / — |
+| `Горыныч v6 Trinity + mHC` (Showdown 26) | `45.10M` | `72.68` | `77.75` | `73.55` | `65.19` | `6.5%` (`1414.9`) | `100%` / `93.3%` / `53.3% (+0.37)` |
+| **30A: `v6.5 Trinity + mHC + VRes + x0`** (+51 floats!) 🏆 | **`45.10M`** | **`71.52`** | **`75.37`** | **`70.88`** | **`62.87`** | 🏆 **`6.5%` (`1147.1`!)** | 🏆 **`100% (+10.73)`** / `86.7% (+8.24)` / `60%` |
+| **30B: `v6.5 Trinity + mHC + VRes + x0 + MTP-2`** 🏆🏆 | **`45.10M`** (`+3.15M`) | 🏆 **`69.64`** (**`-9.48`!**) | 🏆 **`74.17`** | 🏆 **`70.06`** | 🏆 **`61.76`** (**`4.86×`!**) | `4.5%` (`1366.0`) | 🏆 **`100%`** / 🏆 **`93.3%`** / 🏆 **`66.7% (+1.543!)`** |
+
+- `VRes + x0` (+51 floats, `0` extra GEMMs) lifts `L5 Titans` (`λ=0.586`) and `L3/L7 BSA` (`λ=0.523/0.451`), cutting `-1.16 ppl @ 1K`, `-2.32 ppl @ 8K`, and `-268 ppl` on `LAMBADA` (`1147.1`).
+- Stacking **Joint `MTP-2`** shatters the **sub-70 `Val@1K` barrier (`69.64`)**, surpasses `DeepSeek-V4-Mini` (`79.12`) with **`25%` less data** (`78.12` @ step 1500), hits all-time **`8K = 61.76` (`4.86×` vs `DeepSeek-V4-Mini`)** and **`NIAH 8K = +1.543`**, plus **`1.48×` 100% bit-exact Speculative Decoding (`acc=1.95, exact=True`)**.
+
+All **37/37 GPU invariants** pass.

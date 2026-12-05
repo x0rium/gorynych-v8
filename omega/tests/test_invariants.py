@@ -330,6 +330,9 @@ def main():
     # Showdown 29: Byte-Level Multi-Width H-Net + Exact O(log M) Parallel EMA Smoothing Dechunker
     test_byte_hnet_ema_multiwidth()
 
+    # Showdown 30: ResFormer Value-Residual + Modded-NanoGPT x0_residual + 4-Stream mHC + Joint MTP-2 SpecDecode!
+    test_vres_x0_mtp_mhc()
+
     print("\nALL MATHEMATICAL INVARIANTS PASSED!")
 
 
@@ -1169,6 +1172,46 @@ def test_byte_hnet_ema_multiwidth():
     print(
         f"[TEST] Showdown 29 Byte H-Net EMA   | EMA(Fwd={ema_fwd:.2e},VJP={ema_vjp:.2e}) | Causal={causal:.2e} "
         f"| Pre==T1={pre_err:.2e} ChkMean={chk_mean:.2e} ({c_dec.n_concepts}/64) | Loss {float(loss0.item()):.3f}->{float(loss1.item()):.3f} OK"
+    )
+
+
+def test_vres_x0_mtp_mhc():
+    mx.random.seed(3030)
+    cfg = OmegaConfig(
+        vocab_size=256, d_model=256, n_layers=4, n_heads=4, key_expand=1,
+        givens_layers=(1,), titans_layers=(2,), titans_hidden_mult=1.0, titans_chunk_size=16, titans_momentum=True,
+        mhc_streams=4, value_residual=True, x0_residual=True, n_mtp_heads=2,
+        swa_every=4, swa_window=16, swa_kv_heads=2, qk_norm=True, rope_base=1_000_000.0,
+        bsa_block_size=8, bsa_top_blocks=2, ple_layer=2, ple_table_size=4096, ple_dim=64,
+        n_experts=8, moe_balance=True, shared_ffn_dim=256,
+        gated_decay=True, signed_keys=True, tie_embeddings=True,
+    )
+    # 1. Full Causality, WY==Decode, Chunk==Full, NonZero Grads across ALL params (including v_res_logit & x0_scale!)
+    test_causality_and_prefill_decode_equivalence(cfg, "Showdown 30 v6+VRes+x0+mHC", seq_len=64)
+
+    # 2. Joint MTP-2 training + 100% Bit-Exact Speculative Decoding on Trinity + mHC + VRes + x0!
+    m = HydraOmega(cfg); mx.eval(m.parameters())
+    opt = MuonAdamW(m, lr=3e-3)
+    seq = mx.random.randint(0, 256, shape=(2, 64 + 1 + 2), dtype=mx.int32)
+    lg_fn = nn.value_and_grad(m, lambda mod, s: mod.loss_with_mtp(s, mtp_lambda=0.3))
+    l0, g0 = lg_fn(m, seq); mx.eval(l0, g0)
+    fg = dict(tree_flatten(g0))
+    vr_nz = sum(1 for k, g in fg.items() if "v_res_logit" in k and float(mx.max(mx.abs(g)).item()) > 0.0)
+    x0_nz = sum(1 for k, g in fg.items() if "x0_scale" in k and float(mx.max(mx.abs(g)).item()) > 0.0)
+    assert vr_nz == 3 and x0_nz == 3, f"Zero grad in VRes({vr_nz}/3) or x0({x0_nz}/3)!"
+    opt.update(m, g0)
+    for _ in range(4):
+        l1, g1 = lg_fn(m, seq)
+        opt.update(m, g1)
+    m.update_moe_biases(seq[:1, :64], gamma=0.02)
+    mx.eval(l1, m.parameters())
+    assert float(l1.item()) < float(l0.item())
+    prompt = [int(v) for v in seq[0, :35].tolist()]
+    res = m.benchmark_speculative_decode(prompt, n_tokens=20)
+    assert res["exact_match"], f"Showdown 30 Trinity+mHC+VRes+MTP2 SpecDecode mismatch: {res}"
+    print(
+        f"[TEST] Showdown 30 VRes+x0+mHC+MTP2 | VResG={vr_nz}/3 x0G={x0_nz}/3 | Loss {float(l0.item()):.3f}->{float(l1.item()):.3f} "
+        f"| SpecDecode exact=True (acc={res['mean_accept']:.2f}) OK"
     )
 
 

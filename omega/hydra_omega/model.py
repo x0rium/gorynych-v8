@@ -61,10 +61,13 @@ class HydraOmegaBlock(nn.Module):
         use_swa: bool = False,
         use_givens_override: bool | None = None,
         use_titans_override: bool | None = None,
+        layer_idx: int = 0,
     ):
         super().__init__()
         res_scale = 1.0 / math.sqrt(2.0 * n_effective_layers)
         self.use_swa = use_swa
+        has_v_res = cfg.value_residual and (layer_idx > 0)
+        self.x0_scale = mx.zeros((1,), dtype=mx.float32) if (cfg.x0_residual and layer_idx > 0) else None
         self.ln1 = nn.RMSNorm(cfg.d_model, eps=1e-5)
         if use_swa:
             self.memory = SlidingWindowAttention(
@@ -77,6 +80,7 @@ class HydraOmegaBlock(nn.Module):
                 bsa_block_size=cfg.bsa_block_size,
                 bsa_top_blocks=cfg.bsa_top_blocks,
                 res_scale=res_scale,
+                use_value_residual=has_v_res,
             )
         else:
             use_tit = cfg.use_titans_mlp if use_titans_override is None else use_titans_override
@@ -93,6 +97,7 @@ class HydraOmegaBlock(nn.Module):
                     conv_taps=cfg.conv_taps,
                     res_scale=res_scale,
                     n_pade_banks=n_pade_banks,
+                    use_value_residual=has_v_res,
                 )
             else:
                 use_giv = cfg.use_givens_so if use_givens_override is None else use_givens_override
@@ -119,6 +124,7 @@ class HydraOmegaBlock(nn.Module):
                     conv_taps=cfg.conv_taps,
                     res_scale=res_scale,
                     n_pade_banks=n_pade_banks,
+                    use_value_residual=has_v_res,
                 )
         self.ln2 = nn.RMSNorm(cfg.d_model, eps=1e-5)
         if cfg.sparse_moe:
@@ -175,12 +181,24 @@ class HydraOmegaBlock(nn.Module):
             self.mhc2 = ManifoldHyperConnection(cfg.d_model, n_streams=cfg.mhc_streams)
 
     def __call__(
-        self, x: mx.array, cache: LayerCache | None = None, loop_idx: int = 0
-    ) -> tuple[mx.array, LayerCache | None]:
+        self,
+        x: mx.array,
+        cache: LayerCache | None = None,
+        loop_idx: int = 0,
+        v0: mx.array | None = None,
+        x0: mx.array | None = None,
+        return_v: bool = False,
+    ):
+        if x0 is not None and self.x0_scale is not None:
+            x = x + self.x0_scale.astype(x.dtype) * x0
         if self.use_mhc:
             x_in1, g1 = self.mhc1.read(x)
             xn1 = self.ln1(x_in1)
-            gla_out, conv_delta, new_cache = self.memory(xn1, cache, loop_idx=loop_idx)
+            mem_res = self.memory(xn1, cache, loop_idx=loop_idx, v0=v0, return_v=return_v)
+            if return_v:
+                gla_out, conv_delta, new_cache, v_raw = mem_res
+            else:
+                gla_out, conv_delta, new_cache = mem_res
             mid = self.mhc1.write(x, conv_delta + gla_out, g1)
 
             x_in2, g2 = self.mhc2.read(mid)
@@ -191,10 +209,14 @@ class HydraOmegaBlock(nn.Module):
             if self.shared_ffn is not None:
                 ffn_delta = ffn_delta + self.shared_ffn(xm)
             out = self.mhc2.write(mid, ffn_delta, g2)
-            return out, new_cache
+            return (out, new_cache, v_raw) if return_v else (out, new_cache)
 
         xn1 = self.ln1(x)
-        gla_out, conv_delta, new_cache = self.memory(xn1, cache, loop_idx=loop_idx)
+        mem_res = self.memory(xn1, cache, loop_idx=loop_idx, v0=v0, return_v=return_v)
+        if return_v:
+            gla_out, conv_delta, new_cache, v_raw = mem_res
+        else:
+            gla_out, conv_delta, new_cache = mem_res
         mid = x + conv_delta + gla_out
 
         xm = self.ln2(mid)
@@ -207,7 +229,7 @@ class HydraOmegaBlock(nn.Module):
         if self.implicit_pade_res:
             cd = 0.25 * mx.sigmoid(self.imp_res_logits)
             out = out / (1.0 + cd * mx.sqrt(out * out + 1e-4))
-        return out, new_cache
+        return (out, new_cache, v_raw) if return_v else (out, new_cache)
 
 
 class HydraOmega(nn.Module):
@@ -239,6 +261,7 @@ class HydraOmega(nn.Module):
                 HydraOmegaBlock(
                     cfg, n_eff, n_pade_banks=banks, use_swa=use_swa,
                     use_givens_override=use_giv, use_titans_override=use_tit,
+                    layer_idx=idx,
                 )
             )
 
@@ -329,12 +352,12 @@ class HydraOmega(nn.Module):
         xf = self.ln_f(x)
         return self.tok_emb.as_linear(xf) if self.tie_embeddings else self.lm_head(xf)
 
-    def _run_coda(self, x: mx.array, cache: list[LayerCache] | None, step_offset: int) -> tuple[mx.array, list[LayerCache]]:
+    def _run_coda(self, x: mx.array, cache: list[LayerCache] | None, step_offset: int, v0: mx.array | None = None, x0: mx.array | None = None) -> tuple[mx.array, list[LayerCache]]:
         out_c = []
         step = step_offset
         for layer in self._coda_layers():
             c_in = cache[step] if cache is not None else None
-            x, c_out = layer(x, c_in, loop_idx=0)
+            x, c_out = layer(x, c_in, loop_idx=0, v0=v0, x0=x0)
             if cache is not None:
                 out_c.append(c_out)
             step += 1
@@ -354,6 +377,8 @@ class HydraOmega(nn.Module):
             x = x * mx.array(self.embed_scale, dtype=x.dtype)
         if self.use_mhc:
             x = mx.repeat(x[:, :, None, :], self.cfg.mhc_streams, axis=2)
+        x0 = x if self.cfg.x0_residual else None
+        v0 = None
         new_cache = [] if cache is not None else None
         ple_in = cache[-1] if (cache is not None and self.ple is not None) else None
         ple_out = None
@@ -364,7 +389,10 @@ class HydraOmega(nn.Module):
             if self.ple is not None and step == self.ple_layer:
                 x, ple_out = self._apply_ple_streams(x, tokens, ple_in)
             c_in = cache[step] if cache is not None else None
-            x, c_out = layer(x, c_in, loop_idx=0)
+            if self.cfg.value_residual and v0 is None:
+                x, c_out, v0 = layer(x, c_in, loop_idx=0, x0=x0, return_v=True)
+            else:
+                x, c_out = layer(x, c_in, loop_idx=0, v0=v0, x0=x0)
             if new_cache is not None:
                 new_cache.append(c_out)
             step += 1
@@ -387,21 +415,24 @@ class HydraOmega(nn.Module):
                 if self.ple is not None and loop_idx == 0 and step == self.ple_layer:
                     x, ple_out = self._apply_ple_streams(x, tokens, ple_in)
                 c_in = cache[step] if cache is not None else None
-                x, c_out = layer(x, c_in, loop_idx=loop_idx)
+                if self.cfg.value_residual and v0 is None:
+                    x, c_out, v0 = layer(x, c_in, loop_idx=loop_idx, x0=x0, return_v=True)
+                else:
+                    x, c_out = layer(x, c_in, loop_idx=loop_idx, v0=v0, x0=x0)
                 if new_cache is not None:
                     new_cache.append(c_out)
                 step += 1
 
             if return_all_exits:
                 # Ouro-style multi-exit readout at every loop step k = 1..K (training: cache is None)
-                x_exit, _ = self._run_coda(x, None, 0)
+                x_exit, _ = self._run_coda(x, None, 0, v0=v0, x0=x0)
                 all_exits.append(self._project_logits(x_exit))
 
         # 3. Coda (unlooped decoder from latent reasoning space to vocab logits)
         if return_all_exits:
             return all_exits, new_cache
 
-        x, coda_caches = self._run_coda(x, cache, step)
+        x, coda_caches = self._run_coda(x, cache, step, v0=v0, x0=x0)
         if new_cache is not None:
             new_cache.extend(coda_caches)
             if self.ple is not None:
@@ -422,6 +453,8 @@ class HydraOmega(nn.Module):
             x = x * mx.array(self.embed_scale, dtype=x.dtype)
         if self.use_mhc:
             x = mx.repeat(x[:, :, None, :], self.cfg.mhc_streams, axis=2)
+        x0 = x if self.cfg.x0_residual else None
+        v0 = None
         new_cache = [] if cache is not None else None
         ple_in = cache[-1] if (cache is not None and self.ple is not None) else None
         ple_out = None
@@ -431,7 +464,10 @@ class HydraOmega(nn.Module):
             if self.ple is not None and step == self.ple_layer:
                 x, ple_out = self._apply_ple_streams(x, tokens, ple_in)
             c_in = cache[step] if cache is not None else None
-            x, c_out = layer(x, c_in, loop_idx=0)
+            if self.cfg.value_residual and v0 is None:
+                x, c_out, v0 = layer(x, c_in, loop_idx=0, x0=x0, return_v=True)
+            else:
+                x, c_out = layer(x, c_in, loop_idx=0, v0=v0, x0=x0)
             if new_cache is not None:
                 new_cache.append(c_out)
             step += 1
@@ -450,12 +486,15 @@ class HydraOmega(nn.Module):
                 if self.ple is not None and loop_idx == 0 and step == self.ple_layer:
                     x, ple_out = self._apply_ple_streams(x, tokens, ple_in)
                 c_in = cache[step] if cache is not None else None
-                x, c_out = layer(x, c_in, loop_idx=loop_idx)
+                if self.cfg.value_residual and v0 is None:
+                    x, c_out, v0 = layer(x, c_in, loop_idx=loop_idx, x0=x0, return_v=True)
+                else:
+                    x, c_out = layer(x, c_in, loop_idx=loop_idx, v0=v0, x0=x0)
                 if new_cache is not None:
                     new_cache.append(c_out)
                 step += 1
 
-        x, coda_caches = self._run_coda(x, cache, step)
+        x, coda_caches = self._run_coda(x, cache, step, v0=v0, x0=x0)
         if new_cache is not None:
             new_cache.extend(coda_caches)
             if self.ple is not None:
@@ -671,22 +710,35 @@ class HydraOmega(nn.Module):
             x = x * mx.array(self.embed_scale, dtype=x.dtype)
         if self.use_mhc:
             x = mx.repeat(x[:, :, None, :], self.cfg.mhc_streams, axis=2)
+        x0 = x if self.cfg.x0_residual else None
+        v0 = None
         E = self.cfg.n_experts
         K = self.cfg.top_k
         target = 1.0 / E
         for idx, blk in enumerate(self.layers):
             if self.ple is not None and idx == self.ple_layer:
                 x, _ = self._apply_ple_streams(x, tokens, None)
+            if x0 is not None and blk.x0_scale is not None:
+                x = x + blk.x0_scale.astype(x.dtype) * x0
+            ret_v = self.cfg.value_residual and (v0 is None)
             if self.use_mhc:
                 x_in1, g1 = blk.mhc1.read(x)
                 xn1 = blk.ln1(x_in1)
-                gla_out, conv_delta, _ = blk.memory(xn1)
+                mr = blk.memory(xn1, v0=v0, return_v=ret_v)
+                if ret_v:
+                    gla_out, conv_delta, _, v0 = mr
+                else:
+                    gla_out, conv_delta, _ = mr
                 mid = blk.mhc1.write(x, conv_delta + gla_out, g1)
                 x_in2, g2 = blk.mhc2.read(mid)
                 xm = blk.ln2(x_in2)
             else:
                 xn1 = blk.ln1(x)
-                gla_out, conv_delta, _ = blk.memory(xn1)
+                mr = blk.memory(xn1, v0=v0, return_v=ret_v)
+                if ret_v:
+                    gla_out, conv_delta, _, v0 = mr
+                else:
+                    gla_out, conv_delta, _ = mr
                 mid = x + conv_delta + gla_out
                 xm = blk.ln2(mid)
             scores = blk.moe.router(xm).astype(mx.float32)

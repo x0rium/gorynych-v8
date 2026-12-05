@@ -89,6 +89,7 @@ class TitansMLPMemory(nn.Module):
         conv_taps: tuple[int, ...] = (0, 1, 2, 4, 8, 16, 32),
         res_scale: float = 1.0,
         n_pade_banks: int = 1,
+        use_value_residual: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
@@ -156,6 +157,7 @@ class TitansMLPMemory(nn.Module):
 
         # Optional per-head RMSNorm (disabled by default: Showdown 11 showed o_norm amplifies unmatched noise at HD=64!)
         self.o_norm = nn.RMSNorm(self.head_dim, eps=1e-5) if self.use_o_norm else None
+        self.v_res_logit = mx.full((n_heads,), -1.0, dtype=mx.float32) if use_value_residual else None
 
         # Learnable Signed Orthogonal Padé(3, 2) key/query feature map (runs on Metal kernel!)
         if gla_pade:
@@ -324,7 +326,9 @@ class TitansMLPMemory(nn.Module):
         xn1: mx.array,
         cache: TitansCache | None = None,
         loop_idx: int = 0,
-    ) -> tuple[mx.array, mx.array, TitansCache | None]:
+        v0: mx.array | None = None,
+        return_v: bool = False,
+    ):
         B, T, D = xn1.shape
         H, d, C = self.n_heads, self.head_dim, self.chunk_size
         compute_dtype = xn1.dtype
@@ -333,6 +337,10 @@ class TitansMLPMemory(nn.Module):
         q = self.wq(xc).reshape(B, T, H, d).transpose(0, 2, 1, 3)
         k = self.wk(xc).reshape(B, T, H, d).transpose(0, 2, 1, 3)
         v = self.wv(xc).reshape(B, T, H, d).transpose(0, 2, 1, 3)
+        v_raw = v if return_v else None
+        if v0 is not None and self.v_res_logit is not None:
+            lam = mx.sigmoid(self.v_res_logit.astype(mx.float32))[None, :, None, None].astype(v.dtype)
+            v = (1.0 - lam) * v + lam * v0.astype(v.dtype)
         q_hat, k_hat = self._feature_map_and_norm(q, k, loop_idx=loop_idx)
 
         q_f = q_hat.astype(mx.float32)
@@ -459,4 +467,6 @@ class TitansMLPMemory(nn.Module):
         if self.o_norm is not None:
             c_out = self.o_norm(c_out)
         ctx = c_out.transpose(0, 2, 1, 3).reshape(B, T, D)
+        if return_v:
+            return self.wo(ctx), conv_delta, new_cache, v_raw
         return self.wo(ctx), conv_delta, new_cache

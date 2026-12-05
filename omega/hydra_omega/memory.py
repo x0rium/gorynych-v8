@@ -63,6 +63,7 @@ class SlidingWindowAttention(nn.Module):
         bsa_block_size: int = 32,
         bsa_top_blocks: int = 0,
         res_scale: float = 1.0,
+        use_value_residual: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
@@ -92,6 +93,7 @@ class SlidingWindowAttention(nn.Module):
             self.q_norm = nn.RMSNorm(self.head_dim, eps=1e-5)
             self.k_norm = nn.RMSNorm(self.head_dim, eps=1e-5)
         self.rope = nn.RoPE(self.head_dim, traditional=False, base=rope_base)
+        self.v_res_logit = mx.full((self.n_kv_heads,), -1.0, dtype=mx.float32) if use_value_residual else None
 
     def init_cache(self, batch_size: int, dtype=mx.float32) -> SWACache:
         k_sum = (
@@ -260,13 +262,20 @@ class SlidingWindowAttention(nn.Module):
         xn1: mx.array,
         cache: SWACache | None = None,
         loop_idx: int = 0,
-    ) -> tuple[mx.array, mx.array, SWACache | None]:
+        v0: mx.array | None = None,
+        return_v: bool = False,
+    ):
         B, T, D = xn1.shape
         H, H_kv, HD, W = self.n_heads, self.n_kv_heads, self.head_dim, self.window
 
         q = self.wq(xn1).reshape(B, T, H, HD).transpose(0, 2, 1, 3)
         k = self.wk(xn1).reshape(B, T, H_kv, HD).transpose(0, 2, 1, 3)
         v = self.wv(xn1).reshape(B, T, H_kv, HD).transpose(0, 2, 1, 3)
+        v_raw = v if return_v else None
+        if v0 is not None and self.v_res_logit is not None:
+            v0_kv = mx.mean(v0.reshape(B, H_kv, self.n_rep, T, HD), axis=2) if v0.shape[1] != H_kv else v0
+            lam = mx.sigmoid(self.v_res_logit.astype(mx.float32))[None, :, None, None].astype(v.dtype)
+            v = (1.0 - lam) * v + lam * v0_kv.astype(v.dtype)
 
         if self.qk_norm:
             q = self.q_norm(q)
@@ -339,6 +348,8 @@ class SlidingWindowAttention(nn.Module):
                 new_cache = SWACache(k=k_full[:, :, -W:, :], v=v_full[:, :, -W:, :], pos=cache.pos + T)
 
         ctx = out.transpose(0, 2, 1, 3).reshape(B, T, D)
+        if return_v:
+            return self.wo(ctx), mx.zeros_like(xn1), new_cache, v_raw
         return self.wo(ctx), mx.zeros_like(xn1), new_cache
 
 
@@ -398,6 +409,7 @@ class HouseholderPadeMemory(nn.Module):
         conv_taps: tuple[int, ...] = (0, 1, 2, 4, 8, 16, 32),
         res_scale: float = 1.0,
         n_pade_banks: int = 1,
+        use_value_residual: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
@@ -493,6 +505,7 @@ class HouseholderPadeMemory(nn.Module):
         if output_gate:
             self.w_gate = nn.Linear(d_model, d_model, bias=False)
             self.w_gate.weight = mx.random.uniform(-s_d, s_d, shape=(d_model, d_model))
+        self.v_res_logit = mx.full((n_heads,), -1.0, dtype=mx.float32) if use_value_residual else None
 
         # Per-head Padé kernel coefficients: [H, 6] (or [n_pade_banks, H, 6]!)
         if gla_pade:
@@ -910,8 +923,10 @@ class HouseholderPadeMemory(nn.Module):
         xn1: mx.array,
         cache: LayerCache | None = None,
         loop_idx: int = 0,
-    ) -> tuple[mx.array, mx.array, LayerCache | None]:
-        """Returns (gla_out, conv_delta, new_cache) where mid = x_in + conv_delta + gla_out."""
+        v0: mx.array | None = None,
+        return_v: bool = False,
+    ):
+        """Returns (gla_out, conv_delta, new_cache) [and v_raw if return_v] where mid = x_in + conv_delta + gla_out."""
         B, T, D = xn1.shape
         H, DK, DV = self.n_heads, self.key_dim, self.head_dim
 
@@ -929,6 +944,11 @@ class HouseholderPadeMemory(nn.Module):
             q = self.wq(xc).reshape(B, T, H, DK).transpose(0, 2, 1, 3)
             k = self.wk(xc).reshape(B, T, nh, H, DK).transpose(0, 3, 1, 2, 4).reshape(B, H, T * nh, DK)
             v = self.wv(xc).reshape(B, T, nh, H, DV).transpose(0, 3, 1, 2, 4).reshape(B, H, T * nh, DV)
+        v_raw = (v[:, :, 0::nh, :] if nh > 1 else v) if return_v else None
+        if v0 is not None and self.v_res_logit is not None:
+            lam = mx.sigmoid(self.v_res_logit.astype(mx.float32))[None, :, None, None].astype(v.dtype)
+            v0_m = mx.repeat(v0, nh, axis=2) if nh > 1 else v0
+            v = (1.0 - lam) * v + lam * v0_m.astype(v.dtype)
         o_gate = self.w_gate(xc) if self.output_gate else None
         beta = (self.beta_scale * mx.sigmoid(self.w_beta(xc))).reshape(B, T, nh, H).transpose(0, 3, 1, 2).reshape(B, H, T * nh)
         log_alpha = (
@@ -1066,4 +1086,6 @@ class HouseholderPadeMemory(nn.Module):
         gla_out = self.wo(ctx)
 
         new_cache = LayerCache(ring=new_ring, S=S_new, pos=cache.pos + T, step_history=step_history) if cache is not None else None
+        if return_v:
+            return gla_out, conv_delta, new_cache, v_raw
         return gla_out, conv_delta, new_cache

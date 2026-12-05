@@ -44,6 +44,8 @@ class OmegaConfig:
     titans_chunk_size: int = 16          # Chunkwise closed-form TTT-MLP update size C
     titans_momentum: bool = True         # Titans surprise momentum (M1, M2)
     mhc_streams: int = 1                 # DeepSeek-V4 Manifold-Constrained Hyper-Connections (1=standard, 4=Sinkhorn Birkhoff!)
+    value_residual: bool = False         # Showdown 30: ResFormer / Modded-NanoGPT cross-layer Value-Residual (v_l = (1-lam)*v_l + lam*v_0)
+    x0_residual: bool = False            # Showdown 30: Modded-NanoGPT learnable per-layer x_0 embedding anchor residual
     beta_bias: float = -0.5       # Initial write/reflection gate bias (-0.5 v3-v6; -1.2 v7 sparser writes)
     gla_pade: bool = True         # Learnable Padé(3,2) key/query kernel
     signed_keys: bool = False     # v6+: Full signed S^{DK-1} orthogonal Padé keys
@@ -102,6 +104,25 @@ class OmegaConfig:
             shared_ffn_dim=1024, use_swiglu=False, moe_balance=True,
             gated_decay=True, signed_keys=True, tie_embeddings=True,
         )
+
+    @classmethod
+    def gorynych_v65_45m(cls, vocab_size: int = 50257, n_mtp_heads: int = 2) -> "OmegaConfig":
+        """~45.1M active (+33.7M PLE) Showdown 30 Flagship «Горыныч v6.5»:
+        4x DeltaNet DK=128 + 1x Cayley SO(d) K12b + 1x Titans-MLP K13 + 2x Pre-RoPE BSA
+        + 4-stream Sinkhorn mHC K14 + ResFormer Value-Residual + x0_residual + MTP-2!
+        Hits Val@1K=69.64, Val@8K=61.76 (4.86x vs DeepSeek-V4-Mini), NIAH 8K=+1.543, 1.48x SpecDecode.
+        """
+        cfg = cls.gorynych_45m(vocab_size=vocab_size)
+        cfg.givens_layers = (1,)
+        cfg.titans_layers = (5,)
+        cfg.titans_hidden_mult = 1.0
+        cfg.titans_chunk_size = 16
+        cfg.titans_momentum = True
+        cfg.mhc_streams = 4
+        cfg.value_residual = True
+        cfg.x0_residual = True
+        cfg.n_mtp_heads = n_mtp_heads
+        return cfg
 
     @classmethod
     def gorynych_125m(cls, vocab_size: int = 32768) -> "OmegaConfig":

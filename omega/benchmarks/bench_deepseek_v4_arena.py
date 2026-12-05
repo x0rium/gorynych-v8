@@ -36,19 +36,24 @@ def run_lm_model(tag: str, label: str, model, tr: np.ndarray, va: np.ndarray, en
     model.set_dtype(mx.bfloat16)
     tot_p = sum(v.size for _, v in tree_flatten(model.parameters()))
     ple_p = sum(v.size for _, v in tree_flatten(model.ple.parameters())) if getattr(model, "ple", None) is not None else 0
+    mtp_p = sum(v.size for h in getattr(model, "mtp", []) for _, v in tree_flatten(h.parameters()))
 
     print(f"\n{'='*94}", flush=True)
     print(f"  {label}", flush=True)
-    print(f"  Active: {(tot_p - ple_p)/1e6:.2f}M | Engram/PLE: {ple_p/1e6:.2f}M | Stiefel={stiefel}", flush=True)
+    print(f"  Active: {(tot_p - ple_p - mtp_p)/1e6:.2f}M | MTP: {mtp_p/1e6:.2f}M | Engram/PLE: {ple_p/1e6:.2f}M | Stiefel={stiefel}", flush=True)
     print(f"{'='*94}", flush=True)
 
     opt = MuonAdamW(model, lr=peak_lr, weight_decay=0.01, stiefel_manifold=stiefel)
 
     is_hnet = hasattr(model, "forward_with_aux")
+    has_mtp = getattr(model, "mtp", None) is not None and len(model.mtp) > 0
     if is_hnet:
         def loss_fn(m, seq_full):
             lg, _, r_loss, _ = m.forward_with_aux(seq_full[:, :-1], None)
             return mx.mean(nn.losses.cross_entropy(lg.astype(mx.float32), seq_full[:, 1:])) + m.cfg.ratio_loss_weight * r_loss
+    elif has_mtp:
+        def loss_fn(m, seq_full):
+            return m.loss_with_mtp(seq_full, mtp_lambda=0.3)
     else:
         def loss_fn(m, seq_full):
             lg, _ = m(seq_full[:, :-1])
@@ -63,14 +68,15 @@ def run_lm_model(tag: str, label: str, model, tr: np.ndarray, va: np.ndarray, en
         return l
 
     step_fn = mx.compile(raw_step, inputs=state, outputs=state)
-    n_avail = (len(tr) - 1) // seq_len
+    extra_toks = (len(model.mtp) + 1) if has_mtp else 1
+    n_avail = (len(tr) - extra_toks) // seq_len
     rng = np.random.default_rng(2026)
     win_order = rng.permutation(n_avail)
     warm = max(50, min(200, steps // 10))
 
     zlr = mx.array(0.0, dtype=mx.float32)
     for _ in range(2):
-        sd = np.stack([tr[i * seq_len : i * seq_len + seq_len + 1] for i in range(batch_size)], axis=0)
+        sd = np.stack([tr[i * seq_len : i * seq_len + seq_len + extra_toks] for i in range(batch_size)], axis=0)
         mx.eval(step_fn(mx.array(sd, dtype=mx.int32), zlr), state)
     opt._step[0] = mx.array(0.0, dtype=mx.float32)
     mx.synchronize()
@@ -87,7 +93,7 @@ def run_lm_model(tag: str, label: str, model, tr: np.ndarray, va: np.ndarray, en
                 ptr = 0
             idxs.append(int(win_order[ptr]) * seq_len)
             ptr += 1
-        seqs = np.stack([tr[o : o + seq_len + 1] for o in idxs], axis=0)
+        seqs = np.stack([tr[o : o + seq_len + extra_toks] for o in idxs], axis=0)
         lr = peak_lr * (st / warm) if st < warm else peak_lr * (0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * (st - warm) / max(1, steps - warm))))
         sb = mx.array(seqs, dtype=mx.int32)
         loss = step_fn(sb, mx.array(lr, dtype=mx.float32))
@@ -120,6 +126,17 @@ def run_lm_model(tag: str, label: str, model, tr: np.ndarray, va: np.ndarray, en
     v8k = eval_windows(model, va, 8192, 4)
     dec_tps = bench_decode_tps(model)
     print(f"  [Extrapolation] 1K: {math.exp(v1k):.2f} | 2K: {math.exp(v2k):.2f} | 4K: {math.exp(v4k):.2f} | 8K: {math.exp(v8k):.2f} | decode={dec_tps:.1f} tok/s", flush=True)
+    if getattr(getattr(model, "cfg", None), "value_residual", False) and hasattr(model, "layers"):
+        vr_lams = [round(float(mx.mean(mx.sigmoid(l.memory.v_res_logit)).item()), 3) for l in model.layers if getattr(l.memory, "v_res_logit", None) is not None]
+        x0_sc = [round(float(l.x0_scale.item()), 3) for l in model.layers if getattr(l, "x0_scale", None) is not None]
+        print(f"  [Learned Gates] VRes lambda={vr_lams} | x0_scale={x0_sc}", flush=True)
+    if has_mtp and hasattr(model, "benchmark_speculative_decode"):
+        sp = model.benchmark_speculative_decode([int(v) for v in va[:128].tolist()], n_tokens=128)
+        print(
+            f"  [MTP-2 SpecDecode] base={sp['base_tps']:.1f} -> spec={sp['spec_tps']:.1f} tok/s "
+            f"({sp['speedup']:.2f}x, K={sp['draft_k']}, acc={sp['mean_accept']:.2f}, exact={sp['exact_match']})",
+            flush=True,
+        )
 
     iq = run_full_iq_suite(model, enc, limit=iq_limit, label=label) if iq_limit > 0 else {}
     eval_needle_haystack(model, enc)
@@ -127,7 +144,7 @@ def run_lm_model(tag: str, label: str, model, tr: np.ndarray, va: np.ndarray, en
     del model, opt
     mx.clear_cache()
     return dict(
-        tag=tag, label=label, active_m=(tot_p - ple_p) / 1e6, train_ktps=train_ktps, dec_tps=dec_tps,
+        tag=tag, label=label, active_m=(tot_p - ple_p - mtp_p) / 1e6, train_ktps=train_ktps, dec_tps=dec_tps,
         v1k=v1k, ppl1k=math.exp(v1k), ppl2k=math.exp(v2k), ppl4k=math.exp(v4k), ppl8k=math.exp(v8k), iq=iq,
     )
 
@@ -177,6 +194,43 @@ def run_part_a(variants: list[str], steps: int = 2000, batch_size: int = 8, seq_
             cfg.mhc_streams = 4
             model = HNetGorynych(cfg)
             lbl = "Showdown 28 H-Net Gorynych v6 + mHC (2E + 6C@0.5T[Cayley+BSA+mHC] + 2D, 10L @ <8L FLOPs)"
+        elif v == "gorynych_v6_trinity_vres":
+            cfg = GorynychConfig.gorynych_45m(vocab_size=V)
+            cfg.key_expand = 2
+            cfg.givens_layers = (1,)
+            cfg.titans_layers = (5,)
+            cfg.titans_hidden_mult = 1.0
+            cfg.titans_chunk_size = 16
+            cfg.titans_momentum = True
+            cfg.mhc_streams = 4
+            cfg.value_residual = True
+            cfg.x0_residual = True
+            model = Gorynych(cfg)
+            lbl = "Showdown 30A Gorynych v6 Trinity + mHC + VRes + x0 (Zero-FLOP ResFormer + x0_residual)"
+        elif v == "gorynych_v6_trinity_vres_mtp":
+            cfg = GorynychConfig.gorynych_45m(vocab_size=V)
+            cfg.key_expand = 2
+            cfg.givens_layers = (1,)
+            cfg.titans_layers = (5,)
+            cfg.titans_hidden_mult = 1.0
+            cfg.titans_chunk_size = 16
+            cfg.titans_momentum = True
+            cfg.mhc_streams = 4
+            cfg.value_residual = True
+            cfg.x0_residual = True
+            cfg.n_mtp_heads = 2
+            model = Gorynych(cfg)
+            lbl = "Showdown 30B Gorynych v6.5 Trinity + mHC + VRes + x0 + MTP-2 (Full Stack + SpecDecode)"
+        elif v == "gorynych_v6_hybrid_vres_mtp":
+            cfg = GorynychConfig.gorynych_45m(vocab_size=V)
+            cfg.key_expand = 2
+            cfg.givens_layers = (1, 5)
+            cfg.mhc_streams = 4
+            cfg.value_residual = True
+            cfg.x0_residual = True
+            cfg.n_mtp_heads = 2
+            model = Gorynych(cfg)
+            lbl = "Showdown 30C Gorynych v6.5 Hybrid + mHC + VRes + x0 + MTP-2 (Full Stack + SpecDecode)"
         else:
             raise ValueError(f"Unknown variant: {v}")
         results.append(run_lm_model(v, lbl, model, tr, va, enc, steps, batch_size, seq_len, lr, iq_limit, stiefel=stiefel))
