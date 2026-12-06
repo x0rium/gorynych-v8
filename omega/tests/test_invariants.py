@@ -357,6 +357,9 @@ def main():
     test_k15_flash_topk_vjp()
     test_gorynych_v8_fprm_symtopk()
 
+    # Showdown 38 (Breakthrough #1): Progressive Architectural Grafting («Корабль Тесея» -> Zero-Teacher Detach)
+    test_progressive_grafting()
+
     print("\nALL MATHEMATICAL INVARIANTS PASSED!")
 
 
@@ -1673,6 +1676,71 @@ def test_gorynych_v8_fprm_symtopk():
     norm_k8 = float(mx.sqrt(mx.mean(lg_k8.astype(mx.float32) ** 2)).item())
     assert norm_k8 < 50.0 and not bool(mx.any(mx.isnan(lg_k8)).item()), f"FPRM blew up at K=8: {norm_k8}"
     print(f"[TEST] Showdown 37 v8 FPRM+SymTopK  | K=8 RMS={norm_k8:.2f} (bounded!) | WaveHalt=OK | 0-RoPE Flash-TopK OK")
+
+
+def test_progressive_grafting():
+    from hydra_omega.optim.grafting import (
+        extract_teacher_checkpoints,
+        forward_grafted_logits,
+        graft_stage_loss,
+    )
+
+    mx.random.seed(3838)
+    # Toy 6L teacher -> 4L Gorynych v8 student (2 stages: 50% grafted -> 100% autonomous -> Zero-Teacher!)
+    t_cfg = OmegaConfig(
+        vocab_size=256, d_model=128, n_layers=6, n_heads=4, key_expand=1,
+        swa_every=3, swa_window=16, swa_kv_heads=2, qk_norm=True,
+        mhc_streams=1, ple_layer=-1, n_experts=4, top_k=2, shared_ffn_dim=128,
+        gated_decay=True, signed_keys=True, tie_embeddings=True,
+    )
+    s_cfg = OmegaConfig(
+        vocab_size=256, d_model=128, n_layers=4, n_heads=4, key_expand=1,
+        givens_layers=(1,), titans_layers=(2,), titans_hidden_mult=1.0, titans_chunk_size=16,
+        titans_momentum=True, titans_polar_muon=True, titans_polar_ns_steps=3,
+        mhc_streams=4, value_residual=True, canon_conv=True,
+        swa_every=4, swa_kv_heads=2, use_sym_topk=True, sym_topk_k=12, sym_topk_rel_dist=6,
+        ple_layer=-1, n_experts=4, top_k=2, shared_ffn_dim=128,
+        gated_decay=True, signed_keys=True, tie_embeddings=True,
+    )
+    teacher = HydraOmega(t_cfg)
+    student = HydraOmega(s_cfg)
+    # Share embeddings & freeze teacher (exact grafting setup)
+    student.tok_emb.weight = teacher.tok_emb.weight
+    student.ln_f.weight = teacher.ln_f.weight
+    teacher.freeze()
+    student.freeze(keys=["tok_emb", "ln_f"], recurse=False)
+    mx.eval(teacher.parameters(), student.parameters())
+
+    seq = mx.random.randint(0, 256, shape=(2, 33), dtype=mx.int32)
+    xb, yb = seq[:, :-1], seq[:, 1:]
+    taps = extract_teacher_checkpoints(teacher, xb, tap_layers=(2, 5))
+
+    # Stage 1: 50% grafted (student[:2] -> teacher[3:]) -> verify non-zero grads flow through frozen teacher tail!
+    lg1 = nn.value_and_grad(
+        student,
+        lambda s, x, y, ht: graft_stage_loss(s, teacher, x, y, n_student_layers=2, teacher_start_layer=3, h_teacher_target=ht),
+    )
+    l1_0, g1 = lg1(student, xb, yb, taps[0])
+    mx.eval(l1_0, g1)
+    fg1 = dict(tree_flatten(g1))
+    s1_nz = sum(1 for k, g in fg1.items() if k.startswith("layers.0.") or k.startswith("layers.1.") and float(mx.max(mx.abs(g)).item()) > 0.0)
+    assert s1_nz > 50, f"Grads failed to flow through frozen teacher tail into Stage 1 student: {s1_nz}"
+
+    # Stage 2: 100% replaced (student[:4], ZERO teacher layers!) -> exact parity with student(xb)!
+    lg_graft, _ = forward_grafted_logits(student, teacher, xb, n_student_layers=4, teacher_start_layer=6)
+    lg_pure, _ = student(xb)
+    detach_diff = float(mx.max(mx.abs(lg_graft - lg_pure)).item())
+    assert detach_diff == 0.0, f"100% grafted student != pure autonomous student: {detach_diff}"
+
+    # Verify optimization drops loss cleanly on Stage 1
+    opt = MuonAdamW(student, lr=3e-3)
+    opt.update(student, g1)
+    for _ in range(4):
+        l1_end, g_cur = lg1(student, xb, yb, taps[0])
+        opt.update(student, g_cur)
+    mx.eval(l1_end, student.parameters())
+    assert float(l1_end.item()) < float(l1_0.item())
+    print(f"[TEST] Showdown 38 Graft-Theseus    | Stage1 Grads={s1_nz} | 100%==Autonomous={detach_diff:.1e} | Loss {float(l1_0.item()):.3f}->{float(l1_end.item()):.3f} OK")
 
 
 if __name__ == "__main__":
