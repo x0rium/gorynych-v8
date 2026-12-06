@@ -1041,6 +1041,7 @@ class FineGrainedSparseMoE(nn.Module):
         self.group_size = expert_dim // pade_groups
         self.moe_balance = moe_balance
         self.capacity_factor = capacity_factor
+        self.exact_capacity = False
 
         self.router = nn.Linear(d_model, n_experts, bias=False)
         nn.init.uniform_(self.router.weight, -0.4 / math.sqrt(d_model), 0.4 / math.sqrt(d_model))
@@ -1082,13 +1083,13 @@ class FineGrainedSparseMoE(nn.Module):
             order = torch.argsort(flat_e)
             e_sorted = flat_e[order]
             counts = torch.bincount(e_sorted, minlength=E)
-            if self.training:
+            if self.training and (not self.exact_capacity):
                 C = max(16, int(math.ceil((M / E) * self.capacity_factor)))
             elif N <= 32:
                 # Each token picks K distinct experts -> max per-expert count <= N (ZERO drop, ZERO GPU->CPU sync!)
                 C = max(1, N)
             else:
-                # Exact zero-drop capacity during long eval/prefill (100% causal & MLX-exact!)
+                # Exact zero-drop capacity during eval/RLVR (100% causal & MLX-exact!)
                 C = max(1, int(counts.max().item()))
             starts = torch.cumsum(counts, dim=0) - counts
             local_pos = torch.arange(M, device=x.device) - starts[e_sorted]
