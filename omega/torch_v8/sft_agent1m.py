@@ -87,23 +87,29 @@ def make_length_bucketed_batches(items: list[tuple[list[int], int]], rng: random
     for cap, rows in buckets.items():
         rng.shuffle(rows)
         bs = bs_map[cap]
-        for s in range(0, len(rows), bs):
+        for s in range(0, len(rows) - bs + 1, bs):
             batches.append(rows[s : s + bs])
     rng.shuffle(batches)
     return batches
 
 
 def collate_sft_batch(batch: list[tuple[list[int], int]], pad_id: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pad to next multiple of 64 (optimal for PolarTitans chunk_size=64!), mask prompt + pad with -100."""
+    """Pad to one of 4 FIXED power-of-2 bucket lengths (512, 1024, 2048, 4096) for zero torch.compile thrashing!"""
     max_t = max(len(seq) - 1 for seq, _ in batch)
-    T = ((max_t + 63) // 64) * 64
+    if max_t <= 512:
+        T = 512
+    elif max_t <= 1024:
+        T = 1024
+    elif max_t <= 2048:
+        T = 2048
+    else:
+        T = 4096
     B = len(batch)
     xb = torch.full((B, T), pad_id, dtype=torch.long)
     yb = torch.full((B, T), -100, dtype=torch.long)
     for i, (seq, p_len) in enumerate(batch):
         n = len(seq) - 1
         xb[i, :n] = torch.tensor(seq[:-1], dtype=torch.long)
-        # Target at pos t predicts seq[t+1]; response starts at seq[p_len] -> target index p_len - 1!
         start_y = max(0, p_len - 1)
         yb[i, start_y:n] = torch.tensor(seq[start_y + 1 :], dtype=torch.long)
     return xb, yb
@@ -145,6 +151,7 @@ def main():
     device = torch.device("cuda")
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
+    torch._dynamo.config.cache_size_limit = 32
 
     init_dir = Path(args.init_ckpt)
     data_dir = Path(args.data_dir)
@@ -171,8 +178,8 @@ def main():
     missing, unexpected = model.load_state_dict(sd, strict=True)
     print(f"[SFT] Loaded base checkpoint strictly (518/518 keys) from {init_dir}", flush=True)
 
-    # Note: dynamic bucket lengths (512/1024/2048/4096) -> skip compile_hotpaths or compile only fixed ops
-    # Keeping eager + FLA Triton + Triton K15 is super fast (~250ms/batch) with ZERO recompiles across buckets!
+    # Only 4 fixed bucket lengths (512, 1024, 2048, 4096) -> compile_hotpaths gives ~4-5x speedup!
+    model.compile_hotpaths()
     opt = MuonAdamW(model, lr=args.lr, weight_decay=0.01)
 
     all_batches = []
@@ -242,6 +249,10 @@ def main():
             g_acc = 0
             ema = loss_acc if ema is None else (0.92 * ema + 0.08 * loss_acc)
             loss_acc = 0.0
+
+            if step % 25 == 0 and step % args.eval_every != 0 and step != total_steps:
+                dt = time.perf_counter() - t0
+                print(f"  step {step:4d}/{total_steps} | ema={ema:.4f} | lr={lr:.2e} | {dt/60:5.1f}m", flush=True)
 
             if step % args.eval_every == 0 or step == total_steps:
                 v_nll = eval_sft_val(model, val_batches, device)
