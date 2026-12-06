@@ -75,6 +75,11 @@ class OmegaConfig:
     sparse_pade_glu: bool = True  # Per-expert learnable Padé(3,2) activation vs fixed SiLU
     keep_butterfly_moe: bool = False  # Optional parallel Butterfly-2 MoE alongside FineGrainedSparseMoE
     n_mtp_heads: int = 0          # Multi-Token Prediction heads (0 = off; 2 = t+1,t+2,t+3 + SpecDecode)
+    use_jepa: bool = False        # Showdown 33: Training-only Causal LeJEPA + SIGReg latent world-model head
+    jepa_dim: int = 256           # LeJEPA latent embedding dimension d_z (0 inference cost)
+    jepa_horizons: tuple[int, ...] = (2, 4, 8)  # Multi-horizon future latent targets Z_{t+h}
+    jepa_sigreg_weight: float = 0.05  # SIGReg isotropic Gaussian weight inside LeJEPA loss
+    jepa_lambda: float = 0.20     # Weight of auxiliary Causal LeJEPA loss relative to CE
 
     # ------------------------------------------------------------------
     # 5. Looped Reasoning Sandwich (Prelude | K x Core | Coda)

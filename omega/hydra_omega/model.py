@@ -20,6 +20,7 @@ from .blocks.attn_res import DepthAttnRes, InklingCrossPassGate
 from .blocks.canon import CausalCanonConv1D
 from .blocks.ffn import SharedDenseFFN
 from .blocks.fwht import Butterfly2PadeMoE
+from .blocks.jepa import CausalLeJEPAHead
 from .blocks.mhc import ManifoldHyperConnection
 from .blocks.mtp import MTPHead
 from .blocks.ple import PLECache, PatternLookupEmbedding
@@ -284,6 +285,17 @@ class HydraOmega(nn.Module):
             else []
         )
 
+        self.jepa = (
+            CausalLeJEPAHead(
+                d_model=cfg.d_model,
+                latent_dim=cfg.jepa_dim,
+                horizons=cfg.jepa_horizons,
+                sigreg_weight=cfg.jepa_sigreg_weight,
+            )
+            if cfg.use_jepa
+            else None
+        )
+
         self.ln_f = nn.RMSNorm(cfg.d_model, eps=1e-5)
         self.tie_embeddings = cfg.tie_embeddings
         if not cfg.tie_embeddings:
@@ -535,6 +547,17 @@ class HydraOmega(nn.Module):
             lg_k = self._project_logits(h_cur)
             l_mtp = l_mtp + mx.mean(nn.losses.cross_entropy(lg_k.astype(mx.float32), seq_full[:, 2 + k : T + 2 + k]))
         return l_main + (mtp_lambda / K) * l_mtp
+
+    def loss_with_jepa(self, tokens: mx.array, targets: mx.array, jepa_lambda: float | None = None) -> mx.array:
+        """Joint Next-Token Cross-Entropy + Training-Only Causal LeJEPA (SIGReg) world-model loss."""
+        h, _ = self.forward_hidden(tokens)
+        logits = self._project_logits(h)
+        l_ce = mx.mean(nn.losses.cross_entropy(logits.astype(mx.float32), targets))
+        if self.jepa is None:
+            return l_ce
+        lam = self.cfg.jepa_lambda if jepa_lambda is None else jepa_lambda
+        l_jepa, _, _ = self.jepa(h)
+        return l_ce + lam * l_jepa
 
     def speculative_generate(
         self,

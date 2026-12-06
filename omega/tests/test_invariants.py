@@ -341,6 +341,9 @@ def main():
     # Phase 2 Architecture Invariant: Unified backbone (__call__ == forward_hidden) + exact cache accounting + presets
     test_unified_backbone_and_cache_accounting()
 
+    # Showdown 33: Causal LeJEPA + SIGReg (Epps-Pulley isotropic Gaussian regularizer, 0 EMA, 0 inference cost)
+    test_causal_lejepa_sigreg()
+
     print("\nALL MATHEMATICAL INVARIANTS PASSED!")
 
 
@@ -1336,6 +1339,67 @@ def test_unified_backbone_and_cache_accounting():
     cb3 = m.cache_bytes(batch_size=1, dtype_bytes=2, n_loops=3)
     assert cb3 > cb2 > 0, f"Invalid cache_bytes: K=2 -> {cb2}, K=3 -> {cb3}"
     print(f"[TEST] Unified Backbone & Cache     | call==fwd_hidden diff={diff:.1e} | Cache K2={cb2//1024}KB K3={cb3//1024}KB OK")
+
+
+def test_causal_lejepa_sigreg():
+    import math
+    from hydra_omega.blocks.jepa import sigreg_epps_pulley
+
+    mx.random.seed(3333)
+    # 1. SIGReg must cleanly distinguish true N(0, I) from collapsed & rank-1 representations
+    z_gauss = mx.random.normal((512, 128), dtype=mx.float32)
+    z_const = mx.ones((512, 128), dtype=mx.float32) * 0.5
+    v_dir = mx.random.normal((1, 128), dtype=mx.float32)
+    z_rank1 = mx.random.normal((512, 1), dtype=mx.float32) * v_dir
+    s_gauss = float(sigreg_epps_pulley(z_gauss, n_slices=256).item())
+    s_const = float(sigreg_epps_pulley(z_const, n_slices=256).item())
+    s_rank1 = float(sigreg_epps_pulley(z_rank1, n_slices=256).item())
+    assert s_gauss < 3.0, f"SIGReg too high on true N(0,I): {s_gauss}"
+    assert s_const > 50.0, f"SIGReg failed to penalize collapsed constant embeddings: {s_const}"
+    assert s_rank1 > 20.0, f"SIGReg failed to penalize rank-1 collapse: {s_rank1}"
+
+    # 2. Full Gorynych v7 + Causal LeJEPA: compiled BF16 training, non-zero grads, no collapse, exact Prefill==Decode
+    cfg = OmegaConfig(
+        vocab_size=256, d_model=128, n_layers=4, n_heads=4, key_expand=1,
+        givens_layers=(1,), titans_layers=(2,), titans_hidden_mult=1.0, titans_chunk_size=16, titans_momentum=True,
+        mhc_streams=4, value_residual=True, x0_residual=False, canon_conv=True,
+        swa_every=4, swa_window=16, swa_kv_heads=2, qk_norm=True, rope_base=1_000_000.0,
+        bsa_block_size=8, bsa_top_blocks=2, ple_layer=1, ple_table_size=2048, ple_dim=32,
+        n_experts=4, top_k=2, moe_balance=True, shared_ffn_dim=128,
+        gated_decay=True, signed_keys=True, tie_embeddings=True,
+        use_jepa=True, jepa_dim=64, jepa_horizons=(2, 4, 8), jepa_sigreg_weight=0.05, jepa_lambda=0.20,
+    )
+    test_causality_and_prefill_decode_equivalence(cfg, "Showdown 33 v7+LeJEPA", seq_len=64)
+
+    m = HydraOmega(cfg)
+    m.set_dtype(mx.bfloat16)
+    mx.eval(m.parameters())
+    opt = MuonAdamW(m, lr=3e-3)
+    seq = mx.random.randint(0, 256, shape=(2, 65), dtype=mx.int32)
+    lg_fn = nn.value_and_grad(m, lambda mod, s: mod.loss_with_jepa(s[:, :-1], s[:, 1:]))
+    l0, g0 = lg_fn(m, seq)
+    mx.eval(l0, g0)
+    fg = dict(tree_flatten(g0))
+    jepa_nz = sum(1 for k, g in fg.items() if k.startswith("jepa.") and float(mx.max(mx.abs(g)).item()) > 0.0)
+    assert jepa_nz >= 7, f"Expected non-zero grads across all jepa projections/predictors, got {jepa_nz}"
+
+    state = [m.state, opt.state]
+    step_fn = mx.compile(
+        lambda s: (lambda r: (opt.update(m, r[1]), r[0])[1])(lg_fn(m, s)),
+        inputs=state, outputs=state,
+    )
+    for _ in range(8):
+        l1 = step_fn(seq)
+        mx.eval(l1, state)
+    assert float(l1.item()) < float(l0.item()), f"Compiled LeJEPA loss did not decrease: {l0.item()} -> {l1.item()}"
+    h_end, _ = m.forward_hidden(seq[:, :-1])
+    _, pred_l, sig_l = m.jepa(h_end)
+    mx.eval(pred_l, sig_l)
+    assert math.isfinite(float(pred_l.item())) and float(sig_l.item()) < 30.0, f"Unhealthy LeJEPA state: pred={pred_l.item()}, sig={sig_l.item()}"
+    print(
+        f"[TEST] Showdown 33 LeJEPA+SIGReg    | SIG(N0I={s_gauss:.2f}, Const={s_const:.1f}, R1={s_rank1:.1f}) "
+        f"| JepaG={jepa_nz} | Loss {float(l0.item()):.3f}->{float(l1.item()):.3f} (pred={float(pred_l.item()):.2f}, sig={float(sig_l.item()):.2f}) OK"
+    )
 
 
 if __name__ == "__main__":

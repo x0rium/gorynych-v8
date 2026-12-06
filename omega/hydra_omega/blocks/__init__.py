@@ -4,6 +4,7 @@ from .attn_res import DepthAttnRes, InklingCrossPassGate
 from .canon import CausalCanonConv1D
 from .ffn import SharedDenseFFN
 from .fwht import Butterfly2PadeMoE, fwht
+from .jepa import CausalLeJEPAHead, sigreg_epps_pulley
 from .mhc import ManifoldHyperConnection, sinkhorn_knopp
 from .mtp import Eagle3DraftModel, MTPHead
 from .pade import PADE_ARCHETYPES, PADE_UNIFORM_INIT, init_expert_pade, init_gla_pade, pade_positive_kernel, pade_rational
@@ -19,6 +20,8 @@ __all__ = [
     "SharedDenseFFN",
     "Butterfly2PadeMoE",
     "fwht",
+    "CausalLeJEPAHead",
+    "sigreg_epps_pulley",
     "FineGrainedSparseMoE",
     "PatternLookupEmbedding",
     "PLECache",

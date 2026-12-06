@@ -36,6 +36,7 @@ def run_lm_model(tag: str, label: str, model, tr: np.ndarray, va: np.ndarray, en
     tot_p = sum(v.size for _, v in tree_flatten(model.parameters()))
     ple_p = sum(v.size for _, v in tree_flatten(model.ple.parameters())) if getattr(model, "ple", None) is not None else 0
     mtp_p = sum(v.size for h in getattr(model, "mtp", []) for _, v in tree_flatten(h.parameters()))
+    jepa_p = sum(v.size for _, v in tree_flatten(model.jepa.parameters())) if getattr(model, "jepa", None) is not None else 0
     # Compute exact per-token active backbone params (for FineGrainedSparseMoE, only top_k/E routed experts are active!)
     inactive_moe_p = 0
     for layer in getattr(model, "layers", []):
@@ -43,13 +44,13 @@ def run_lm_model(tag: str, label: str, model, tr: np.ndarray, va: np.ndarray, en
         if moe is not None and hasattr(moe, "w_gu"):
             routed_tot = moe.w_gu.size + moe.w_down.size
             inactive_moe_p += int(routed_tot * (moe.n_experts - moe.top_k) / moe.n_experts)
-    bb_tot = tot_p - ple_p - mtp_p
+    bb_tot = tot_p - ple_p - mtp_p - jepa_p
     bb_act = bb_tot - inactive_moe_p
 
     print(f"\n{'='*94}", flush=True)
     print(f"  {label}", flush=True)
     print(
-        f"  Active: {bb_act/1e6:.2f}M (Total BB: {bb_tot/1e6:.2f}M) | MTP: {mtp_p/1e6:.2f}M | Engram/PLE: {ple_p/1e6:.2f}M | Stiefel={stiefel}",
+        f"  Active: {bb_act/1e6:.2f}M (Total BB: {bb_tot/1e6:.2f}M) | MTP: {mtp_p/1e6:.2f}M | JEPA(train-only): {jepa_p/1e6:.2f}M | Engram/PLE: {ple_p/1e6:.2f}M | Stiefel={stiefel}",
         flush=True,
     )
     print(f"{'='*94}", flush=True)
@@ -58,6 +59,7 @@ def run_lm_model(tag: str, label: str, model, tr: np.ndarray, va: np.ndarray, en
 
     is_hnet = hasattr(model, "forward_with_aux")
     has_mtp = getattr(model, "mtp", None) is not None and len(model.mtp) > 0
+    has_jepa = getattr(model, "jepa", None) is not None
     if is_hnet:
         def loss_fn(m, seq_full):
             lg, _, r_loss, _ = m.forward_with_aux(seq_full[:, :-1], None)
@@ -65,6 +67,9 @@ def run_lm_model(tag: str, label: str, model, tr: np.ndarray, va: np.ndarray, en
     elif has_mtp:
         def loss_fn(m, seq_full):
             return m.loss_with_mtp(seq_full, mtp_lambda=0.3)
+    elif has_jepa:
+        def loss_fn(m, seq_full):
+            return m.loss_with_jepa(seq_full[:, :-1], seq_full[:, 1:])
     else:
         def loss_fn(m, seq_full):
             lg, _ = m(seq_full[:, :-1])
@@ -148,6 +153,17 @@ def run_lm_model(tag: str, label: str, model, tr: np.ndarray, va: np.ndarray, en
             ik_g = [round(float(mx.mean(mx.abs(mx.tanh(ig.gate))).item()), 3) for ig in model.inkling_gates]
             extra_g += f" | InklingGate={ik_g}"
         print(f"  [Learned Gates] VRes lambda={vr_lams} | x0_scale={x0_sc}{extra_g}", flush=True)
+    if has_jepa:
+        h_diag, _ = model.forward_hidden(mx.array(va[:seq_len][None], dtype=mx.int32))
+        lj, lp, ls = model.jepa(h_diag)
+        z_diag = model.jepa.proj(model.jepa.norm(h_diag)).astype(mx.float32)
+        z_std = float(mx.std(z_diag).item())
+        mx.eval(lj, lp, ls)
+        print(
+            f"  [LeJEPA Diagnostics] total={float(lj.item()):.3f} | pred_mse={float(lp.item()):.3f} "
+            f"| sigreg={float(ls.item()):.3f} | z_std={z_std:.3f}",
+            flush=True,
+        )
     if getattr(getattr(model, "cfg", None), "n_loops", 1) > 1:
         # Test dynamic Inkling/varloop test-time depth extrapolation (K=1, K=2, K=3)!
         k_scores = []
@@ -312,6 +328,35 @@ def run_part_a(variants: list[str], steps: int = 2000, batch_size: int = 8, seq_
             cfg.inkling_loop = True
             model = Gorynych(cfg)
             lbl = "Showdown 32B Gorynych v7 Inkling-Looped (2P + 2x4C + 2D = 12L from 8L + CrossPass + AttnRes)"
+        elif v == "gorynych_v7_jepa":
+            cfg = GorynychConfig.gorynych_v7_45m(vocab_size=V, n_mtp_heads=0)
+            cfg.x0_residual = False
+            cfg.use_jepa = True
+            cfg.jepa_dim = 256
+            cfg.jepa_horizons = (2, 4, 8)
+            cfg.jepa_sigreg_weight = 0.05
+            cfg.jepa_lambda = 0.20
+            model = Gorynych(cfg)
+            lbl = "Showdown 33A Gorynych v7 + Causal LeJEPA (SIGReg, h=(2,4,8), lam=0.20, 0 infer cost)"
+        elif v == "gorynych_v7_loop_jepa":
+            cfg = GorynychConfig.gorynych_v7_looped_45m(vocab_size=V, n_mtp_heads=0)
+            cfg.use_jepa = True
+            cfg.jepa_dim = 256
+            cfg.jepa_horizons = (2, 4, 8)
+            cfg.jepa_sigreg_weight = 0.05
+            cfg.jepa_lambda = 0.20
+            model = Gorynych(cfg)
+            lbl = "Showdown 33B Gorynych v7 Inkling-Looped + Causal LeJEPA (12L from 8L + SIGReg, 0 infer cost)"
+        elif v == "gorynych_v7_jepa_v2":
+            cfg = GorynychConfig.gorynych_v7_45m(vocab_size=V, n_mtp_heads=0)
+            cfg.x0_residual = False
+            cfg.use_jepa = True
+            cfg.jepa_dim = 256
+            cfg.jepa_horizons = (2, 4, 8)
+            cfg.jepa_sigreg_weight = 0.05
+            cfg.jepa_lambda = 0.15
+            model = Gorynych(cfg)
+            lbl = "Showdown 33C Gorynych v7 + Decoupled Cosine LeJEPA v2 (SIGReg N(0,I) target, sg(tgt), lam=0.15)"
         else:
             raise ValueError(f"Unknown variant: {v}")
         results.append(run_lm_model(v, lbl, model, tr, va, enc, steps, batch_size, seq_len, lr, iq_limit, stiefel=stiefel))

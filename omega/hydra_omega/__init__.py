@@ -5,6 +5,7 @@ from .blocks import (
     PADE_ARCHETYPES,
     Butterfly2PadeMoE,
     CausalCanonConv1D,
+    CausalLeJEPAHead,
     DepthAttnRes,
     Eagle3DraftModel,
     FineGrainedSparseMoE,
@@ -17,6 +18,7 @@ from .blocks import (
     fwht,
     pade_positive_kernel,
     pade_rational,
+    sigreg_epps_pulley,
     sinkhorn_knopp,
 )
 from .config import GorynychConfig, OmegaConfig
@@ -40,6 +42,8 @@ __all__ = [
     "HydraOmega",
     "HydraOmegaBlock",
     "CausalCanonConv1D",
+    "CausalLeJEPAHead",
+    "sigreg_epps_pulley",
     "DepthAttnRes",
     "InklingCrossPassGate",
     "SharedDenseFFN",
