@@ -131,6 +131,8 @@ class RollingShardStreamer:
         cache_dir: Path,
         start_shard: int = 1,
         end_shard: int | None = None,
+        shard_step: int = 1,
+        wrap: bool = True,
         seq_len: int = 1024,
         keep_k: int = 32,
         unpack_device: str = "cuda",
@@ -143,6 +145,8 @@ class RollingShardStreamer:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.start_shard = start_shard
         self.end_shard = min(end_shard or spec["total_shards"], spec["total_shards"])
+        self.shard_step = max(1, int(shard_step))
+        self.wrap = wrap
         self.seq_len = seq_len
         self.keep_k = keep_k
         self.unpack_device = unpack_device
@@ -152,19 +156,35 @@ class RollingShardStreamer:
         self._thread: threading.Thread | None = None
 
     def _download_worker(self):
-        for s in range(self.start_shard, self.end_shard):
-            if self._stop.is_set():
-                break
+        import time as _time
+        s = self.start_shard
+        rank_mod = (self.start_shard - 1) % self.shard_step
+        while not self._stop.is_set():
+            if s >= self.end_shard:
+                if not self.wrap:
+                    break
+                s = 1 + rank_mod
             fn = shard_filename(self.dataset, s)
-            p = Path(
-                hf_hub_download(
-                    repo_id=self.repo_id,
-                    filename=fn,
-                    repo_type="dataset",
-                    local_dir=str(self.cache_dir),
-                )
-            )
+            p = None
+            for attempt in range(5):
+                try:
+                    p = Path(
+                        hf_hub_download(
+                            repo_id=self.repo_id,
+                            filename=fn,
+                            repo_type="dataset",
+                            local_dir=str(self.cache_dir),
+                        )
+                    )
+                    break
+                except Exception as exc:
+                    if attempt == 4 or self._stop.is_set():
+                        raise
+                    _time.sleep(2.0 * (attempt + 1))
+            if self._stop.is_set() or p is None:
+                break
             self._q.put((s, p))
+            s += self.shard_step
         self._q.put(None)
 
     def __iter__(self):
