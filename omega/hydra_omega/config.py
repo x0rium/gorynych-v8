@@ -30,6 +30,8 @@ class OmegaConfig:
     titans_hidden_mult: float = 1.0      # m / d (1.0 -> 8192 floats/head, exact match to DK=128 DeltaNet)
     titans_chunk_size: int = 16          # Chunkwise closed-form TTT-MLP update size C
     titans_momentum: bool = True         # Titans surprise momentum buffers (M1, M2)
+    titans_polar_muon: bool = False      # Showdown 34: Polar Titans (Muon Newton-Schulz INSIDE fast-weight update!)
+    titans_polar_ns_steps: int = 3       # Quintic Newton-Schulz steps per chunk inside Polar Titans
     gla_pade: bool = True         # Learnable Padé(3,2) key/query kernel (K3/K4)
     signed_keys: bool = False     # Full signed S^{DK-1} orthogonal Padé keys (K4)
     multiscale_decay: bool = True # Log-spaced half-lives 2 .. 32768 tokens

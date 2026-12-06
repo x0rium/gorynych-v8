@@ -72,6 +72,27 @@ def _smooth_clip_frob(g: mx.array, tau: float) -> mx.array:
     return g * mx.rsqrt(1.0 + norm_sq / (tau * tau))
 
 
+def _polar_newton_schulz(U: mx.array, n_steps: int = 3, eps: float = 1e-3) -> tuple[mx.array, mx.array]:
+    """Differentiable K-step Quintic Newton-Schulz Polar Orthogonalization INSIDE the fast-weight update.
+
+    Maps any rank-r chunk gradient / Nesterov momentum matrix U [..., R, C] onto its
+    spectrally-equalized polar factor Polar(U) = U (U^T U)^{-1/2} so every active token/fact
+    in the chunk writes with uniform orthogonal spectral energy (zero catastrophic overwrite!).
+    """
+    a, b, c = 3.4445, -4.7750, 2.0315
+    frob = mx.sqrt(mx.sum(U * U, axis=(-2, -1), keepdims=True) + (eps * eps))
+    X = U / frob  # strict spectral norm ||X||_2 <= ||X||_F < 1.0 -> guaranteed convergence
+    transposed = X.shape[-2] > X.shape[-1]
+    if transposed:
+        X = mx.swapaxes(X, -1, -2)
+    for _ in range(n_steps):
+        A = X @ mx.swapaxes(X, -1, -2)
+        X = a * X + (b * A + c * (A @ A)) @ X
+    if transposed:
+        X = mx.swapaxes(X, -1, -2)
+    return X, frob
+
+
 class TitansMLPMemory(nn.Module):
     """Drop-in Nonlinear 2-Layer Fast-Weight Memory (Titans-MLP + Meta-Anchor Decay + Intra-Chunk Exact Read)."""
 
@@ -92,6 +113,8 @@ class TitansMLPMemory(nn.Module):
         res_scale: float = 1.0,
         n_pade_banks: int = 1,
         use_value_residual: bool = False,
+        polar_muon: bool = False,
+        polar_ns_steps: int = 3,
     ):
         super().__init__()
         self.d_model = d_model
@@ -100,6 +123,8 @@ class TitansMLPMemory(nn.Module):
         self.mem_hidden = max(16, int(round(self.head_dim * hidden_mult)))  # m
         self.chunk_size = int(chunk_size)
         self.use_momentum = bool(use_momentum)
+        self.polar_muon = bool(polar_muon)
+        self.polar_ns_steps = int(polar_ns_steps)
         self.trust_tau = float(trust_tau)
         self.use_o_norm = bool(use_o_norm)
         self.intra_delta = bool(intra_delta)
@@ -156,6 +181,11 @@ class TitansMLPMemory(nn.Module):
         d, m = self.head_dim, self.mem_hidden
         self.W1_init = mx.random.normal((n_heads, m, d)) * (1.0 / math.sqrt(d))
         self.W2_init = mx.random.normal((n_heads, d, m)) * (0.10 / math.sqrt(m))
+
+        # Per-head learnable Polar Muon step size (softplus(-1.25) ~ 0.25 matches SGD step scale at step 0!)
+        if self.polar_muon:
+            self.polar_step_1 = mx.full((n_heads,), -1.25, dtype=mx.float32)
+            self.polar_step_2 = mx.full((n_heads,), -1.25, dtype=mx.float32)
 
         # Optional per-head RMSNorm (disabled by default: Showdown 11 showed o_norm amplifies unmatched noise at HD=64!)
         self.o_norm = nn.RMSNorm(self.head_dim, eps=1e-5) if self.use_o_norm else None
@@ -269,6 +299,28 @@ class TitansMLPMemory(nn.Module):
         W1_0 = self.W1_init[None, ...].astype(mx.float32)
         W2_0 = self.W2_init[None, ...].astype(mx.float32)
 
+        if self.polar_muon:
+            # Polar Titans (Showdown 34): Nesterov Muon + K-step Quintic Newton-Schulz INSIDE fast-weight memory!
+            if self.use_momentum and M1 is not None and M2 is not None and muc is not None:
+                mu_e = muc[..., None, None]
+                M1_new = mu_e * M1 + G1
+                M2_new = mu_e * M2 + G2
+                U1 = G1 + mu_e * M1_new
+                U2 = G2 + mu_e * M2_new
+            else:
+                M1_new, M2_new = M1, M2
+                U1, U2 = G1, G2
+            P1, f1 = _polar_newton_schulz(U1, n_steps=self.polar_ns_steps)
+            P2, f2 = _polar_newton_schulz(U2, n_steps=self.polar_ns_steps)
+            g1 = nn.softplus(self.polar_step_1.astype(mx.float32))[None, :, None, None]
+            g2 = nn.softplus(self.polar_step_2.astype(mx.float32))[None, :, None, None]
+            tau = self.trust_tau
+            s1 = g1 * (f1 * mx.rsqrt(f1 * f1 + tau * tau))
+            s2 = g2 * (f2 * mx.rsqrt(f2 * f2 + tau * tau))
+            W1_new = aC * W1 + (1.0 - aC) * W1_0 - s1 * P1
+            W2_new = aC * W2 + (1.0 - aC) * W2_0 - s2 * P2
+            return W1_new, W2_new, M1_new, M2_new
+
         if self.use_momentum and M1 is not None and M2 is not None and muc is not None:
             mu_e = muc[..., None, None]
             M1_new = mu_e * M1 - G1
@@ -367,7 +419,7 @@ class TitansMLPMemory(nn.Module):
             n_full = T // C
             rem = T % C
             outs = []
-            if n_full > 0 and can_use_titans_scan(C, d, self.mem_hidden) and not self.intra_delta:
+            if n_full > 0 and can_use_titans_scan(C, d, self.mem_hidden) and not self.intra_delta and not self.polar_muon:
                 T_full = n_full * C
                 qf = q_f[:, :, :T_full, :].reshape(B, H, n_full, C, d)
                 kf = k_f[:, :, :T_full, :].reshape(B, H, n_full, C, d)

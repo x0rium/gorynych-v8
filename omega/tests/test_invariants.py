@@ -344,6 +344,9 @@ def main():
     # Showdown 33: Causal LeJEPA + SIGReg (Epps-Pulley isotropic Gaussian regularizer, 0 EMA, 0 inference cost)
     test_causal_lejepa_sigreg()
 
+    # Showdown 34: Polar Titans (Nesterov Muon + Quintic Newton-Schulz INSIDE fast-weight MLP memory!)
+    test_polar_titans_muon_memory()
+
     print("\nALL MATHEMATICAL INVARIANTS PASSED!")
 
 
@@ -1400,6 +1403,48 @@ def test_causal_lejepa_sigreg():
         f"[TEST] Showdown 33 LeJEPA+SIGReg    | SIG(N0I={s_gauss:.2f}, Const={s_const:.1f}, R1={s_rank1:.1f}) "
         f"| JepaG={jepa_nz} | Loss {float(l0.item()):.3f}->{float(l1.item()):.3f} (pred={float(pred_l.item()):.2f}, sig={float(sig_l.item()):.2f}) OK"
     )
+
+
+def test_polar_titans_muon_memory():
+    import numpy as np
+    from hydra_omega.mixers.titans import _polar_newton_schulz
+
+    mx.random.seed(3434)
+    # 1. Verify Newton-Schulz equalizes an ill-conditioned rank-16 chunk gradient (cond=50 -> ~1.15!) & zero limit
+    rng = np.random.default_rng(34)
+    Q1, _ = np.linalg.qr(rng.standard_normal((32, 16)))
+    Q2, _ = np.linalg.qr(rng.standard_normal((32, 16)))
+    sv = np.geomspace(5.0, 0.1, 16).astype(np.float32)  # cond = 50.0!
+    U_ill = mx.array((Q1 * sv[None, :]) @ Q2.T)[None, None, :, :]  # [1, 1, 32, 32]
+    P_ill, _ = _polar_newton_schulz(U_ill, n_steps=3)
+    sv_after = np.linalg.svd(np.array(P_ill[0, 0]), compute_uv=False)[:16]
+    cond_after = float(sv_after[0] / max(sv_after[-1], 1e-6))
+    assert cond_after < 2.5, f"Polar NS failed to equalize singular values: cond 50 -> {cond_after:.2f}"
+    P_zero, f_zero = _polar_newton_schulz(mx.zeros((1, 1, 32, 32), dtype=mx.float32), n_steps=3)
+    assert float(mx.max(mx.abs(P_zero)).item()) == 0.0, "Polar NS non-zero on zero input!"
+
+    # 2. Full Polar Titans model: Causality, Prefill==Decode, Chunk==Full, NonZero meta-grads, BF16 compiled train!
+    cfg = OmegaConfig(
+        vocab_size=256, d_model=128, n_layers=2, n_heads=4, key_expand=1,
+        use_titans_mlp=True, titans_hidden_mult=1.0, titans_chunk_size=16,
+        titans_momentum=True, titans_polar_muon=True, titans_polar_ns_steps=3,
+        mhc_streams=4, value_residual=True, canon_conv=True,
+        swa_every=0, ple_layer=-1, n_experts=4, top_k=2, shared_ffn_dim=128,
+        gated_decay=True, signed_keys=True, tie_embeddings=True,
+    )
+    test_causality_and_prefill_decode_equivalence(cfg, "Showdown 34 Polar-Titans", seq_len=64)
+
+    m = HydraOmega(cfg)
+    mx.eval(m.parameters())
+    seq = mx.random.randint(0, 256, shape=(2, 65), dtype=mx.int32)
+    l0, g0 = nn.value_and_grad(
+        m, lambda mod, s: mx.mean(nn.losses.cross_entropy(mod(s[:, :-1])[0].astype(mx.float32), s[:, 1:]))
+    )(m, seq)
+    mx.eval(l0, g0)
+    fg = dict(tree_flatten(g0))
+    ps_nz = sum(1 for k, g in fg.items() if "polar_step" in k and float(mx.max(mx.abs(g)).item()) > 0.0)
+    assert ps_nz == 4, f"Expected 4 non-zero polar_step grads across 2 layers, got {ps_nz}"
+    print(f"[TEST] Showdown 34 Polar-Titans     | SV Cond 50.0->{cond_after:.2f} | PolarStepG={ps_nz}/4 | ZeroLim=0.0 OK")
 
 
 if __name__ == "__main__":

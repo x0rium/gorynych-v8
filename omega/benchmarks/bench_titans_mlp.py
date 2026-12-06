@@ -89,7 +89,7 @@ def state_floats_per_head(model: Gorynych) -> int:
     return c0.S.size // c0.S.shape[1]
 
 
-def run_part_a(steps: int = 1600, batch_size: int = 64, n_pairs: int = 96, n_queries: int = 32, d_model: int = 128, n_layers: int = 2, lr: float = 3e-3):
+def run_part_a(steps: int = 1600, batch_size: int = 64, n_pairs: int = 96, n_queries: int = 32, d_model: int = 128, n_layers: int = 2, lr: float = 3e-3, only: list[str] | None = None):
     vocab_sz = 1 + 256 + 256  # 513
     variants = [
         ("DeltaNet-1x (DK=32)",  dict(key_expand=1, n_householder=1, use_titans_mlp=False)),
@@ -97,8 +97,12 @@ def run_part_a(steps: int = 1600, batch_size: int = 64, n_pairs: int = 96, n_que
         ("DeltaProd-2 (DK=64)",  dict(key_expand=2, n_householder=2, use_titans_mlp=False)),
         ("Titans-MLP (m=32)",    dict(key_expand=1, use_titans_mlp=True, titans_hidden_mult=1.0, titans_chunk_size=16, titans_momentum=False)),
         ("Titans-Mom (m=32)",    dict(key_expand=1, use_titans_mlp=True, titans_hidden_mult=1.0, titans_chunk_size=16, titans_momentum=True)),
+        ("Polar-Titans (m=32)",  dict(key_expand=1, use_titans_mlp=True, titans_hidden_mult=1.0, titans_chunk_size=16, titans_momentum=True, titans_polar_muon=True, titans_polar_ns_steps=3)),
         ("Titans-2x  (m=64)",    dict(key_expand=1, use_titans_mlp=True, titans_hidden_mult=2.0, titans_chunk_size=16, titans_momentum=True)),
+        ("Polar-2x   (m=64)",    dict(key_expand=1, use_titans_mlp=True, titans_hidden_mult=2.0, titans_chunk_size=16, titans_momentum=True, titans_polar_muon=True, titans_polar_ns_steps=3)),
     ]
+    if only:
+        variants = [v for v in variants if any(tok.lower() in v[0].lower() for tok in only)]
 
     print(f"\n{'='*100}", flush=True)
     print(f"  SHOWDOWN 24A — Overloaded MQAR ({n_pairs} KV pairs > DK=32/64!, {n_queries} queries, 0 Attention!)", flush=True)
@@ -241,6 +245,7 @@ def main():
     ap.add_argument("--a-d", type=int, default=128)
     ap.add_argument("--a-layers", type=int, default=2)
     ap.add_argument("--a-lr", type=float, default=3e-3)
+    ap.add_argument("--a-only", type=str, default="")
     ap.add_argument("--b-steps", type=int, default=2000)
     ap.add_argument("--b-batch", type=int, default=8)
     ap.add_argument("--b-seq-len", type=int, default=1024)
@@ -250,7 +255,8 @@ def main():
     args = ap.parse_args()
 
     if args.part in ("a", "both"):
-        run_part_a(args.a_steps, args.a_batch, args.a_pairs, args.a_queries, args.a_d, args.a_layers, args.a_lr)
+        only = [s.strip() for s in args.a_only.split(",") if s.strip()] or None
+        run_part_a(args.a_steps, args.a_batch, args.a_pairs, args.a_queries, args.a_d, args.a_layers, args.a_lr, only=only)
     if args.part in ("b", "both"):
         run_part_b(args.b_steps, args.b_batch, args.b_seq_len, args.b_lr, args.b_iq_limit, args.b_variants)
 

@@ -82,6 +82,8 @@ class HydraOmegaBlock(nn.Module):
                     res_scale=res_scale,
                     n_pade_banks=n_pade_banks,
                     use_value_residual=has_v_res,
+                    polar_muon=cfg.titans_polar_muon,
+                    polar_ns_steps=cfg.titans_polar_ns_steps,
                 )
             else:
                 use_giv = cfg.use_givens_so if use_givens_override is None else use_givens_override
