@@ -82,6 +82,10 @@ class OmegaConfig:
     jepa_horizons: tuple[int, ...] = (2, 4, 8)  # Multi-horizon future latent targets Z_{t+h}
     jepa_sigreg_weight: float = 0.05  # SIGReg isotropic Gaussian weight inside LeJEPA loss
     jepa_lambda: float = 0.20     # Weight of auxiliary Causal LeJEPA loss relative to CE
+    use_block_diff: bool = False  # Showdown 35 (Breakthrough #3): O(1) Recurrent Block-Causal Diffusion
+    diff_block_size: int = 16     # Parallel tokens denoised per block L_b (16 or 32)
+    diff_layers: int = 2          # Compact L2-resident bidirectional denoiser layers
+    diff_ar_weight: float = 0.25  # Auxiliary AR CE loss weight on clean backbone states
 
     # ------------------------------------------------------------------
     # 5. Looped Reasoning Sandwich (Prelude | K x Core | Coda)

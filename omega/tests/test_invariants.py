@@ -347,6 +347,9 @@ def main():
     # Showdown 34: Polar Titans (Nesterov Muon + Quintic Newton-Schulz INSIDE fast-weight MLP memory!)
     test_polar_titans_muon_memory()
 
+    # Showdown 35 (Breakthrough #3): O(1) Recurrent Block-Causal Diffusion (Gorynych-BD)
+    test_block_causal_diffusion()
+
     print("\nALL MATHEMATICAL INVARIANTS PASSED!")
 
 
@@ -1445,6 +1448,78 @@ def test_polar_titans_muon_memory():
     ps_nz = sum(1 for k, g in fg.items() if "polar_step" in k and float(mx.max(mx.abs(g)).item()) > 0.0)
     assert ps_nz == 4, f"Expected 4 non-zero polar_step grads across 2 layers, got {ps_nz}"
     print(f"[TEST] Showdown 34 Polar-Titans     | SV Cond 50.0->{cond_after:.2f} | PolarStepG={ps_nz}/4 | ZeroLim=0.0 OK")
+
+
+def test_block_causal_diffusion():
+    mx.random.seed(3535)
+    Lb = 16
+    cfg = OmegaConfig(
+        vocab_size=256, d_model=128, n_layers=4, n_heads=4, key_expand=1,
+        givens_layers=(1,), titans_layers=(2,), titans_hidden_mult=1.0, titans_chunk_size=16,
+        titans_momentum=True, titans_polar_muon=True, titans_polar_ns_steps=3,
+        mhc_streams=4, value_residual=True, canon_conv=True,
+        swa_every=4, swa_window=16, swa_kv_heads=2, qk_norm=True, rope_base=1_000_000.0,
+        bsa_block_size=8, bsa_top_blocks=2, ple_layer=1, ple_table_size=2048, ple_dim=32,
+        n_experts=4, top_k=2, moe_balance=True, shared_ffn_dim=128,
+        gated_decay=True, signed_keys=True, tie_embeddings=True,
+        use_block_diff=True, diff_block_size=Lb, diff_layers=2, diff_ar_weight=0.25,
+    )
+    m = HydraOmega(cfg)
+    mx.eval(m.parameters())
+
+    # 1. Strict Inter-Block Causality (0.00e+00): perturbing block >= 2 MUST NOT affect block 1 logits!
+    tok1 = mx.random.randint(0, 256, shape=(1, 64), dtype=mx.int32)
+    tok2 = mx.concatenate([tok1[:, :32], (tok1[:, 32:] + 13) % 256], axis=1)
+    h1, _ = m.forward_hidden(tok1)
+    h2, _ = m.forward_hidden(tok2)
+    c1 = m.block_diff.build_block_contexts(h1)  # [1, 4, 16, D]
+    c2 = m.block_diff.build_block_contexts(h2)
+    mask_b = mx.ones((1, Lb), dtype=mx.bool_)
+    t_v = mx.array([0.5], dtype=mx.float32)
+    lg1 = m.block_diff.denoise_blocks(m, mx.zeros((1, Lb), dtype=mx.int32), mask_b, c1[:, 1], t_v)
+    lg2 = m.block_diff.denoise_blocks(m, mx.zeros((1, Lb), dtype=mx.int32), mask_b, c2[:, 1], t_v)
+    causal_err = float(mx.max(mx.abs(lg1 - lg2)).item())
+    assert causal_err == 0.0, f"Block-Diffusion causality violation: {causal_err}"
+
+    # 2. Exact Parallel Block-Train == O(1) Streaming Block-Decode Equivalence!
+    cache = m.init_cache(1, dtype=mx.float32)
+    stream_ctxs = [m.block_diff.bos_ctx]
+    for b in range(3):
+        hb, cache = m.forward_hidden(tok1[:, b * Lb : (b + 1) * Lb], cache)
+        stream_ctxs.append(hb)
+    stream_c = mx.stack(stream_ctxs, axis=1)  # [1, 4, 16, D]
+    equiv_err = float(mx.max(mx.abs(stream_c - c1)).item())
+    assert equiv_err < 2e-3, f"Parallel vs Streaming Block Context mismatch: {equiv_err}"
+
+    # 3. Non-zero gradients into BOTH block_diff AND backbone + compiled BF16 training + O(1) block generation!
+    m.set_dtype(mx.bfloat16)
+    mx.eval(m.parameters())
+    opt = MuonAdamW(m, lr=3e-3)
+    batch = mx.random.randint(0, 256, shape=(2, 64), dtype=mx.int32)
+    lg_fn = nn.value_and_grad(m, lambda mod, s: mod.loss_with_block_diffusion(s))
+    l0, g0 = lg_fn(m, batch)
+    mx.eval(l0, g0)
+    fg = dict(tree_flatten(g0))
+    bd_nz = sum(1 for k, g in fg.items() if k.startswith("block_diff.") and float(mx.max(mx.abs(g)).item()) > 0.0)
+    bb_nz = sum(1 for k, g in fg.items() if k.startswith("layers.") and float(mx.max(mx.abs(g)).item()) > 0.0)
+    assert bd_nz >= 25 and bb_nz >= 100, f"Missing grads in Block-Diffusion: bd={bd_nz}, bb={bb_nz}"
+
+    state = [m.state, opt.state]
+    step_fn = mx.compile(
+        lambda s: (lambda r: (opt.update(m, r[1]), r[0])[1])(lg_fn(m, s)),
+        inputs=state, outputs=state,
+    )
+    for _ in range(8):
+        l1 = step_fn(batch)
+        mx.eval(l1, state)
+    assert float(l1.item()) < float(l0.item()), f"Block-Diffusion loss failed to decrease: {l0.item()} -> {l1.item()}"
+
+    gen_toks, stats = m.generate_block_diffusion([int(v) for v in tok1[0, :20].tolist()], max_new_tokens=32, steps_per_block=4)
+    assert len(gen_toks) == 32 and stats["n_blocks"] == 2
+    print(
+        f"[TEST] Showdown 35 Block-Diffusion  | Causal={causal_err:.2e} | Par==Stream={equiv_err:.2e} "
+        f"| Grads(BD={bd_nz},BB={bb_nz}) | Loss {float(l0.item()):.3f}->{float(l1.item()):.3f} | Gen32={stats['tok_per_s']:.0f}tok/s OK"
+    )
 
 
 if __name__ == "__main__":

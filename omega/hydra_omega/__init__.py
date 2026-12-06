@@ -3,6 +3,8 @@
 from .baselines import DeepSeekV4Config, DeepSeekV4Mini, HNetConfig, HNetGorynych, LlamaBaseline, LlamaConfig
 from .blocks import (
     PADE_ARCHETYPES,
+    BlockDiffusionDecoder,
+    BlockDiffusionLayer,
     Butterfly2PadeMoE,
     CausalCanonConv1D,
     CausalLeJEPAHead,
@@ -46,6 +48,8 @@ __all__ = [
     "sigreg_epps_pulley",
     "DepthAttnRes",
     "InklingCrossPassGate",
+    "BlockDiffusionDecoder",
+    "BlockDiffusionLayer",
     "SharedDenseFFN",
     "ManifoldHyperConnection",
     "sinkhorn_knopp",

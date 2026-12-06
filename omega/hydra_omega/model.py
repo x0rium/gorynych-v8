@@ -17,6 +17,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from .blocks.attn_res import DepthAttnRes, InklingCrossPassGate
+from .blocks.block_diffusion import BlockDiffusionDecoder
 from .blocks.canon import CausalCanonConv1D
 from .blocks.ffn import SharedDenseFFN
 from .blocks.fwht import Butterfly2PadeMoE
@@ -298,6 +299,17 @@ class HydraOmega(nn.Module):
             else None
         )
 
+        self.block_diff = (
+            BlockDiffusionDecoder(
+                d_model=cfg.d_model,
+                block_size=cfg.diff_block_size,
+                n_layers=cfg.diff_layers,
+                n_heads=cfg.n_heads,
+            )
+            if cfg.use_block_diff
+            else None
+        )
+
         self.ln_f = nn.RMSNorm(cfg.d_model, eps=1e-5)
         self.tie_embeddings = cfg.tie_embeddings
         if not cfg.tie_embeddings:
@@ -560,6 +572,37 @@ class HydraOmega(nn.Module):
         lam = self.cfg.jepa_lambda if jepa_lambda is None else jepa_lambda
         l_jepa, _, _ = self.jepa(h)
         return l_ce + lam * l_jepa
+
+    def loss_with_block_diffusion(
+        self,
+        tokens: mx.array,
+        ar_weight: float | None = None,
+        t_min: float = 0.15,
+    ) -> mx.array:
+        """Single-pass parallel O(1) Recurrent Block-Causal Diffusion loss."""
+        assert self.block_diff is not None, "Enable cfg.use_block_diff=True to use Block-Causal Diffusion"
+        w_ar = self.cfg.diff_ar_weight if ar_weight is None else ar_weight
+        total, _, _ = self.block_diff.loss(self, tokens, ar_weight=w_ar, t_min=t_min)
+        return total
+
+    def generate_block_diffusion(
+        self,
+        prompt_tokens: list[int],
+        max_new_tokens: int = 128,
+        steps_per_block: int = 4,
+        conf_threshold: float | None = None,
+        temperature: float = 0.0,
+    ) -> tuple[list[int], dict]:
+        """O(1)-RAM parallel block-causal diffusion generation (L_b tokens per backbone pass!)."""
+        assert self.block_diff is not None, "Enable cfg.use_block_diff=True to use generate_block_diffusion"
+        return self.block_diff.generate_blocks(
+            self,
+            prompt_tokens,
+            max_new_tokens=max_new_tokens,
+            steps_per_block=steps_per_block,
+            conf_threshold=conf_threshold,
+            temperature=temperature,
+        )
 
     def speculative_generate(
         self,

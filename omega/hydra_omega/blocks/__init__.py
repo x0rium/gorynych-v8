@@ -1,6 +1,7 @@
 """Modular Building Blocks for «Горыныч v7»: mHC, Canon-AC, AttnRes, Padé-MoE, FFN, PLE, MTP."""
 
 from .attn_res import DepthAttnRes, InklingCrossPassGate
+from .block_diffusion import BlockDiffusionDecoder, BlockDiffusionLayer
 from .canon import CausalCanonConv1D
 from .ffn import SharedDenseFFN
 from .fwht import Butterfly2PadeMoE, fwht
@@ -17,6 +18,8 @@ __all__ = [
     "CausalCanonConv1D",
     "DepthAttnRes",
     "InklingCrossPassGate",
+    "BlockDiffusionDecoder",
+    "BlockDiffusionLayer",
     "SharedDenseFFN",
     "Butterfly2PadeMoE",
     "fwht",
