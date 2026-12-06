@@ -902,6 +902,8 @@ class HydraOmega(nn.Module):
                             rolled.append(SWACache(k=k_tr, v=v_tr, pos=new_pos, k_sum=k_sum_tr, k_sem_tail=tail_tr))
                         else:
                             rolled.append(SWACache(k=k_tr, v=v_tr, pos=c_old.pos + keep_steps))
+                    elif isinstance(c_new, SymTopKCache):
+                        rolled.append(SymTopKCache(k=c_new.k, v=c_new.v, pos=c_old.pos + keep_steps))
                     elif isinstance(c_new, PLECache):
                         prev_u = c_old.prev_toks
                         acc_u = mx.array([ver_in[:keep_steps]], dtype=mx.int32) + 1

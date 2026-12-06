@@ -360,6 +360,9 @@ def main():
     # Showdown 38 (Breakthrough #1): Progressive Architectural Grafting («Корабль Тесея» -> Zero-Teacher Detach)
     test_progressive_grafting()
 
+    # Showdown 39 («Горыныч v8 + MTP-2»): Lossless Speculative Decoding with K15 SymTopKCache Rollback
+    test_gorynych_v8_mtp_speculative()
+
     print("\nALL MATHEMATICAL INVARIANTS PASSED!")
 
 
@@ -1741,6 +1744,60 @@ def test_progressive_grafting():
     mx.eval(l1_end, student.parameters())
     assert float(l1_end.item()) < float(l1_0.item())
     print(f"[TEST] Showdown 38 Graft-Theseus    | Stage1 Grads={s1_nz} | 100%==Autonomous={detach_diff:.1e} | Loss {float(l1_0.item()):.3f}->{float(l1_end.item()):.3f} OK")
+
+
+def test_gorynych_v8_mtp_speculative():
+    mx.random.seed(3939)
+    # 1) Full production Gorynych v8 (DeltaNet + Polar Titans + K15 SymTopK + mHC + Canon-AC + MTP-2)
+    cfg_full = OmegaConfig(
+        vocab_size=256, d_model=128, n_layers=4, n_heads=4, key_expand=1,
+        titans_layers=(1,), titans_hidden_mult=1.0, titans_chunk_size=16,
+        titans_momentum=True, titans_polar_muon=True, titans_polar_ns_steps=3,
+        mhc_streams=4, value_residual=True, canon_conv=True,
+        swa_every=4, swa_kv_heads=2, use_sym_topk=True, sym_topk_k=12, sym_topk_rel_dist=6,
+        ple_layer=-1, n_experts=4, top_k=2, moe_balance=True, shared_ffn_dim=128,
+        gated_decay=True, signed_keys=True, tie_embeddings=True,
+        n_mtp_heads=2,
+    )
+    m = HydraOmega(cfg_full)
+    mx.eval(m.parameters())
+
+    seq = mx.random.randint(0, 256, shape=(2, 35), dtype=mx.int32)
+    opt = MuonAdamW(m, lr=3e-3)
+    lg_fn = nn.value_and_grad(m, lambda mod, s: mod.loss_with_mtp(s, mtp_lambda=0.3))
+    l0, g0 = lg_fn(m, seq)
+    mx.eval(l0, g0)
+    fg = dict(tree_flatten(g0))
+    mtp_nz = sum(1 for k, g in fg.items() if k.startswith("mtp.") and float(mx.max(mx.abs(g)).item()) > 0.0)
+    assert mtp_nz == 12, f"Expected 12 non-zero MTP-2 grads (6 per head), got {mtp_nz}"
+    opt.update(m, g0)
+    for _ in range(4):
+        l1, g_cur = lg_fn(m, seq)
+        opt.update(m, g_cur)
+    mx.eval(l1, m.parameters())
+    assert float(l1.item()) < float(l0.item()), f"MTP-2 loss failed to drop: {l0.item()} -> {l1.item()}"
+
+    prompt = [int(v) for v in seq[0, :20].tolist()]
+    res_full = m.benchmark_speculative_decode(prompt, n_tokens=24)
+    assert res_full["exact_match"], f"Gorynych v8 full speculative decode mismatch: {res_full}"
+
+    # 2) Zero-copy SymTopKCache rollback path (DeltaNet + K15 SymTopK + MTP-2, canon_conv=False)
+    cfg_zc = OmegaConfig(
+        vocab_size=256, d_model=128, n_layers=4, n_heads=4, key_expand=1,
+        mhc_streams=4, value_residual=True, canon_conv=False,
+        swa_every=4, swa_kv_heads=2, use_sym_topk=True, sym_topk_k=12, sym_topk_rel_dist=6,
+        ple_layer=-1, n_experts=4, top_k=2, moe_balance=True, shared_ffn_dim=128,
+        gated_decay=True, signed_keys=True, tie_embeddings=True,
+        n_mtp_heads=2,
+    )
+    m_zc = HydraOmega(cfg_zc)
+    mx.eval(m_zc.parameters())
+    res_zc = m_zc.benchmark_speculative_decode(prompt, n_tokens=24)
+    assert res_zc["exact_match"], f"Zero-copy SymTopKCache speculative decode mismatch: {res_zc}"
+    print(
+        f"[TEST] Showdown 39 v8 MTP-2 Spec    | Grads={mtp_nz}/12 | Loss {float(l0.item()):.3f}->{float(l1.item()):.3f} "
+        f"| ExactFull={res_full['exact_match']} | ExactZeroCopy={res_zc['exact_match']} OK"
+    )
 
 
 if __name__ == "__main__":

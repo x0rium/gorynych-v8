@@ -83,11 +83,12 @@ class GorynychTorchConfig:
     use_swiglu: bool = False
     embed_scale: bool = False
     tie_embeddings: bool = True
-    # Optional Block-Causal Diffusion head
+    # Optional Block-Causal Diffusion head & Lossless MTP-K Speculative Decoding heads
     use_block_diff: bool = False
     diff_block_size: int = 16
     diff_layers: int = 2
     diff_ar_weight: float = 0.0
+    n_mtp_heads: int = 0
     # Runtime toggles (not part of architecture weights)
     use_fla: bool = True
     grad_checkpointing: bool = False
@@ -1264,6 +1265,28 @@ class BlockDiffusionDecoder(nn.Module):
         return self.ln_out(x)
 
 
+class MTPHead(nn.Module):
+    """DeepSeek-V3 style stateless Multi-Token Prediction head (1:1 keys with MLX blocks/mtp.py)."""
+
+    def __init__(self, d_model: int, hidden_dim: int | None = None, res_scale: float = 0.5):
+        super().__init__()
+        h_dim = hidden_dim if hidden_dim is not None else d_model * 2
+        self.h_norm = RMSNorm(d_model, eps=1e-5)
+        self.e_norm = RMSNorm(d_model, eps=1e-5)
+        self.proj = nn.Linear(2 * d_model, d_model, bias=False)
+        self.ln = RMSNorm(d_model, eps=1e-5)
+        self.w1 = nn.Linear(d_model, h_dim, bias=False)
+        self.w2 = nn.Linear(h_dim, d_model, bias=False)
+        nn.init.uniform_(self.proj.weight, -0.7 / math.sqrt(2 * d_model), 0.7 / math.sqrt(2 * d_model))
+        nn.init.uniform_(self.w1.weight, -1.0 / math.sqrt(d_model), 1.0 / math.sqrt(d_model))
+        s2 = (1.0 / math.sqrt(h_dim * 4.0)) * res_scale
+        nn.init.uniform_(self.w2.weight, -s2, s2)
+
+    def forward(self, h_prev: torch.Tensor, tok_emb_next: torch.Tensor) -> torch.Tensor:
+        z = self.proj(torch.cat([self.h_norm(h_prev), self.e_norm(tok_emb_next)], dim=-1))
+        return z + self.w2(F.silu(self.w1(self.ln(z))))
+
+
 # =============================================================================
 # Unified «Горыныч v8» Block & Language Model
 # =============================================================================
@@ -1429,6 +1452,10 @@ class GorynychTorch(nn.Module):
             self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
             nn.init.uniform_(self.lm_head.weight, -0.04, 0.04)
 
+        self.mtp = nn.ModuleList(
+            [MTPHead(cfg.d_model, hidden_dim=cfg.d_model * 2, res_scale=0.5) for _ in range(cfg.n_mtp_heads)]
+        )
+
         self.block_diff = (
             BlockDiffusionDecoder(
                 d_model=cfg.d_model,
@@ -1459,13 +1486,15 @@ class GorynychTorch(nn.Module):
                 layer.shared_ffn = torch.compile(layer.shared_ffn)
         if self.block_diff is not None:
             self.block_diff = torch.compile(self.block_diff)
+        for i in range(len(self.mtp)):
+            self.mtp[i] = torch.compile(self.mtp[i])
         return self
 
     @property
     def lm_weight(self) -> torch.Tensor:
         return self.tok_emb.weight if self.tie_embeddings else self.lm_head.weight
 
-    def forward_hidden(self, idx: torch.Tensor) -> torch.Tensor:
+    def forward_hidden_pre_lnf(self, idx: torch.Tensor) -> torch.Tensor:
         x = self.tok_emb(idx)
         if self.embed_scale != 1.0:
             x = x * self.embed_scale
@@ -1485,7 +1514,10 @@ class GorynychTorch(nn.Module):
 
         if self.use_mhc:
             x = x.mean(dim=2)
-        return self.ln_f(x)
+        return x
+
+    def forward_hidden(self, idx: torch.Tensor) -> torch.Tensor:
+        return self.ln_f(self.forward_hidden_pre_lnf(idx))
 
     def project_logits(self, h: torch.Tensor) -> torch.Tensor:
         return F.linear(h, self.lm_weight.to(h.dtype))

@@ -38,6 +38,7 @@ def build_v8_500m_config(
     d_model: int = 1024,
     use_givens: bool = False,
     use_block_diff: bool = False,
+    n_mtp_heads: int = 2,
     grad_ckpt: bool = False,
 ) -> GorynychTorchConfig:
     return GorynychTorchConfig(
@@ -72,6 +73,7 @@ def build_v8_500m_config(
         use_block_diff=use_block_diff,
         diff_block_size=16,
         diff_layers=2,
+        n_mtp_heads=n_mtp_heads,
         use_fla=True,
         grad_checkpointing=grad_ckpt,
     )
@@ -166,10 +168,13 @@ def main():
     ap.add_argument("--detach-end-frac", type=float, default=0.90)
     ap.add_argument("--use-givens", action="store_true")
     ap.add_argument("--block-diff", action="store_true")
+    ap.add_argument("--n-mtp", type=int, default=2, help="Number of lossless MTP speculative heads (default 2)")
+    ap.add_argument("--mtp-lambda", type=float, default=0.3, help="DeepSeek-V3 MTP loss weight")
     ap.add_argument("--grad-ckpt", action="store_true")
     ap.add_argument("--eval-every", type=int, default=50)
     ap.add_argument("--start-shard", type=int, default=1)
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--init-ckpt", type=str, default="", help="Optional safetensors path to warm-start into a fresh out-dir")
     args = ap.parse_args()
 
     spec = DATASET_SPECS[args.dataset]
@@ -193,14 +198,15 @@ def main():
     # 2. Build 0.5B model
     cfg = build_v8_500m_config(
         vocab_size=spec["vocab_size"], n_layers=args.n_layers, d_model=args.d_model,
-        use_givens=args.use_givens, use_block_diff=args.block_diff, grad_ckpt=args.grad_ckpt,
+        use_givens=args.use_givens, use_block_diff=args.block_diff, n_mtp_heads=args.n_mtp, grad_ckpt=args.grad_ckpt,
     )
     torch.manual_seed(2026)
     model = GorynychTorch(cfg).to(device=device, dtype=torch.bfloat16)
-    if args.resume and (out_dir / "model.safetensors").exists():
-        sd = load_file(str(out_dir / "model.safetensors"))
-        model.load_state_dict(sd, strict=False)
-        print(f"Resumed weights from {out_dir / 'model.safetensors'}", flush=True)
+    init_p = Path(args.init_ckpt) if args.init_ckpt else (out_dir / "model.safetensors" if args.resume else None)
+    if init_p is not None and init_p.exists():
+        sd = load_file(str(init_p))
+        missing, unexpected = model.load_state_dict(sd, strict=False)
+        print(f"Loaded weights from {init_p} (missing={len(missing)}, unexpected={len(unexpected)})", flush=True)
 
     model.compile_hotpaths()
     tot_p = sum(p.numel() for p in model.parameters())
@@ -265,8 +271,27 @@ def main():
             w_kl = args.kl_weight * alpha_t
             w_ce = 0.25 + 0.75 * (1.0 - alpha_t)
 
-            h = model.forward_hidden(xb)
+            h_pre = model.forward_hidden_pre_lnf(xb)
+            h = model.ln_f(h_pre)
             loss = chunked_ce_and_topk_kl_loss(h, model.lm_weight, yb, bi, bv, w_ce=w_ce, w_kl=w_kl, chunk_tokens=1024)
+            # DeepSeek-V3 MTP-K heads (exact 1:1 with MLX speculative_generate, distilling from shifted teacher logits!)
+            if len(model.mtp) > 0:
+                K_m = len(model.mtp)
+                T_m = xb.shape[1] - K_m
+                h_cur = h_pre[:, :T_m, :]
+                l_mtp = torch.zeros((), device=device, dtype=torch.float32)
+                for km, head in enumerate(model.mtp):
+                    e_nxt = model.tok_emb(yb[:, km : T_m + km])
+                    if model.embed_scale != 1.0:
+                        e_nxt = e_nxt * model.embed_scale
+                    h_cur = head(h_cur, e_nxt)
+                    y_k = yb[:, 1 + km : T_m + 1 + km]
+                    bi_k = bi[:, 1 + km : T_m + 1 + km]
+                    bv_k = bv[:, 1 + km : T_m + 1 + km]
+                    l_mtp = l_mtp + chunked_ce_and_topk_kl_loss(
+                        model.ln_f(h_cur), model.lm_weight, y_k, bi_k, bv_k, w_ce=w_ce, w_kl=w_kl, chunk_tokens=1024
+                    )
+                loss = loss + (args.mtp_lambda / K_m) * l_mtp
             if model.block_diff is not None:
                 loss = loss + 0.5 * block_diff_loss(model, xb)
             (loss / args.grad_accum).backward()
