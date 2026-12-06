@@ -1590,10 +1590,15 @@ def _chunk_loss_core(
         s_top = torch.gather(lg_t, dim=-1, index=t_idx_chunk)   # [N_c, K]
         log_q = s_top - lse_full                                # exact log q_s(i | full V)
 
-        t_scaled = t_lp_chunk.float() * inv_t if inv_t != 1.0 else t_lp_chunk.float()
+        t_raw = t_lp_chunk.float()
+        t_valid = torch.isfinite(t_raw)
+        t_safe = torch.where(t_valid, t_raw, torch.full_like(t_raw, -1e9))
+        t_scaled = t_safe * inv_t if inv_t != 1.0 else t_safe
         log_p = t_scaled - torch.logsumexp(t_scaled, dim=-1, keepdim=True)
-        p = torch.exp(log_p)
-        kl = torch.sum(p * (log_p - log_q), dim=-1).mean() / (inv_t * inv_t)
+        p = torch.where(t_valid, torch.exp(log_p), torch.zeros_like(log_p))
+        kl_terms = torch.where(t_valid, p * (log_p - log_q), torch.zeros_like(log_p))
+        row_ok = t_valid.any(dim=-1).float()
+        kl = (torch.sum(kl_terms, dim=-1) * row_ok).sum() / row_ok.sum().clamp(min=1.0) / (inv_t * inv_t)
         total = total + w_kl_t * kl
     return total
 
