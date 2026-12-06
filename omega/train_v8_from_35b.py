@@ -30,7 +30,7 @@ if str(OMEGA_DIR) not in sys.path:
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
-from mlx.utils import tree_flatten
+from mlx.utils import tree_flatten, tree_map
 from tokenizers import Tokenizer
 
 from hydra_omega import Gorynych, GorynychConfig, MuonAdamW
@@ -118,6 +118,7 @@ def main():
     ap.add_argument("--n-layers", type=int, default=8)
     ap.add_argument("--d-model", type=int, default=1024)
     ap.add_argument("--steps", type=int, default=2000)
+    ap.add_argument("--epochs", type=float, default=0.0, help="If >0, overrides --steps to run exact epochs without replacement")
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--grad-accum", type=int, default=2)
     ap.add_argument("--lr", type=float, default=2.5e-3)
@@ -137,6 +138,8 @@ def main():
     T = int(meta["seq_len"])
     V = int(meta["vocab_size"])
     assert n_seq >= args.batch_size, f"Need at least {args.batch_size} cached seqs, found {n_seq}"
+    if args.epochs > 0.0:
+        args.steps = max(1, int(round(args.epochs * n_seq / (args.batch_size * args.grad_accum))))
 
     mm_tok = np.load(cache_dir / "tokens.npy", mmap_mode="r")[:n_seq]
     mm_idx = np.load(cache_dir / "top_idx.npy", mmap_mode="r")[:n_seq]
@@ -186,6 +189,20 @@ def main():
     detach_start = int(args.steps * 0.60)
     detach_end = int(args.steps * 0.85)
     rng = np.random.default_rng(2026)
+    perm = rng.permutation(n_seq)
+    cursor = 0
+
+    def _next_batch_idx(bsz: int) -> np.ndarray:
+        nonlocal perm, cursor
+        if cursor + bsz > n_seq:
+            rem = perm[cursor:]
+            perm = rng.permutation(n_seq)
+            need = bsz - len(rem)
+            cursor = need
+            return np.concatenate([rem, perm[:need]], axis=0) if len(rem) > 0 else perm[:need]
+        out = perm[cursor : cursor + bsz]
+        cursor += bsz
+        return out
 
     t0 = time.perf_counter()
     ema = None
@@ -209,12 +226,12 @@ def main():
         w_ce = mx.array(0.25 + 0.75 * (1.0 - alpha_t), dtype=mx.float32)
         lr = args.lr * (st / warm) if st < warm else args.lr * (0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * (st - warm) / max(1, args.steps - warm))))
 
-        # FP32 gradient accumulation across micro-batches
+        # FP32 gradient accumulation across micro-batches (without replacement per epoch!)
         g_acc = None
         l_acc = 0.0
         last_xb = None
         for _ in range(args.grad_accum):
-            pick = rng.integers(0, n_seq, size=args.batch_size)
+            pick = _next_batch_idx(args.batch_size)
             btok = np.asarray(mm_tok[pick], dtype=np.int32)
             bidx = np.asarray(mm_idx[pick], dtype=np.int32)
             blg = np.asarray(mm_lg[pick], dtype=np.float16)
@@ -227,11 +244,9 @@ def main():
             if g_acc is None:
                 g_acc = g_mb
             else:
-                from mlx.utils import tree_map
                 g_acc = tree_map(lambda a, b: a + b, g_acc, g_mb)
 
         if args.grad_accum > 1:
-            from mlx.utils import tree_map
             inv_ga = 1.0 / float(args.grad_accum)
             g_acc = tree_map(lambda a: a * inv_ga, g_acc)
 
