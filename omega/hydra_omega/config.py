@@ -94,6 +94,9 @@ class OmegaConfig:
     n_coda: int = 0               # Unlooped coda layers after core
     n_loops: int = 1              # Core recurrence iterations K (1 = flat unlooped)
     loop_specific_pade: bool = False  # Tiny per-loop Padé banks inside shared core
+    adaptive_depth: bool = False  # Showdown 36 (Breakthrough #4): Per-token adaptive halting K=1..n_loops
+    adaptive_target_k: float = 1.6  # Target mean depth budget across tokens
+    adaptive_budget_weight: float = 0.5  # Quadratic budget Lagrange multiplier
 
     # ------------------------------------------------------------------
     # 6. Legacy / Ablation Flags (preserved for Showdowns 1-32 invariants)

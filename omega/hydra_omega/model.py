@@ -16,6 +16,7 @@ import time
 import mlx.core as mx
 import mlx.nn as nn
 
+from .blocks.adaptive_depth import TokenHaltingRouter, ponder_adaptive_loss
 from .blocks.attn_res import DepthAttnRes, InklingCrossPassGate
 from .blocks.block_diffusion import BlockDiffusionDecoder
 from .blocks.canon import CausalCanonConv1D
@@ -269,6 +270,12 @@ class HydraOmega(nn.Module):
 
         self.attn_res_blocks = (
             [DepthAttnRes(cfg.d_model) for _ in range(max(1, n_eff - 1))] if cfg.attn_res else []
+        )
+
+        self.halting_routers = (
+            [TokenHaltingRouter(cfg.d_model) for _ in range(cfg.n_loops - 1)]
+            if (cfg.adaptive_depth and cfg.n_loops > 1)
+            else []
         )
 
         self.ple_layer = cfg.ple_layer
@@ -603,6 +610,169 @@ class HydraOmega(nn.Module):
             conf_threshold=conf_threshold,
             temperature=temperature,
         )
+
+    def forward_adaptive(self, tokens: mx.array) -> tuple[list[mx.array], list[mx.array]]:
+        """Run all K core passes, returning (exit_logits[0..K-1], halt_probs[0..K-2]) for PonderNet training."""
+        assert self.halting_routers, "Enable cfg.adaptive_depth=True and cfg.n_loops > 1"
+        K = self.cfg.n_loops
+        x = self._embed_tokens(tokens)
+        depth_hist = [x] if self.cfg.attn_res else None
+        if self.use_mhc:
+            x = mx.repeat(x[:, :, None, :], self.cfg.mhc_streams, axis=2)
+        x0 = x if self.cfg.x0_residual else None
+        v0 = None
+        step = 0
+
+        for layer in self._prelude_layers():
+            x = self._apply_depth_attn_res(x, depth_hist, step)
+            if self.ple is not None and step == self.ple_layer:
+                x, _ = self._apply_ple_streams(x, tokens, None)
+            if self.cfg.value_residual and v0 is None:
+                x, _, v0 = layer(x, None, loop_idx=0, x0=x0, return_v=True)
+            else:
+                x, _ = layer(x, None, loop_idx=0, v0=v0, x0=x0)
+            self._record_depth(depth_hist, x)
+            step += 1
+
+        h_anchor = x
+        core = self._core_layers()
+        exit_logits: list[mx.array] = []
+        halt_probs: list[mx.array] = []
+
+        for loop_idx in range(K):
+            if loop_idx > 0:
+                x = self._apply_loop_inject(h_anchor, x, loop_idx)
+            for layer in core:
+                x = self._apply_depth_attn_res(x, depth_hist, step)
+                if self.ple is not None and loop_idx == 0 and step == self.ple_layer:
+                    x, _ = self._apply_ple_streams(x, tokens, None)
+                if self.cfg.value_residual and v0 is None:
+                    x, _, v0 = layer(x, None, loop_idx=loop_idx, x0=x0, return_v=True)
+                else:
+                    x, _ = layer(x, None, loop_idx=loop_idx, v0=v0, x0=x0)
+                self._record_depth(depth_hist, x)
+                step += 1
+            if loop_idx < K - 1:
+                halt_probs.append(self.halting_routers[loop_idx](x))
+            exit_hist = list(depth_hist) if depth_hist is not None else None
+            x_exit, _ = self._run_coda(x, None, step, v0=v0, x0=x0, depth_hist=exit_hist)
+            exit_logits.append(self._project_logits(x_exit))
+
+        return exit_logits, halt_probs
+
+    def loss_with_adaptive_depth(
+        self,
+        tokens: mx.array,
+        targets: mx.array,
+        target_k: float | None = None,
+        budget_weight: float | None = None,
+    ) -> tuple[mx.array, mx.array, mx.array]:
+        """PonderNet Expected-CE + Quadratic Budget loss -> (total_loss, expected_ce, mean_k)."""
+        exits, h_probs = self.forward_adaptive(tokens)
+        tk = self.cfg.adaptive_target_k if target_k is None else target_k
+        bw = self.cfg.adaptive_budget_weight if budget_weight is None else budget_weight
+        total, exp_ce, mean_k, _ = ponder_adaptive_loss(exits, h_probs, targets, target_k=tk, budget_weight=bw)
+        return total, exp_ce, mean_k
+
+    def generate_adaptive(
+        self,
+        prompt_tokens: list[int],
+        max_new_tokens: int = 128,
+        halt_threshold: float = 0.5,
+        temperature: float = 0.0,
+    ) -> tuple[list[int], dict]:
+        """O(1)-RAM T=1 generation with REAL 0-FLOP early-exit on easy tokens!"""
+        assert self.halting_routers, "Enable cfg.adaptive_depth=True and cfg.n_loops > 1"
+        K = self.cfg.n_loops
+        dt = self.tok_emb.weight.dtype
+        cache = self.init_cache(batch_size=1, dtype=dt, n_loops=K)
+        n_pre = self.cfg.n_prelude
+        n_core = self.cfg.n_core
+        n_coda = self.cfg.n_coda
+        coda_offset = n_pre + K * n_core
+
+        # Full prefill of prompt
+        lg, cache = self(mx.array([prompt_tokens], dtype=mx.int32), cache, n_loops=K)
+        nxt = int(mx.argmax(lg[0, -1]).item()) if temperature <= 0.0 else int(mx.random.categorical(lg[0, -1] / temperature).item())
+        emitted = [nxt]
+        depths: list[int] = []
+        t0 = time.perf_counter()
+
+        for _ in range(max_new_tokens - 1):
+            tok_arr = mx.array([[nxt]], dtype=mx.int32)
+            x = self._embed_tokens(tok_arr)
+            depth_hist = [x] if self.cfg.attn_res else None
+            if self.use_mhc:
+                x = mx.repeat(x[:, :, None, :], self.cfg.mhc_streams, axis=2)
+            x0 = x if self.cfg.x0_residual else None
+            v0 = None
+            ple_in = cache[-1] if self.ple is not None else None
+            ple_out = ple_in
+            step = 0
+
+            # 1. Prelude
+            for idx_p, layer in enumerate(self._prelude_layers()):
+                x = self._apply_depth_attn_res(x, depth_hist, step)
+                if self.ple is not None and step == self.ple_layer:
+                    x, ple_out = self._apply_ple_streams(x, tok_arr, ple_in)
+                if self.cfg.value_residual and v0 is None:
+                    x, c_out, v0 = layer(x, cache[step], loop_idx=0, x0=x0, return_v=True)
+                else:
+                    x, c_out = layer(x, cache[step], loop_idx=0, v0=v0, x0=x0)
+                cache[step] = c_out
+                self._record_depth(depth_hist, x)
+                step += 1
+
+            # 2. Adaptive Core Loops (REAL 0-FLOP early exit when halt_prob >= halt_threshold!)
+            h_anchor = x
+            used_k = 1
+            for loop_idx in range(K):
+                if loop_idx > 0:
+                    x = self._apply_loop_inject(h_anchor, x, loop_idx)
+                for layer in self._core_layers():
+                    x = self._apply_depth_attn_res(x, depth_hist, step)
+                    if self.ple is not None and loop_idx == 0 and step == self.ple_layer:
+                        x, ple_out = self._apply_ple_streams(x, tok_arr, ple_in)
+                    if self.cfg.value_residual and v0 is None:
+                        x, c_out, v0 = layer(x, cache[step], loop_idx=loop_idx, x0=x0, return_v=True)
+                    else:
+                        x, c_out = layer(x, cache[step], loop_idx=loop_idx, v0=v0, x0=x0)
+                    cache[step] = c_out
+                    self._record_depth(depth_hist, x)
+                    step += 1
+                used_k = loop_idx + 1
+                if loop_idx < K - 1:
+                    hp = self.halting_routers[loop_idx](x)
+                    mx.eval(hp)
+                    if float(hp[0, 0].item()) >= halt_threshold:
+                        break  # 0-FLOP EARLY EXIT! Skip remaining K - used_k core passes completely!
+
+            # 3. Coda (always reads/updates dedicated coda cache slice at coda_offset)
+            for ci, layer in enumerate(self._coda_layers()):
+                c_step = coda_offset + ci
+                x = self._apply_depth_attn_res(x, depth_hist, step)
+                x, c_out = layer(x, cache[c_step], loop_idx=0, v0=v0, x0=x0)
+                cache[c_step] = c_out
+                self._record_depth(depth_hist, x)
+                step += 1
+            if self.ple is not None:
+                cache[-1] = ple_out
+
+            logits = self._project_logits(x)[0, 0]
+            nxt = int(mx.argmax(logits).item()) if temperature <= 0.0 else int(mx.random.categorical(logits / temperature).item())
+            mx.eval(logits)
+            emitted.append(nxt)
+            depths.append(used_k)
+
+        dt_gen = time.perf_counter() - t0
+        hist = {k: depths.count(k) for k in range(1, K + 1)}
+        return emitted, {
+            "depths": depths,
+            "mean_depth": sum(depths) / max(1, len(depths)),
+            "exit_hist": hist,
+            "decode_s": dt_gen,
+            "tok_per_s": max(1, len(emitted) - 1) / max(dt_gen, 1e-6),
+        }
 
     def speculative_generate(
         self,

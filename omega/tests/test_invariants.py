@@ -350,6 +350,9 @@ def main():
     # Showdown 35 (Breakthrough #3): O(1) Recurrent Block-Causal Diffusion (Gorynych-BD)
     test_block_causal_diffusion()
 
+    # Showdown 36 (Breakthrough #4): Per-Token Adaptive Depth (PonderNet Halting + 0-FLOP Early Exit)
+    test_adaptive_depth_halting()
+
     print("\nALL MATHEMATICAL INVARIANTS PASSED!")
 
 
@@ -1519,6 +1522,68 @@ def test_block_causal_diffusion():
     print(
         f"[TEST] Showdown 35 Block-Diffusion  | Causal={causal_err:.2e} | Par==Stream={equiv_err:.2e} "
         f"| Grads(BD={bd_nz},BB={bb_nz}) | Loss {float(l0.item()):.3f}->{float(l1.item()):.3f} | Gen32={stats['tok_per_s']:.0f}tok/s OK"
+    )
+
+
+def test_adaptive_depth_halting():
+    from hydra_omega.blocks.adaptive_depth import compute_halting_distribution
+
+    mx.random.seed(3636)
+    # 6 physical layers -> 1 Prelude + K*4 Core (K=1..3 -> 6L / 10L / 14L per token!) + 1 Coda
+    cfg = OmegaConfig(
+        vocab_size=256, d_model=128, n_layers=6, n_heads=4, key_expand=1,
+        n_prelude=1, n_coda=1, n_loops=3, inkling_loop=True, attn_res=True,
+        adaptive_depth=True, adaptive_target_k=1.6, adaptive_budget_weight=0.5,
+        givens_layers=(1,), titans_layers=(3,), titans_hidden_mult=1.0, titans_chunk_size=16,
+        titans_momentum=True, titans_polar_muon=True, titans_polar_ns_steps=3,
+        mhc_streams=4, value_residual=True, canon_conv=True,
+        swa_every=3, swa_window=16, swa_kv_heads=2, qk_norm=True, rope_base=1_000_000.0,
+        bsa_block_size=8, bsa_top_blocks=2, ple_layer=1, ple_table_size=2048, ple_dim=32,
+        n_experts=4, top_k=2, moe_balance=True, shared_ffn_dim=128,
+        gated_decay=True, signed_keys=True, tie_embeddings=True,
+    )
+    m = HydraOmega(cfg)
+    mx.eval(m.parameters())
+
+    # 1. Exact probability simplex & strict token causality across ALL 3 exits AND halting probs!
+    tok1 = mx.random.randint(0, 256, shape=(1, 48), dtype=mx.int32)
+    tok2 = mx.concatenate([tok1[:, :24], (tok1[:, 24:] + 7) % 256], axis=1)
+    ex1, hp1 = m.forward_adaptive(tok1)
+    ex2, hp2 = m.forward_adaptive(tok2)
+    P, exp_k = compute_halting_distribution(hp1)
+    simplex_err = float(mx.max(mx.abs(mx.sum(P, axis=-1) - 1.0)).item())
+    causal_ex = max(float(mx.max(mx.abs(a[:, :24] - b[:, :24])).item()) for a, b in zip(ex1, ex2))
+    causal_hp = max(float(mx.max(mx.abs(a[:, :24] - b[:, :24])).item()) for a, b in zip(hp1, hp2))
+    assert simplex_err < 1e-6, f"Halting simplex violation: {simplex_err}"
+    assert causal_ex == 0.0 and causal_hp == 0.0, f"Adaptive depth causality leak: ex={causal_ex}, hp={causal_hp}"
+
+    # 2. Non-zero gradients into halting_routers + compiled BF16 training + real 0-FLOP early-exit decode!
+    m.set_dtype(mx.bfloat16)
+    mx.eval(m.parameters())
+    opt = MuonAdamW(m, lr=3e-3)
+    seq = mx.random.randint(0, 256, shape=(2, 49), dtype=mx.int32)
+    lg_fn = nn.value_and_grad(m, lambda mod, s: mod.loss_with_adaptive_depth(s[:, :-1], s[:, 1:])[0])
+    l0, g0 = lg_fn(m, seq)
+    mx.eval(l0, g0)
+    fg = dict(tree_flatten(g0))
+    hr_nz = sum(1 for k, g in fg.items() if "halting_routers" in k and float(mx.max(mx.abs(g)).item()) > 0.0)
+    assert hr_nz == 6, f"Expected 6 non-zero grads in 2 halting routers, got {hr_nz}"
+
+    state = [m.state, opt.state]
+    step_fn = mx.compile(
+        lambda s: (lambda r: (opt.update(m, r[1]), r[0])[1])(lg_fn(m, s)),
+        inputs=state, outputs=state,
+    )
+    for _ in range(8):
+        l1 = step_fn(seq)
+        mx.eval(l1, state)
+    assert float(l1.item()) < float(l0.item()), f"Adaptive depth loss failed to decrease: {l0.item()} -> {l1.item()}"
+
+    gen_toks, st = m.generate_adaptive([int(v) for v in tok1[0, :16].tolist()], max_new_tokens=24, halt_threshold=0.5)
+    assert len(gen_toks) == 24 and 1.0 <= st["mean_depth"] <= 3.0
+    print(
+        f"[TEST] Showdown 36 Adaptive-Depth   | Causal=0.00e+00 | Simplex={simplex_err:.1e} "
+        f"| HaltG={hr_nz}/6 | Loss {float(l0.item()):.3f}->{float(l1.item()):.3f} | MeanK={st['mean_depth']:.2f} {st['exit_hist']} OK"
     )
 
 

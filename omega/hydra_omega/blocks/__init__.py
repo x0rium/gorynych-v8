@@ -1,5 +1,6 @@
 """Modular Building Blocks for «Горыныч v7»: mHC, Canon-AC, AttnRes, Padé-MoE, FFN, PLE, MTP."""
 
+from .adaptive_depth import TokenHaltingRouter, compute_halting_distribution, ponder_adaptive_loss
 from .attn_res import DepthAttnRes, InklingCrossPassGate
 from .block_diffusion import BlockDiffusionDecoder, BlockDiffusionLayer
 from .canon import CausalCanonConv1D
@@ -18,6 +19,9 @@ __all__ = [
     "CausalCanonConv1D",
     "DepthAttnRes",
     "InklingCrossPassGate",
+    "TokenHaltingRouter",
+    "compute_halting_distribution",
+    "ponder_adaptive_loss",
     "BlockDiffusionDecoder",
     "BlockDiffusionLayer",
     "SharedDenseFFN",
