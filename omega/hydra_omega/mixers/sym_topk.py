@@ -17,7 +17,7 @@ from dataclasses import dataclass
 import mlx.core as mx
 import mlx.nn as nn
 
-from ..kernels.flash_topk_kernel import flash_topk_causal_fast, flash_topk_causal_reference
+from ..kernels.flash_topk_kernel import flash_topk_cached_fast, flash_topk_causal_fast, flash_topk_causal_reference
 
 
 @dataclass
@@ -140,7 +140,7 @@ class SymTopKAttention(nn.Module):
             if l_prev == 0 and T >= 32:
                 out = flash_topk_causal_fast(q, k_full, v_full, scale_vec, self.rel_bias, rec_vec, top_k=self.top_k)
             else:
-                out = flash_topk_causal_reference(
+                out = flash_topk_cached_fast(
                     q, k_full, v_full, scale_vec, self.rel_bias, rec_vec, top_k=self.top_k, q_offset=l_prev
                 )
             new_cache = SymTopKCache(k=k_full, v=v_full, pos=cache.pos + T)

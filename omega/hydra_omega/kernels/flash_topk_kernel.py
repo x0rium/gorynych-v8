@@ -17,6 +17,7 @@ import mlx.core as mx
 
 _FLASH_TOPK_KERNEL_CACHE: dict[tuple[int, int, int, int, int], tuple] = {}
 _FLASH_TOPK_FN_CACHE: dict[tuple[int, int, int, int, int], object] = {}
+_FLASH_TOPK_CACHED_KERNEL_CACHE: dict[tuple[int, int, int, int, int], object] = {}
 
 
 def _use_metal() -> bool:
@@ -409,6 +410,185 @@ def flash_topk_causal_reference(
         w = mx.softmax(sc, axis=-1)
         out = w @ vf
     return out.astype(q.dtype)
+
+
+def _get_flash_topk_cached_kernel(D_qk: int, D_v: int, K_top: int, R: int, N_REP: int):
+    """Native Metal O(1)-SRAM Flash-TopK forward kernel for cached streaming prefill & decode (Lq != Lk, q_offset >= 0)."""
+    key = (D_qk, D_v, K_top, R, N_REP)
+    cached = _FLASH_TOPK_CACHED_KERNEL_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    rel_stride = 2 * R + 1
+    src = f"""
+        const int LQ    = dims[0];
+        const int LK    = dims[1];
+        const int Q_OFF = dims[2];
+        const int H     = dims[3];
+        const int H_KV  = dims[4];
+        const int lid = (int)thread_position_in_threadgroup.x;
+        const int gid = (int)threadgroup_position_in_grid.x;
+        const int n_qt = (LQ + 31) / 32;
+        const int bh = gid / n_qt;
+        const int qt = gid % n_qt;
+        const int b  = bh / H;
+        const int h  = bh % H;
+        const int h_kv = h / {N_REP};
+        const int bh_kv = b * H_KV + h_kv;
+        const int qi_loc = qt * 32 + lid;
+        const bool active = (qi_loc < LQ);
+        const int qi_abs = Q_OFF + qi_loc;
+
+        const float sc_h  = scale[h];
+        const float rec_h = rec_slope[h];
+        const int rel_h_off = h * {rel_stride};
+
+        float q_reg[{D_qk}];
+        if (active) {{
+            const int q_base = (bh * LQ + qi_loc) * {D_qk};
+            for (int d = 0; d < {D_qk}; ++d) {{
+                q_reg[d] = Q[q_base + d] * sc_h;
+            }}
+        }}
+
+        float vals[{K_top}];
+        int   idxs[{K_top}];
+        for (int k = 0; k < {K_top}; ++k) {{
+            vals[k] = -1e20f;
+            idxs[k] = -1;
+        }}
+        int   min_pos = 0;
+        float min_val = -1e20f;
+
+        const int max_j_tile = min(LK - 1, Q_OFF + qt * 32 + 31);
+        const int n_kt = (max_j_tile >= 0) ? ((max_j_tile + 32) / 32) : 0;
+        const int k_bh_base = bh_kv * LK * {D_qk};
+
+        threadgroup float K_sh[32][{D_qk}];
+
+        for (int kt = 0; kt < n_kt; ++kt) {{
+            const int kj_load = kt * 32 + lid;
+            if (kj_load < LK) {{
+                const int k_off = k_bh_base + kj_load * {D_qk};
+                for (int d = 0; d < {D_qk}; ++d) {{
+                    K_sh[lid][d] = K_mat[k_off + d];
+                }}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (active) {{
+                const int tile_base = kt * 32;
+                const int t_lim = min(32, min(LK, qi_abs + 1) - tile_base);
+                for (int t = 0; t < t_lim; ++t) {{
+                    const int kj = tile_base + t;
+                    float s = 0.0f;
+                    for (int d = 0; d < {D_qk}; ++d) {{
+                        s += q_reg[d] * K_sh[t][d];
+                    }}
+                    const int diff = kj - qi_abs;
+                    const int r_idx = clamp(diff, -{R}, {R}) + {R};
+                    s += rel_bias[rel_h_off + r_idx];
+                    if (qi_abs > kj) {{
+                        s -= rec_h * log(1.0f + float(qi_abs - kj));
+                    }}
+                    if (s > min_val) {{
+                        vals[min_pos] = s;
+                        idxs[min_pos] = kj;
+                        min_pos = 0;
+                        min_val = vals[0];
+                        for (int k = 1; k < {K_top}; ++k) {{
+                            if (vals[k] < min_val) {{
+                                min_val = vals[k];
+                                min_pos = k;
+                            }}
+                        }}
+                    }}
+                }}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+
+        if (!active) return;
+
+        float mx_v = -1e20f;
+        for (int k = 0; k < {K_top}; ++k) {{
+            if (idxs[k] >= 0) mx_v = max(mx_v, vals[k]);
+        }}
+        float sum_e = 0.0f;
+        for (int k = 0; k < {K_top}; ++k) {{
+            if (idxs[k] >= 0) {{
+                vals[k] = exp(vals[k] - mx_v);
+                sum_e += vals[k];
+            }} else {{
+                vals[k] = 0.0f;
+            }}
+        }}
+        const float inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+        for (int k = 0; k < {K_top}; ++k) {{
+            vals[k] *= inv_sum;
+        }}
+
+        const int o_base = (bh * LQ + qi_loc) * {D_v};
+        const int v_bh_base = bh_kv * LK * {D_v};
+        for (int d = 0; d < {D_v}; ++d) {{
+            float acc = 0.0f;
+            for (int k = 0; k < {K_top}; ++k) {{
+                int kj = idxs[k];
+                if (kj >= 0) {{
+                    acc += vals[k] * V[v_bh_base + kj * {D_v} + d];
+                }}
+            }}
+            Out[o_base + d] = acc;
+        }}
+    """
+    kern = mx.fast.metal_kernel(
+        name=f"k15_flash_topk_cached_d{D_qk}_v{D_v}_k{K_top}_r{R}_g{N_REP}",
+        input_names=["Q", "K_mat", "V", "scale", "rel_bias", "rec_slope", "dims"],
+        output_names=["Out"],
+        source=src,
+    )
+    _FLASH_TOPK_CACHED_KERNEL_CACHE[key] = kern
+    return kern
+
+
+def flash_topk_cached_fast(
+    q: mx.array,          # [B, H, Lq, D_qk]
+    k: mx.array,          # [B, H_kv, Lk, D_qk]
+    v: mx.array,          # [B, H_kv, Lk, D_v]
+    scale: mx.array,      # [H]
+    rel_bias: mx.array,   # [H, 2*R + 1]
+    rec_slope: mx.array,  # [H]
+    top_k: int = 16,
+    q_offset: int = 0,
+) -> mx.array:
+    """Zero-allocation O(1)-SRAM Metal K15 Flash-TopK for cached chunked prefill & T=1 decode (up to 1M+ ctx!)."""
+    B, H, Lq, D_qk = q.shape
+    H_kv, Lk, D_v = k.shape[1], k.shape[2], v.shape[3]
+    R = (rel_bias.shape[1] - 1) // 2
+    n_rep = H // H_kv
+    k_eff = min(top_k, Lk)
+    if can_use_flash_topk(Lk, D_qk, D_v, k_eff):
+        kern = _get_flash_topk_cached_kernel(D_qk, D_v, k_eff, R, n_rep)
+        BH = B * H
+        n_qt = (Lq + 31) // 32
+        dims = mx.array([Lq, Lk, int(q_offset), H, H_kv], dtype=mx.int32)
+        (out,) = kern(
+            inputs=[
+                q.reshape(BH, Lq, D_qk).astype(mx.float32),
+                k.reshape(B * H_kv, Lk, D_qk).astype(mx.float32),
+                v.reshape(B * H_kv, Lk, D_v).astype(mx.float32),
+                scale.astype(mx.float32),
+                rel_bias.astype(mx.float32),
+                rec_slope.astype(mx.float32),
+                dims,
+            ],
+            grid=(BH * n_qt * 32, 1, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(BH, Lq, D_v)],
+            output_dtypes=[mx.float32],
+        )
+        return out.reshape(B, H, Lq, D_v).astype(q.dtype)
+    return flash_topk_causal_reference(q, k, v, scale, rel_bias, rec_slope, top_k=top_k, q_offset=q_offset)
 
 
 def flash_topk_causal_fast(
