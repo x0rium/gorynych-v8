@@ -412,9 +412,9 @@ def flash_topk_causal_reference(
     return out.astype(q.dtype)
 
 
-def _get_flash_topk_cached_kernel(D_qk: int, D_v: int, K_top: int, R: int, N_REP: int):
-    """Native Metal O(1)-SRAM Flash-TopK forward kernel for cached streaming prefill & decode (Lq != Lk, q_offset >= 0)."""
-    key = (D_qk, D_v, K_top, R, N_REP)
+def _get_flash_topk_cached_kernel(D_qk: int, D_v: int, K_top: int, R: int, N_REP: int, dtype_tag: str = "f32"):
+    """Native Metal O(1)-SRAM Flash-TopK forward kernel for cached streaming prefill & decode (zero FP32 KV copy!)."""
+    key = (D_qk, D_v, K_top, R, N_REP, dtype_tag)
     cached = _FLASH_TOPK_CACHED_KERNEL_CACHE.get(key)
     if cached is not None:
         return cached
@@ -426,6 +426,7 @@ def _get_flash_topk_cached_kernel(D_qk: int, D_v: int, K_top: int, R: int, N_REP
         const int Q_OFF = dims[2];
         const int H     = dims[3];
         const int H_KV  = dims[4];
+        const int K_STR = dims[5];
         const int lid = (int)thread_position_in_threadgroup.x;
         const int gid = (int)threadgroup_position_in_grid.x;
         const int n_qt = (LQ + 31) / 32;
@@ -447,7 +448,7 @@ def _get_flash_topk_cached_kernel(D_qk: int, D_v: int, K_top: int, R: int, N_REP
         if (active) {{
             const int q_base = (bh * LQ + qi_loc) * {D_qk};
             for (int d = 0; d < {D_qk}; ++d) {{
-                q_reg[d] = Q[q_base + d] * sc_h;
+                q_reg[d] = float(Q[q_base + d]) * sc_h;
             }}
         }}
 
@@ -462,7 +463,7 @@ def _get_flash_topk_cached_kernel(D_qk: int, D_v: int, K_top: int, R: int, N_REP
 
         const int max_j_tile = min(LK - 1, Q_OFF + qt * 32 + 31);
         const int n_kt = (max_j_tile >= 0) ? ((max_j_tile + 32) / 32) : 0;
-        const int k_bh_base = bh_kv * LK * {D_qk};
+        const int k_bh_base = bh_kv * K_STR * {D_qk};
 
         threadgroup float K_sh[32][{D_qk}];
 
@@ -471,7 +472,7 @@ def _get_flash_topk_cached_kernel(D_qk: int, D_v: int, K_top: int, R: int, N_REP
             if (kj_load < LK) {{
                 const int k_off = k_bh_base + kj_load * {D_qk};
                 for (int d = 0; d < {D_qk}; ++d) {{
-                    K_sh[lid][d] = K_mat[k_off + d];
+                    K_sh[lid][d] = float(K_mat[k_off + d]);
                 }}
             }}
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -529,20 +530,20 @@ def _get_flash_topk_cached_kernel(D_qk: int, D_v: int, K_top: int, R: int, N_REP
         }}
 
         const int o_base = (bh * LQ + qi_loc) * {D_v};
-        const int v_bh_base = bh_kv * LK * {D_v};
+        const int v_bh_base = bh_kv * K_STR * {D_v};
         for (int d = 0; d < {D_v}; ++d) {{
             float acc = 0.0f;
             for (int k = 0; k < {K_top}; ++k) {{
                 int kj = idxs[k];
                 if (kj >= 0) {{
-                    acc += vals[k] * V[v_bh_base + kj * {D_v} + d];
+                    acc += vals[k] * float(V[v_bh_base + kj * {D_v} + d]);
                 }}
             }}
             Out[o_base + d] = acc;
         }}
     """
     kern = mx.fast.metal_kernel(
-        name=f"k15_flash_topk_cached_d{D_qk}_v{D_v}_k{K_top}_r{R}_g{N_REP}",
+        name=f"k15_flash_topk_cached_{dtype_tag}_d{D_qk}_v{D_v}_k{K_top}_r{R}_g{N_REP}",
         input_names=["Q", "K_mat", "V", "scale", "rel_bias", "rec_slope", "dims"],
         output_names=["Out"],
         source=src,
@@ -553,30 +554,34 @@ def _get_flash_topk_cached_kernel(D_qk: int, D_v: int, K_top: int, R: int, N_REP
 
 def flash_topk_cached_fast(
     q: mx.array,          # [B, H, Lq, D_qk]
-    k: mx.array,          # [B, H_kv, Lk, D_qk]
-    v: mx.array,          # [B, H_kv, Lk, D_v]
+    k: mx.array,          # [B, H_kv, K_cap, D_qk]
+    v: mx.array,          # [B, H_kv, K_cap, D_v]
     scale: mx.array,      # [H]
     rel_bias: mx.array,   # [H, 2*R + 1]
     rec_slope: mx.array,  # [H]
     top_k: int = 16,
     q_offset: int = 0,
+    valid_k: int | None = None,
 ) -> mx.array:
-    """Zero-allocation O(1)-SRAM Metal K15 Flash-TopK for cached chunked prefill & T=1 decode (up to 1M+ ctx!)."""
+    """Zero-allocation O(1)-SRAM Metal K15 Flash-TopK (native BF16/FP32 read, zero FP32 KV cast!)."""
     B, H, Lq, D_qk = q.shape
-    H_kv, Lk, D_v = k.shape[1], k.shape[2], v.shape[3]
+    H_kv, K_cap, D_v = k.shape[1], k.shape[2], v.shape[3]
+    Lk = K_cap if valid_k is None else int(valid_k)
     R = (rel_bias.shape[1] - 1) // 2
     n_rep = H // H_kv
     k_eff = min(top_k, Lk)
     if can_use_flash_topk(Lk, D_qk, D_v, k_eff):
-        kern = _get_flash_topk_cached_kernel(D_qk, D_v, k_eff, R, n_rep)
+        in_dt = q.dtype if (q.dtype == k.dtype == v.dtype and q.dtype in (mx.float32, mx.bfloat16, mx.float16)) else mx.float32
+        dtag = "bf16" if in_dt == mx.bfloat16 else ("f16" if in_dt == mx.float16 else "f32")
+        kern = _get_flash_topk_cached_kernel(D_qk, D_v, k_eff, R, n_rep, dtype_tag=dtag)
         BH = B * H
         n_qt = (Lq + 31) // 32
-        dims = mx.array([Lq, Lk, int(q_offset), H, H_kv], dtype=mx.int32)
+        dims = mx.array([Lq, Lk, int(q_offset), H, H_kv, K_cap], dtype=mx.int32)
         (out,) = kern(
             inputs=[
-                q.reshape(BH, Lq, D_qk).astype(mx.float32),
-                k.reshape(B * H_kv, Lk, D_qk).astype(mx.float32),
-                v.reshape(B * H_kv, Lk, D_v).astype(mx.float32),
+                q.reshape(BH, Lq, D_qk).astype(in_dt),
+                k.reshape(B * H_kv, K_cap, D_qk).astype(in_dt),
+                v.reshape(B * H_kv, K_cap, D_v).astype(in_dt),
                 scale.astype(mx.float32),
                 rel_bias.astype(mx.float32),
                 rec_slope.astype(mx.float32),
@@ -588,7 +593,9 @@ def flash_topk_cached_fast(
             output_dtypes=[mx.float32],
         )
         return out.reshape(B, H, Lq, D_v).astype(q.dtype)
-    return flash_topk_causal_reference(q, k, v, scale, rel_bias, rec_slope, top_k=top_k, q_offset=q_offset)
+    return flash_topk_causal_reference(
+        q, k[:, :, :Lk, :], v[:, :, :Lk, :], scale, rel_bias, rec_slope, top_k=top_k, q_offset=q_offset
+    )
 
 
 def flash_topk_causal_fast(

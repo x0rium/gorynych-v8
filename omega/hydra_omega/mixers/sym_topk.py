@@ -134,16 +134,27 @@ class SymTopKAttention(nn.Module):
             out = flash_topk_causal_fast(q, k, v, scale_vec, self.rel_bias, rec_vec, top_k=self.top_k)
             new_cache = None
         else:
-            l_prev = cache.k.shape[2]
-            k_full = mx.concatenate([cache.k.astype(k.dtype), k], axis=2) if l_prev > 0 else k
-            v_full = mx.concatenate([cache.v.astype(v.dtype), v], axis=2) if l_prev > 0 else v
-            if l_prev == 0 and T >= 32:
-                out = flash_topk_causal_fast(q, k_full, v_full, scale_vec, self.rel_bias, rec_vec, top_k=self.top_k)
-            else:
-                out = flash_topk_cached_fast(
-                    q, k_full, v_full, scale_vec, self.rel_bias, rec_vec, top_k=self.top_k, q_offset=l_prev
-                )
-            new_cache = SymTopKCache(k=k_full, v=v_full, pos=cache.pos + T)
+            l_prev = cache.pos
+            l_new = l_prev + T
+            k_buf, v_buf = cache.k, cache.v
+            cap = k_buf.shape[2]
+            if l_new > cap:
+                # Grow KV buffer in powers-of-2 / 4096-token blocks (eliminates O(N^2) MLX pool fragmentation!)
+                new_cap = max(256, cap * 2)
+                while new_cap < l_new:
+                    new_cap = new_cap * 2 if new_cap < 8192 else new_cap + 8192
+                pad_len = new_cap - cap
+                z_k = mx.zeros((B, H_kv, pad_len, HD), dtype=k.dtype)
+                z_v = mx.zeros((B, H_kv, pad_len, HD), dtype=v.dtype)
+                k_buf = mx.concatenate([k_buf.astype(k.dtype), z_k], axis=2) if cap > 0 else z_k
+                v_buf = mx.concatenate([v_buf.astype(v.dtype), z_v], axis=2) if cap > 0 else z_v
+            k_buf[:, :, l_prev:l_new, :] = k
+            v_buf[:, :, l_prev:l_new, :] = v
+            out = flash_topk_cached_fast(
+                q, k_buf, v_buf, scale_vec, self.rel_bias, rec_vec,
+                top_k=self.top_k, q_offset=l_prev, valid_k=l_new,
+            )
+            new_cache = SymTopKCache(k=k_buf, v=v_buf, pos=l_new)
 
         ctx = out.transpose(0, 2, 1, 3).reshape(B, T, D)
         if return_v:
