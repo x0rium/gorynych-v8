@@ -17,7 +17,8 @@ import mlx.core as mx
 
 _FLASH_TOPK_KERNEL_CACHE: dict[tuple[int, int, int, int, int], tuple] = {}
 _FLASH_TOPK_FN_CACHE: dict[tuple[int, int, int, int, int], object] = {}
-_FLASH_TOPK_CACHED_KERNEL_CACHE: dict[tuple[int, int, int, int, int], object] = {}
+_FLASH_TOPK_CACHED_KERNEL_CACHE: dict[tuple[int, int, int, int, int, str], object] = {}
+_FLASH_TOPK_SPLITK_KERNEL_CACHE: dict[tuple[int, int, int, int, int, str], tuple] = {}
 
 
 def _use_metal() -> bool:
@@ -552,6 +553,206 @@ def _get_flash_topk_cached_kernel(D_qk: int, D_v: int, K_top: int, R: int, N_REP
     return kern
 
 
+def _get_flash_topk_splitk_kernels(D_qk: int, D_v: int, K_top: int, R: int, N_REP: int, dtype_tag: str = "bf16"):
+    """2-Stage SIMD-Cooperative Split-K Flash-Decoding Metal kernels for Lq==1 long-context (16K..1M+!).
+
+    Stage 1: `BH * N_SPLITS` SIMD-groups (32 threads each) scan `LK` keys in parallel with 100% coalesced
+             `D_qk / 32` loads per thread + 1-cycle `simd_sum`, outputting exact per-split Top-K.
+    Stage 2: `BH` SIMD-groups merge `N_SPLITS * K_top` candidates into exact global Top-K, compute
+             softmax, and gather `V` with coalesced SIMD loads into `Out`.
+    """
+    key = (D_qk, D_v, K_top, R, N_REP, dtype_tag)
+    cached = _FLASH_TOPK_SPLITK_KERNEL_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    assert D_qk % 32 == 0 and D_v % 32 == 0
+    epq = D_qk // 32
+    epv = D_v // 32
+    rel_stride = 2 * R + 1
+
+    stage1_src = f"""
+        const int LK       = dims[0];
+        const int Q_OFF    = dims[1];
+        const int H        = dims[2];
+        const int H_KV     = dims[3];
+        const int K_STR    = dims[4];
+        const int N_SPLITS = dims[5];
+
+        const int lid = (int)thread_position_in_threadgroup.x; // 0..31 (1 full SIMD-group)
+        const int gid = (int)threadgroup_position_in_grid.x;
+        const int bh  = gid / N_SPLITS;
+        const int sp  = gid % N_SPLITS;
+        const int b   = bh / H;
+        const int h   = bh % H;
+        const int h_kv = h / {N_REP};
+        const int bh_kv = b * H_KV + h_kv;
+
+        const float sc_h  = scale[h];
+        const float rec_h = rec_slope[h];
+        const int rel_h_off = h * {rel_stride};
+
+        // Load Q coalesced across the 32 SIMD lanes (only {epq} floats per thread!)
+        float q_loc[{epq}];
+        const int q_base = bh * {D_qk};
+        for (int e = 0; e < {epq}; ++e) {{
+            q_loc[e] = float(Q[q_base + e * 32 + lid]) * sc_h;
+        }}
+
+        const int max_k = min(LK, Q_OFF + 1);
+        const int chunk = (max_k + N_SPLITS - 1) / N_SPLITS;
+        const int k_start = sp * chunk;
+        const int k_end = min(max_k, k_start + chunk);
+        const int k_bh_base = bh_kv * K_STR * {D_qk};
+
+        // Only lane 0 maintains the tiny {K_top}-element min-heap; all 32 lanes compute dot product in parallel!
+        float vals[{K_top}];
+        int   idxs[{K_top}];
+        for (int k = 0; k < {K_top}; ++k) {{
+            vals[k] = -1e20f;
+            idxs[k] = -1;
+        }}
+        int   min_pos = 0;
+        float min_val = -1e20f;
+
+        for (int kj = k_start; kj < k_end; ++kj) {{
+            const int k_off = k_bh_base + kj * {D_qk};
+            float part = 0.0f;
+            for (int e = 0; e < {epq}; ++e) {{
+                part += q_loc[e] * float(K_mat[k_off + e * 32 + lid]);
+            }}
+            float s = simd_sum(part);
+            if (lid == 0) {{
+                const int diff = kj - Q_OFF;
+                const int r_idx = clamp(diff, -{R}, {R}) + {R};
+                s += rel_bias[rel_h_off + r_idx];
+                if (Q_OFF > kj) {{
+                    s -= rec_h * log(1.0f + float(Q_OFF - kj));
+                }}
+                if (s > min_val) {{
+                    vals[min_pos] = s;
+                    idxs[min_pos] = kj;
+                    min_pos = 0;
+                    min_val = vals[0];
+                    for (int k = 1; k < {K_top}; ++k) {{
+                        if (vals[k] < min_val) {{
+                            min_val = vals[k];
+                            min_pos = k;
+                        }}
+                    }}
+                }}
+            }}
+        }}
+
+        if (lid == 0) {{
+            const int out_base = (bh * N_SPLITS + sp) * {K_top};
+            for (int k = 0; k < {K_top}; ++k) {{
+                SplitV[out_base + k] = vals[k];
+                SplitI[out_base + k] = idxs[k];
+            }}
+        }}
+    """
+
+    stage2_src = f"""
+        const int H        = dims[2];
+        const int H_KV     = dims[3];
+        const int K_STR    = dims[4];
+        const int N_SPLITS = dims[5];
+
+        const int lid = (int)thread_position_in_threadgroup.x; // 0..31
+        const int bh  = (int)threadgroup_position_in_grid.x;
+        const int b   = bh / H;
+        const int h   = bh % H;
+        const int h_kv = h / {N_REP};
+        const int bh_kv = b * H_KV + h_kv;
+
+        threadgroup float sh_w[{K_top}];
+        threadgroup int   sh_i[{K_top}];
+
+        if (lid == 0) {{
+            float vals[{K_top}];
+            int   idxs[{K_top}];
+            for (int k = 0; k < {K_top}; ++k) {{
+                vals[k] = -1e20f;
+                idxs[k] = -1;
+            }}
+            int   min_pos = 0;
+            float min_val = -1e20f;
+
+            const int n_cand = N_SPLITS * {K_top};
+            const int base = bh * n_cand;
+            for (int c = 0; c < n_cand; ++c) {{
+                int kj = SplitI[base + c];
+                if (kj >= 0) {{
+                    float s = SplitV[base + c];
+                    if (s > min_val) {{
+                        vals[min_pos] = s;
+                        idxs[min_pos] = kj;
+                        min_pos = 0;
+                        min_val = vals[0];
+                        for (int k = 1; k < {K_top}; ++k) {{
+                            if (vals[k] < min_val) {{
+                                min_val = vals[k];
+                                min_pos = k;
+                            }}
+                        }}
+                    }}
+                }}
+            }}
+
+            float mx_v = -1e20f;
+            for (int k = 0; k < {K_top}; ++k) {{
+                if (idxs[k] >= 0) mx_v = max(mx_v, vals[k]);
+            }}
+            float sum_e = 0.0f;
+            for (int k = 0; k < {K_top}; ++k) {{
+                if (idxs[k] >= 0) {{
+                    vals[k] = exp(vals[k] - mx_v);
+                    sum_e += vals[k];
+                }} else {{
+                    vals[k] = 0.0f;
+                }}
+            }}
+            const float inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+            for (int k = 0; k < {K_top}; ++k) {{
+                sh_w[k] = vals[k] * inv_sum;
+                sh_i[k] = idxs[k];
+            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Coalesced V gather across all 32 SIMD lanes!
+        const int v_bh_base = bh_kv * K_STR * {D_v};
+        const int o_base = bh * {D_v};
+        for (int e = 0; e < {epv}; ++e) {{
+            const int d = e * 32 + lid;
+            float acc = 0.0f;
+            for (int k = 0; k < {K_top}; ++k) {{
+                int kj = sh_i[k];
+                if (kj >= 0) {{
+                    acc += sh_w[k] * float(V[v_bh_base + kj * {D_v} + d]);
+                }}
+            }}
+            Out[o_base + d] = acc;
+        }}
+    """
+
+    k1 = mx.fast.metal_kernel(
+        name=f"k15_splitk_s1_{dtype_tag}_d{D_qk}_k{K_top}_r{R}_g{N_REP}",
+        input_names=["Q", "K_mat", "scale", "rel_bias", "rec_slope", "dims"],
+        output_names=["SplitV", "SplitI"],
+        source=stage1_src,
+    )
+    k2 = mx.fast.metal_kernel(
+        name=f"k15_splitk_s2_{dtype_tag}_v{D_v}_k{K_top}_g{N_REP}",
+        input_names=["SplitV", "SplitI", "V", "dims"],
+        output_names=["Out"],
+        source=stage2_src,
+    )
+    _FLASH_TOPK_SPLITK_KERNEL_CACHE[key] = (k1, k2)
+    return (k1, k2)
+
+
 def flash_topk_cached_fast(
     q: mx.array,          # [B, H, Lq, D_qk]
     k: mx.array,          # [B, H_kv, K_cap, D_qk]
@@ -563,7 +764,7 @@ def flash_topk_cached_fast(
     q_offset: int = 0,
     valid_k: int | None = None,
 ) -> mx.array:
-    """Zero-allocation O(1)-SRAM Metal K15 Flash-TopK (native BF16/FP32 read, zero FP32 KV cast!)."""
+    """Zero-allocation O(1)-SRAM Metal K15 Flash-TopK (with 2-stage Split-K Flash-Decoding for Lq==1!)."""
     B, H, Lq, D_qk = q.shape
     H_kv, K_cap, D_v = k.shape[1], k.shape[2], v.shape[3]
     Lk = K_cap if valid_k is None else int(valid_k)
@@ -573,8 +774,37 @@ def flash_topk_cached_fast(
     if can_use_flash_topk(Lk, D_qk, D_v, k_eff):
         in_dt = q.dtype if (q.dtype == k.dtype == v.dtype and q.dtype in (mx.float32, mx.bfloat16, mx.float16)) else mx.float32
         dtag = "bf16" if in_dt == mx.bfloat16 else ("f16" if in_dt == mx.float16 else "f32")
-        kern = _get_flash_topk_cached_kernel(D_qk, D_v, k_eff, R, n_rep, dtype_tag=dtag)
         BH = B * H
+
+        # Fast-path: 2-stage SIMD-Cooperative Split-K Flash-Decoding for T=1 decode at long context!
+        if Lq == 1 and Lk >= 512 and (D_qk % 32 == 0) and (D_v % 32 == 0):
+            n_splits = 128 if Lk >= 32768 else (64 if Lk >= 4096 else 16)
+            k1, k2 = _get_flash_topk_splitk_kernels(D_qk, D_v, k_eff, R, n_rep, dtype_tag=dtag)
+            dims = mx.array([Lk, int(q_offset), H, H_kv, K_cap, n_splits], dtype=mx.int32)
+            sv, si = k1(
+                inputs=[
+                    q.reshape(BH, D_qk).astype(in_dt),
+                    k.reshape(B * H_kv, K_cap, D_qk).astype(in_dt),
+                    scale.astype(mx.float32),
+                    rel_bias.astype(mx.float32),
+                    rec_slope.astype(mx.float32),
+                    dims,
+                ],
+                grid=(BH * n_splits * 32, 1, 1),
+                threadgroup=(32, 1, 1),
+                output_shapes=[(BH, n_splits, k_eff), (BH, n_splits, k_eff)],
+                output_dtypes=[mx.float32, mx.int32],
+            )
+            (out,) = k2(
+                inputs=[sv, si, v.reshape(B * H_kv, K_cap, D_v).astype(in_dt), dims],
+                grid=(BH * 32, 1, 1),
+                threadgroup=(32, 1, 1),
+                output_shapes=[(BH, 1, D_v)],
+                output_dtypes=[mx.float32],
+            )
+            return out.reshape(B, H, 1, D_v).astype(q.dtype)
+
+        kern = _get_flash_topk_cached_kernel(D_qk, D_v, k_eff, R, n_rep, dtype_tag=dtag)
         n_qt = (Lq + 31) // 32
         dims = mx.array([Lq, Lk, int(q_offset), H, H_kv, K_cap], dtype=mx.int32)
         (out,) = kern(
