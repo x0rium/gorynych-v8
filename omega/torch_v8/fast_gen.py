@@ -86,10 +86,10 @@ def _last_k_pad(x: torch.Tensor, k: int) -> torch.Tensor:
 
 
 def _canon_step(canon, x1: torch.Tensor, buf: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    # x1: [B, 1, D], buf: [B, 3, D] -> win [B, 4, D]
+    # x1: [B, 1, D], buf: [B, k-1, D] -> win [B, k, D] = [x_{t-(k-1)} .. x_t]; canon.w is [k, D] with w[0] on x_t!
     win = torch.cat([buf, x1], dim=1)
-    w = canon.w.to(x1.dtype)  # [D, 4]
-    y = torch.einsum("btd,dt->bd", win, w).unsqueeze(1)
+    w_rev = torch.flip(canon.w.to(x1.dtype), dims=[0]).unsqueeze(0)  # [1, k, D]
+    y = (win * w_rev).sum(dim=1, keepdim=True)
     return x1 + y, win[:, 1:, :].contiguous()
 
 

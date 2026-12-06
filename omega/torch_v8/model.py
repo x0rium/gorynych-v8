@@ -1077,12 +1077,19 @@ class FineGrainedSparseMoE(nn.Module):
 
         # Bucketed Batched Tensor-Core GEMM [E, C, D] @ [E, D, 2H] -> [E, C, H] @ [E, H, D]
         M = N * K
-        C = max(16, int(math.ceil((M / E) * self.capacity_factor)))
         with torch.no_grad():
             flat_e = top_idx.reshape(M)
             order = torch.argsort(flat_e)
             e_sorted = flat_e[order]
             counts = torch.bincount(e_sorted, minlength=E)
+            if self.training:
+                C = max(16, int(math.ceil((M / E) * self.capacity_factor)))
+            elif N <= 32:
+                # Each token picks K distinct experts -> max per-expert count <= N (ZERO drop, ZERO GPU->CPU sync!)
+                C = max(1, N)
+            else:
+                # Exact zero-drop capacity during long eval/prefill (100% causal & MLX-exact!)
+                C = max(1, int(counts.max().item()))
             starts = torch.cumsum(counts, dim=0) - counts
             local_pos = torch.arange(M, device=x.device) - starts[e_sorted]
             valid = local_pos < C

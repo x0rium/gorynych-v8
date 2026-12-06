@@ -246,6 +246,7 @@ def main():
 
         if g_acc == args.grad_accum:
             step += 1
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             lr = args.lr * (step / warm) if step < warm else args.lr * (
                 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * (step - warm) / max(1, total_steps - warm)))
             )
