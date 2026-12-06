@@ -262,9 +262,12 @@ def main():
                     step_kl_sum += float(kl_k3.item()) / denom
                 loss_mb.backward()
 
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         lr = args.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * step / max(1, args.steps))))
         opt.step(lr=lr)
         opt.zero_grad()
+        if step % 10 == 0:
+            torch.cuda.empty_cache()
 
         if step % 5 == 0 or step == 1:
             dt = time.perf_counter() - t0

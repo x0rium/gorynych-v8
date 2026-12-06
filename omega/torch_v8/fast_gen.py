@@ -23,7 +23,7 @@ from .model import (
     fla_chunk_gdr,
     HAS_FLA,
 )
-from .triton_flash_topk import triton_flash_topk_causal
+from .triton_flash_topk import flash_topk_causal_fast
 
 
 @dataclass
@@ -250,7 +250,7 @@ def prefill_with_cache(model: GorynychTorch, prompt_ids: torch.Tensor, max_new: 
             k = k * torch.rsqrt(torch.sum(k.float() ** 2, dim=-1, keepdim=True) + 1e-8).to(k.dtype)
             sc = torch.exp(mem.qk_log_scale.float().clamp(-2.0, 3.5))
             rec = F.softplus(mem.recency_slope.float())
-            out = triton_flash_topk_causal(q, k, v, sc, mem.rel_bias.float(), rec, top_k=mem.top_k)
+            out = flash_topk_causal_fast(q, k, v, sc, mem.rel_bias.float(), rec, top_k=mem.top_k)
             gla_out = mem.wo(out.transpose(1, 2).reshape(B, T, mem.d_model))
             conv_delta = torch.zeros_like(xn1)
             cap = T + max_new + 4

@@ -47,19 +47,51 @@ def masked_ce_fast(h: torch.Tensor, w_lm: torch.Tensor, targets: torch.Tensor, c
     return total / float(n_valid)
 
 
-def encode_sft_dataset(jsonl_path: Path, tok: Tokenizer, max_seq_len: int = 2048) -> list[tuple[list[int], int]]:
+def _trim_long_qa_prompt(row: dict, tok: Tokenizer, max_prompt_toks: int) -> list[int] | None:
+    """Trim non-target distractor paragraphs so long_qa fits cleanly in max_prompt_toks without losing the needle!"""
+    p_ids = tok.encode(row["prompt"]).ids
+    if len(p_ids) <= max_prompt_toks:
+        return p_ids
+    if row.get("task_type") != "long_qa":
+        return None
+    prompt = row["prompt"]
+    if "Context:\n" not in prompt or "\n\n<｜User｜>" not in prompt:
+        return None
+    head, rest = prompt.split("Context:\n", 1)
+    ctx, tail = rest.split("\n\n<｜User｜>", 1)
+    paras = [p for p in ctx.split("\n\n") if p.strip()]
+    golds = [g.lower() for g in row.get("gold_answers", []) if g]
+    # Keep paragraphs that contain any gold answer + enough surrounding distractor paragraphs to reach ~850-950 toks
+    must = [i for i, p in enumerate(paras) if any(g in p.lower() for g in golds)]
+    keep = set(must)
+    # Add distractors from both ends/middle up to budget
+    char_budget = max(1200, max_prompt_toks * 3)
+    cur_chars = sum(len(paras[i]) for i in keep)
+    for i in range(len(paras)):
+        if i in keep:
+            continue
+        if cur_chars + len(paras[i]) <= char_budget:
+            keep.add(i)
+            cur_chars += len(paras[i])
+    new_ctx = "\n\n".join(paras[i] for i in sorted(keep))
+    new_prompt = f"{head}Context:\n{new_ctx}\n\n<｜User｜>{tail}"
+    new_ids = tok.encode(new_prompt).ids
+    return new_ids if len(new_ids) <= max_prompt_toks else None
+
+
+def encode_sft_dataset(jsonl_path: Path, tok: Tokenizer, max_seq_len: int = 1024) -> list[tuple[list[int], int]]:
     """Return list of (full_token_ids, prompt_len) fitting cleanly in <= max_seq_len + 1."""
     items = []
     skipped = 0
     with open(jsonl_path) as f:
         for line in f:
             row = json.loads(line)
-            p_ids = tok.encode(row["prompt"]).ids
             r_ids = tok.encode(row["response"]).ids
-            if not p_ids or not r_ids:
+            if not r_ids or len(r_ids) >= max_seq_len // 2:
                 skipped += 1
                 continue
-            if len(p_ids) + len(r_ids) > max_seq_len + 1:
+            p_ids = _trim_long_qa_prompt(row, tok, max_seq_len + 1 - len(r_ids))
+            if not p_ids:
                 skipped += 1
                 continue
             items.append((p_ids + r_ids, len(p_ids)))
@@ -223,6 +255,8 @@ def main():
             ema = loss_acc if ema is None else (0.92 * ema + 0.08 * loss_acc)
             loss_acc = 0.0
 
+            if step % 25 == 0:
+                torch.cuda.empty_cache()
             if step % 25 == 0 and step % args.eval_every != 0 and step != total_steps:
                 dt = time.perf_counter() - t0
                 peak_gb = torch.cuda.max_memory_allocated(device) / 1e9
