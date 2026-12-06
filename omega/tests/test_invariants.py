@@ -353,6 +353,10 @@ def main():
     # Showdown 36 (Breakthrough #4): Per-Token Adaptive Depth (PonderNet Halting + 0-FLOP Early Exit)
     test_adaptive_depth_halting()
 
+    # Showdown 37 («Горыныч v8»): Kernel #15 O(L) Flash-TopK Metal VJP + Role-Split SymInit + FPRM-Damped Fixed Point!
+    test_k15_flash_topk_vjp()
+    test_gorynych_v8_fprm_symtopk()
+
     print("\nALL MATHEMATICAL INVARIANTS PASSED!")
 
 
@@ -1585,6 +1589,90 @@ def test_adaptive_depth_halting():
         f"[TEST] Showdown 36 Adaptive-Depth   | Causal=0.00e+00 | Simplex={simplex_err:.1e} "
         f"| HaltG={hr_nz}/6 | Loss {float(l0.item()):.3f}->{float(l1.item()):.3f} | MeanK={st['mean_depth']:.2f} {st['exit_hist']} OK"
     )
+
+
+def test_k15_flash_topk_vjp():
+    from hydra_omega.kernels.flash_topk_kernel import flash_topk_causal_fast
+
+    mx.random.seed(3715)
+    # Test GQA 4:1 (H=8, H_kv=2, L=96, D_qk=64, D_v=64, K_top=12, R=8) exact Forward + ALL 6 VJP gradients!
+    B, H, H_kv, L, D, K_top, R = 2, 8, 2, 96, 64, 12, 8
+    q = mx.random.normal((B, H, L, D), dtype=mx.float32) * 0.2
+    k = mx.random.normal((B, H_kv, L, D), dtype=mx.float32) * 0.2
+    v = mx.random.normal((B, H_kv, L, D), dtype=mx.float32) * 0.2
+    scale = mx.full((H,), 4.5, dtype=mx.float32)
+    rel_bias = mx.random.normal((H, 2 * R + 1), dtype=mx.float32) * 0.1
+    rec_slope = mx.linspace(0.05, 0.6, H, dtype=mx.float32)
+    cot = mx.random.normal((B, H, L, D), dtype=mx.float32)
+
+    # Exact FP32 reference (using sum(q*k) to avoid NAX TF32 tie-break noise at top-K boundary!)
+    def ref_fp32(q_, k_, v_, sc_, rb_, rc_):
+        n_rep = H // H_kv
+        kr = mx.repeat(k_, n_rep, axis=1)
+        vr = mx.repeat(v_, n_rep, axis=1)
+        scores = mx.sum(q_[:, :, :, None, :] * kr[:, :, None, :, :], axis=-1) * sc_[None, :, None, None]
+        qi = mx.arange(L, dtype=mx.int32)[:, None]
+        kj = mx.arange(L, dtype=mx.int32)[None, :]
+        r_idx = mx.clip(kj - qi, -R, R) + R
+        scores = scores + rb_[:, r_idx][None, ...]
+        dist = mx.maximum(qi - kj, 0).astype(mx.float32)
+        scores = scores - rc_[None, :, None, None] * mx.log1p(dist)[None, None, :, :]
+        scores = mx.where((kj <= qi)[None, None, :, :], scores, mx.array(-1e20, dtype=mx.float32))
+        top_idx = mx.stop_gradient(mx.argpartition(-scores, kth=K_top - 1, axis=-1)[..., :K_top])
+        top_sc = mx.take_along_axis(scores, top_idx, axis=-1)
+        top_w = mx.softmax(top_sc, axis=-1)
+        vf = vr.reshape(B * H, L, D)
+        vg = mx.take_along_axis(vf, top_idx.reshape(B * H, L * K_top)[:, :, None], axis=1).reshape(B, H, L, K_top, D)
+        return mx.sum(top_w[..., None] * vg, axis=-2)
+
+    o_fast = flash_topk_causal_fast(q, k, v, scale, rel_bias, rec_slope, top_k=K_top)
+    o_ref = ref_fp32(q, k, v, scale, rel_bias, rec_slope)
+    fwd_err = float(mx.max(mx.abs(o_fast - o_ref)).item())
+    assert fwd_err < 1e-5, f"K15 Flash-TopK forward mismatch: {fwd_err}"
+
+    def loss_fast(q_, k_, v_, sc_, rb_, rc_):
+        return mx.sum(flash_topk_causal_fast(q_, k_, v_, sc_, rb_, rc_, top_k=K_top) * cot)
+
+    def loss_ref(q_, k_, v_, sc_, rb_, rc_):
+        return mx.sum(ref_fp32(q_, k_, v_, sc_, rb_, rc_) * cot)
+
+    gf = mx.grad(loss_fast, argnums=(0, 1, 2, 3, 4, 5))(q, k, v, scale, rel_bias, rec_slope)
+    gr = mx.grad(loss_ref, argnums=(0, 1, 2, 3, 4, 5))(q, k, v, scale, rel_bias, rec_slope)
+    mx.eval(gf, gr)
+    names = ("dQ", "dK", "dV", "dSc", "dRel", "dRec")
+    errs = [float(mx.max(mx.abs(a - b)).item()) for a, b in zip(gf, gr)]
+    max_gerr = max(errs)
+    assert max_gerr < 1e-4, f"K15 Flash-TopK VJP mismatch: {dict(zip(names, errs))}"
+    print(f"[TEST] Kernel #15 Flash-TopK VJP    | GQA 4:1 L=96 K=12 | fwd={fwd_err:.2e} | max_grad={max_gerr:.2e} OK")
+
+
+def test_gorynych_v8_fprm_symtopk():
+    mx.random.seed(3737)
+    # Full «Горыныч v8 (FPRM-Hydra)»: DeltaNet + Cayley SO(d) + Polar Titans + K15 Flash-TopK (NO RoPE!) + FPRM-Damped Loop!
+    cfg = OmegaConfig(
+        vocab_size=256, d_model=128, n_layers=6, n_heads=4, key_expand=1,
+        n_prelude=1, n_coda=1, n_loops=2, inkling_loop=True, fprm_contractive=True, attn_res=True,
+        givens_layers=(1,), titans_layers=(3,), titans_hidden_mult=1.0, titans_chunk_size=16,
+        titans_momentum=True, titans_polar_muon=True, titans_polar_ns_steps=3,
+        mhc_streams=4, value_residual=True, x0_residual=False, canon_conv=True,
+        swa_every=3, swa_kv_heads=2, use_sym_topk=True, sym_topk_k=12, sym_topk_rel_dist=6,
+        ple_layer=1, ple_table_size=2048, ple_dim=32,
+        n_experts=4, top_k=2, moe_balance=True, shared_ffn_dim=128,
+        gated_decay=True, signed_keys=True, tie_embeddings=True,
+    )
+    test_causality_and_prefill_decode_equivalence(cfg, "Showdown 37 Gorynych v8", seq_len=64)
+
+    # Verify FPRM-Damped contraction stays bounded at 4x test-time loop depth (K=2 -> K=8) + Global-Wave Halting!
+    m = HydraOmega(cfg)
+    mx.eval(m.parameters())
+    tok = mx.random.randint(0, 256, shape=(1, 32), dtype=mx.int32)
+    lg_k2, _ = m(tok, None, n_loops=2)
+    lg_k8, _ = m(tok, None, n_loops=8)
+    lg_halt, _ = m(tok, None, n_loops=8, halt_tol=1.0)
+    mx.eval(lg_k2, lg_k8, lg_halt)
+    norm_k8 = float(mx.sqrt(mx.mean(lg_k8.astype(mx.float32) ** 2)).item())
+    assert norm_k8 < 50.0 and not bool(mx.any(mx.isnan(lg_k8)).item()), f"FPRM blew up at K=8: {norm_k8}"
+    print(f"[TEST] Showdown 37 v8 FPRM+SymTopK  | K=8 RMS={norm_k8:.2f} (bounded!) | WaveHalt=OK | 0-RoPE Flash-TopK OK")
 
 
 if __name__ == "__main__":

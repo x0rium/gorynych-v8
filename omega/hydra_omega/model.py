@@ -30,6 +30,7 @@ from .blocks.sparse_moe import FineGrainedSparseMoE
 from .config import OmegaConfig
 from .mixers.bsa import SWACache, SlidingWindowAttention
 from .mixers.deltanet import HouseholderPadeMemory, LayerCache
+from .mixers.sym_topk import SymTopKAttention, SymTopKCache
 from .mixers.titans import TitansCache, TitansMLPMemory
 
 
@@ -56,18 +57,30 @@ class HydraOmegaBlock(nn.Module):
         self.ln1 = nn.RMSNorm(cfg.d_model, eps=1e-5)
 
         if use_swa:
-            self.memory = SlidingWindowAttention(
-                d_model=cfg.d_model,
-                n_heads=cfg.n_heads,
-                window=cfg.swa_window,
-                n_kv_heads=cfg.swa_kv_heads,
-                qk_norm=cfg.qk_norm,
-                rope_base=cfg.rope_base,
-                bsa_block_size=cfg.bsa_block_size,
-                bsa_top_blocks=cfg.bsa_top_blocks,
-                res_scale=res_scale,
-                use_value_residual=has_v_res,
-            )
+            if cfg.use_sym_topk:
+                self.memory = SymTopKAttention(
+                    d_model=cfg.d_model,
+                    n_heads=cfg.n_heads,
+                    n_kv_heads=cfg.swa_kv_heads,
+                    top_k=cfg.sym_topk_k,
+                    max_rel_dist=cfg.sym_topk_rel_dist,
+                    sym_head_frac=cfg.sym_topk_sym_frac,
+                    res_scale=res_scale,
+                    use_value_residual=has_v_res,
+                )
+            else:
+                self.memory = SlidingWindowAttention(
+                    d_model=cfg.d_model,
+                    n_heads=cfg.n_heads,
+                    window=cfg.swa_window,
+                    n_kv_heads=cfg.swa_kv_heads,
+                    qk_norm=cfg.qk_norm,
+                    rope_base=cfg.rope_base,
+                    bsa_block_size=cfg.bsa_block_size,
+                    bsa_top_blocks=cfg.bsa_top_blocks,
+                    res_scale=res_scale,
+                    use_value_residual=has_v_res,
+                )
         else:
             use_tit = cfg.use_titans_mlp if use_titans_override is None else use_titans_override
             if use_tit:
@@ -263,6 +276,10 @@ class HydraOmega(nn.Module):
             )
 
         if cfg.n_loops > 1:
+            if cfg.fprm_contractive:
+                # Krasnoselskii-Mann Contractive Fixed-Point Iteration on RMS-sphere (exp-pade FPRM-Damped!)
+                self.fprm_norm = nn.RMSNorm(cfg.d_model, eps=1e-5)
+                self.fprm_eta_logit = mx.zeros((cfg.d_model,), dtype=mx.float32)  # sigmoid(0) = 0.5 damping
             if cfg.inkling_loop:
                 self.inkling_gates = [InklingCrossPassGate(cfg.d_model) for _ in range(cfg.n_loops - 1)]
             else:
@@ -458,6 +475,7 @@ class HydraOmega(nn.Module):
         cache: list | None = None,
         n_loops: int | None = None,
         return_all_exits: bool = False,
+        halt_tol: float | None = None,
     ):
         """Single unified backbone execution used by BOTH `__call__` and `forward_hidden`."""
         K = self.cfg.n_loops if n_loops is None else n_loops
@@ -487,11 +505,19 @@ class HydraOmega(nn.Module):
                 new_cache.append(c_out)
             step += 1
 
-        # 2. Looped Core x K (supports dynamic test-time K > train K)
+        # 2. Looped Core x K (supports dynamic test-time K > train K & FPRM-Damped fixed point!)
         h_anchor = x
+        if self.cfg.fprm_contractive and hasattr(self, "fprm_norm"):
+            x = self.fprm_norm(x)
         all_exits = []
         core = self._core_layers()
+        fprm_eta = (
+            mx.sigmoid(self.fprm_eta_logit.astype(mx.float32)).astype(x.dtype)
+            if (self.cfg.fprm_contractive and hasattr(self, "fprm_eta_logit"))
+            else None
+        )
         for loop_idx in range(K):
+            x_prev_loop = x
             if loop_idx > 0:
                 x = self._apply_loop_inject(h_anchor, x, loop_idx)
             for layer in core:
@@ -507,6 +533,18 @@ class HydraOmega(nn.Module):
                 if new_cache is not None:
                     new_cache.append(c_out)
                 step += 1
+
+            if fprm_eta is not None:
+                # Krasnoselskii-Mann contraction on RMS-sphere -> provable fixed point at K -> inf!
+                x = (1.0 - fprm_eta) * x_prev_loop + fprm_eta * self.fprm_norm(x)
+                if halt_tol is not None and cache is None and loop_idx >= 1:
+                    delta_max = float(mx.max(mx.abs(x - x_prev_loop)).item())
+                    if delta_max < halt_tol:
+                        if return_all_exits:
+                            exit_hist = list(depth_hist) if depth_hist is not None else None
+                            x_exit, _ = self._run_coda(x, None, step, v0=v0, x0=x0, depth_hist=exit_hist)
+                            all_exits.append(self._project_logits(x_exit))
+                        break
 
             if return_all_exits:
                 exit_hist = list(depth_hist) if depth_hist is not None else None
@@ -530,10 +568,11 @@ class HydraOmega(nn.Module):
         cache: list | None = None,
         n_loops: int | None = None,
         return_all_exits: bool = False,
+        halt_tol: float | None = None,
     ):
         """tokens: [B, T] int32 -> (logits [B, T, V], new_cache) or (list[logits_k], new_cache)."""
         out, new_cache = self._forward_backbone(
-            tokens, cache=cache, n_loops=n_loops, return_all_exits=return_all_exits
+            tokens, cache=cache, n_loops=n_loops, return_all_exits=return_all_exits, halt_tol=halt_tol
         )
         if return_all_exits:
             return out, new_cache

@@ -16,6 +16,7 @@ Kernel Index:
   K12b single_step_givens_cayley_fast — O(1) T=1 trig-free Cayley/Weierstrass SO(d) decode
   K13 titans_chunk_scan_fast          — Fused 2-layer Titans-MLP chunk scan + exact VJP
   K14 sinkhorn_knopp                  — Register-only 4x4 Birkhoff Sinkhorn-Knopp + exact VJP
+  K15 flash_topk_causal_fast          — O(L)-memory Flash-TopK Attention + O(L*K*D) Metal VJP
 """
 
 from .bsa_kernels import (
@@ -45,6 +46,7 @@ from .metal_delta import (
     single_step_givens_delta_fast,
     wy_chunk_scan_fast,
 )
+from .flash_topk_kernel import can_use_flash_topk, flash_topk_causal_fast, flash_topk_causal_reference
 from .sinkhorn_kernel import sinkhorn_knopp
 from .titans_kernels import can_use_titans_scan, titans_chunk_scan_fast
 
@@ -75,4 +77,7 @@ __all__ = [
     "can_use_titans_scan",
     "titans_chunk_scan_fast",
     "sinkhorn_knopp",
+    "can_use_flash_topk",
+    "flash_topk_causal_fast",
+    "flash_topk_causal_reference",
 ]

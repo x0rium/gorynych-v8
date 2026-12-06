@@ -47,6 +47,10 @@ class OmegaConfig:
     rope_base: float = 10000.0    # RoPE base theta (1_000_000.0 for 32K-1M BSA)
     bsa_block_size: int = 32      # Block size B for L2-resident Pre-RoPE summary index
     bsa_top_blocks: int = 0       # 0 -> pure O(1) SWA; >0 -> retrieve Top-K global blocks beyond W
+    use_sym_topk: bool = False    # Showdown 37 («Горыныч v8»): Replace BSA with K15 Exact Flash-TopK (NO RoPE!)
+    sym_topk_k: int = 16          # Exact Top-K winning keys (all L - K distractors === 0.000000!)
+    sym_topk_rel_dist: int = 8    # Local relative bias radius R (2R + 1 entries/head)
+    sym_topk_sym_frac: float = 0.5  # Role-Split SymInit fraction (50% Entity W_k=W_q + 50% Relational)
 
     # ------------------------------------------------------------------
     # 3. Residual Highway, Canon-AC & Depth Architecture (Showdowns 26-32)
@@ -97,6 +101,7 @@ class OmegaConfig:
     adaptive_depth: bool = False  # Showdown 36 (Breakthrough #4): Per-token adaptive halting K=1..n_loops
     adaptive_target_k: float = 1.6  # Target mean depth budget across tokens
     adaptive_budget_weight: float = 0.5  # Quadratic budget Lagrange multiplier
+    fprm_contractive: bool = False  # Showdown 37 (exp-pade FPRM-Damped): Krasnoselskii-Mann fixed-point loop!
 
     # ------------------------------------------------------------------
     # 6. Legacy / Ablation Flags (preserved for Showdowns 1-32 invariants)
@@ -153,6 +158,20 @@ class OmegaConfig:
         cfg.n_prelude = 2
         cfg.n_coda = 2
         cfg.n_loops = 2
+        return cfg
+
+    @classmethod
+    def gorynych_v8_45m(cls, vocab_size: int = 50257, n_mtp_heads: int = 0) -> "OmegaConfig":
+        """~45.1M active (+33.7M PLE) «Горыныч v8 (FPRM-Hydra)» (Showdown 37):
+        4x DeltaNet DK=128 + 1x Cayley SO(d) K12b [L1] + 1x Polar Titans-MLP [L5] + 2x K15 Exact Flash-TopK [L3,L7]
+        + 4-stream Sinkhorn mHC K14 + ResFormer Value-Residual + Allen-Zhu Canon-AC (NO RoPE, 0.000000 distractor tail!).
+        """
+        cfg = cls.gorynych_v7_45m(vocab_size=vocab_size, n_mtp_heads=n_mtp_heads)
+        cfg.x0_residual = False
+        cfg.use_sym_topk = True
+        cfg.sym_topk_k = 16
+        cfg.sym_topk_rel_dist = 8
+        cfg.sym_topk_sym_frac = 0.5
         return cfg
 
     @classmethod

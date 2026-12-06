@@ -25,12 +25,19 @@ from .blocks import (
     sinkhorn_knopp,
 )
 from .config import GorynychConfig, OmegaConfig
-from .kernels import PagedINT8BSACache, bsa_int8_flash_decode_fast, bsa_mean_score_fast
+from .kernels import (
+    PagedINT8BSACache,
+    bsa_int8_flash_decode_fast,
+    bsa_mean_score_fast,
+    flash_topk_causal_fast,
+)
 from .mixers import (
     HouseholderPadeMemory,
     LayerCache,
     SlidingWindowAttention,
     SWACache,
+    SymTopKAttention,
+    SymTopKCache,
     TitansCache,
     TitansMLPMemory,
 )
@@ -57,10 +64,13 @@ __all__ = [
     "sinkhorn_knopp",
     "HouseholderPadeMemory",
     "SlidingWindowAttention",
+    "SymTopKAttention",
     "TitansMLPMemory",
     "LayerCache",
     "SWACache",
+    "SymTopKCache",
     "TitansCache",
+    "flash_topk_causal_fast",
     "MTPHead",
     "Eagle3DraftModel",
     "PagedINT8BSACache",

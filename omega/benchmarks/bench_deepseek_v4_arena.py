@@ -357,6 +357,20 @@ def run_part_a(variants: list[str], steps: int = 2000, batch_size: int = 8, seq_
             cfg.jepa_lambda = 0.15
             model = Gorynych(cfg)
             lbl = "Showdown 33C Gorynych v7 + Decoupled Cosine LeJEPA v2 (SIGReg N(0,I) target, sg(tgt), lam=0.15)"
+        elif v == "gorynych_v8_symtopk":
+            cfg = GorynychConfig.gorynych_v8_45m(vocab_size=V, n_mtp_heads=0)
+            model = Gorynych(cfg)
+            lbl = "Showdown 37A Gorynych v8 (DeltaNet + Cayley + Titans + K15 Exact Flash-TopK K=16, NO RoPE!)"
+        elif v == "gorynych_v8_fprm":
+            cfg = GorynychConfig.gorynych_v8_45m(vocab_size=V, n_mtp_heads=0)
+            cfg.attn_res = True
+            cfg.n_prelude = 2
+            cfg.n_coda = 2
+            cfg.n_loops = 2
+            cfg.inkling_loop = True
+            cfg.fprm_contractive = True
+            model = Gorynych(cfg)
+            lbl = "Showdown 37B Gorynych v8 FPRM-Hydra (K15 Flash-TopK + FPRM-Damped Fixed-Point 12L from 8L)"
         else:
             raise ValueError(f"Unknown variant: {v}")
         results.append(run_lm_model(v, lbl, model, tr, va, enc, steps, batch_size, seq_len, lr, iq_limit, stiefel=stiefel))
