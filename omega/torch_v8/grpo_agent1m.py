@@ -81,7 +81,13 @@ def evaluate_agent1m_benchmark(
 ) -> dict:
     """Greedy evaluation on held-out MCP Tool-Calling + Long-Context RULER/SQuAD-v2 tasks."""
     model.eval()
-    tasks = eval_tasks if max_tasks is None else eval_tasks[:max_tasks]
+    if max_tasks is not None and max_tasks < len(eval_tasks):
+        tc_all = [t for t in eval_tasks if t["task_type"] == "tool_call"]
+        lq_all = [t for t in eval_tasks if t["task_type"] == "long_qa"]
+        half = max_tasks // 2
+        tasks = tc_all[:half] + lq_all[: max_tasks - half]
+    else:
+        tasks = eval_tasks
     tc_n, tc_json, tc_name, tc_exact, tc_rew = 0, 0, 0, 0, 0.0
     lq_n, lq_exact, lq_cont, lq_rew = 0, 0, 0, 0.0
 
@@ -134,6 +140,7 @@ def main():
     ap.add_argument("--lr", type=float, default=4.0e-5)
     ap.add_argument("--kl-beta", type=float, default=0.02)
     ap.add_argument("--eval-every", type=int, default=25)
+    ap.add_argument("--eval-tasks", type=int, default=80, help="Stratified held-out tasks for intermediate evals (final runs all)")
     args = ap.parse_args()
 
     device = torch.device("cuda")
@@ -162,7 +169,8 @@ def main():
     assert diff < 0.25, f"Cache parity drift too large: {diff}"
 
     t_ev0 = time.perf_counter()
-    base_res = evaluate_agent1m_benchmark(model, tok, eval_tasks, eos_id, device, max_new=args.max_new)
+    ev_n0 = None if args.eval_only else args.eval_tasks
+    base_res = evaluate_agent1m_benchmark(model, tok, eval_tasks, eos_id, device, max_tasks=ev_n0, max_new=args.max_new)
     print(
         f"[EVAL @ step 0 ({time.perf_counter()-t_ev0:.1f}s)] "
         f"MCP Tool: JSON={base_res['tool_valid_json']}% Name={base_res['tool_name_acc']}% Exact={base_res['tool_exact_acc']}% (R={base_res['tool_avg_reward']:.3f}) | "
@@ -280,7 +288,8 @@ def main():
             )
 
         if step % args.eval_every == 0 or step == args.steps:
-            ev = evaluate_agent1m_benchmark(model, tok, eval_tasks, eos_id, device, max_new=args.max_new)
+            ev_n = None if step == args.steps else args.eval_tasks
+            ev = evaluate_agent1m_benchmark(model, tok, eval_tasks, eos_id, device, max_tasks=ev_n, max_new=args.max_new)
             print(
                 f"  >>> [EVAL @ step {step:3d}] "
                 f"MCP Tool: JSON={ev['tool_valid_json']}% Name={ev['tool_name_acc']}% Exact={ev['tool_exact_acc']}% (R={ev['tool_avg_reward']:.3f}) | "

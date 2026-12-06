@@ -85,14 +85,19 @@ def _last_k_pad(x: torch.Tensor, k: int) -> torch.Tensor:
     return F.pad(x, (0, 0, k - T, 0)).contiguous()
 
 
-def _canon_step(canon, x1: torch.Tensor, buf: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    # x1: [B, 1, D], buf: [B, k-1, D] -> win [B, k, D] = [x_{t-(k-1)} .. x_t]; canon.w is [k, D] with w[0] on x_t!
+@torch.compile
+def _canon_step_fused(x1: torch.Tensor, buf: torch.Tensor, w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     win = torch.cat([buf, x1], dim=1)
-    w_rev = torch.flip(canon.w.to(x1.dtype), dims=[0]).unsqueeze(0)  # [1, k, D]
+    w_rev = torch.flip(w.to(x1.dtype), dims=[0]).unsqueeze(0)  # [1, k, D]
     y = (win * w_rev).sum(dim=1, keepdim=True)
     return x1 + y, win[:, 1:, :].contiguous()
 
 
+def _canon_step(canon, x1: torch.Tensor, buf: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    return _canon_step_fused(x1, buf, canon.w)
+
+
+@torch.compile
 def _dilconv_step(xn1: torch.Tensor, conv_w: torch.Tensor, conv_taps: tuple[int, ...], buf: torch.Tensor):
     # xn1: [B, 1, D], buf: [B, max_tap, D] storing [t-max_tap .. t-1]
     w = conv_w.to(xn1.dtype)
@@ -104,6 +109,23 @@ def _dilconv_step(xn1: torch.Tensor, conv_w: torch.Tensor, conv_taps: tuple[int,
     conv_delta = acc / (1.0 + acc.abs())
     new_buf = torch.cat([buf[:, 1:, :], xn1], dim=1).contiguous()
     return xn1 + conv_delta, conv_delta, new_buf
+
+
+@torch.compile
+def _delta_recurrence_fused(
+    S: torch.Tensor,
+    qf: torch.Tensor,
+    kf: torch.Tensor,
+    vf: torch.Tensor,
+    alpha: torch.Tensor,
+    beta: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    S_new = S * alpha[:, :, None, None]
+    pred = torch.einsum("bhkd,bhk->bhd", S_new, kf)
+    delta_v = beta[:, :, None] * (vf - pred)
+    S_new = S_new + torch.einsum("bhk,bhd->bhkd", kf, delta_v)
+    out = torch.einsum("bhkd,bhk->bhd", S_new, qf)
+    return out, S_new
 
 
 @torch.no_grad()
@@ -319,12 +341,8 @@ def decode_step_cached(model: GorynychTorch, tok_ids: torch.Tensor, caches: list
                 if mem.gated_decay
                 else torch.sigmoid(mem.decay_logits.float())[None, :].expand(B, H)
             )
-            S = lc.S * alpha[:, :, None, None]
-            pred = torch.einsum("bhkd,bhk->bhd", S, kf)
-            delta_v = beta[:, :, None] * (vf - pred)
-            S = S + torch.einsum("bhk,bhd->bhkd", kf, delta_v)
-            lc.S = S
-            out = torch.einsum("bhkd,bhk->bhd", S, qf).to(xn1.dtype).reshape(B, 1, mem.d_model)
+            out_f, lc.S = _delta_recurrence_fused(lc.S, qf, kf, vf, alpha, beta)
+            out = out_f.to(xn1.dtype).reshape(B, 1, mem.d_model)
             gla_out = mem.wo(out)
 
         elif lc.kind == "titans":
