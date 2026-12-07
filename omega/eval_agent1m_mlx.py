@@ -52,8 +52,10 @@ def greedy_generate_mlx(model: Gorynych, prompt_ids: list[int], eos_id: int, max
     if dt not in (mx.float16, mx.bfloat16, mx.float32):
         dt = mx.bfloat16
     cache = model.init_cache(batch_size=1, dtype=dt)
-    lg, cache = model(mx.array([prompt_ids], dtype=mx.int32), cache)
-    nxt = mx.argmax(lg[:, -1:, :], axis=-1).astype(mx.int32)
+    # Use forward_hidden + last-token projection so prefill NEVER materializes [1, T, 129280] (~1 GB)!
+    h, cache = model.forward_hidden(mx.array([prompt_ids], dtype=mx.int32), cache)
+    lg = model._project_logits(h[:, -1:, :])
+    nxt = mx.argmax(lg, axis=-1).astype(mx.int32)
     mx.eval(nxt)
     out = []
     for _ in range(max_new):
@@ -61,13 +63,15 @@ def greedy_generate_mlx(model: Gorynych, prompt_ids: list[int], eos_id: int, max
         out.append(tid)
         if tid == eos_id:
             break
-        lg, cache = model(nxt, cache)
-        nxt = mx.argmax(lg[:, -1:, :], axis=-1).astype(mx.int32)
+        h, cache = model.forward_hidden(nxt, cache)
+        lg = model._project_logits(h[:, -1:, :])
+        nxt = mx.argmax(lg, axis=-1).astype(mx.int32)
         mx.eval(nxt)
     return out
 
 
 def main():
+    mx.set_cache_limit(512 * 1024 * 1024)  # Cap MLX Metal pool to 512 MB (default on 64 GB Mac is 65 GB!)
     ap = argparse.ArgumentParser(description="MLX Agent-1M Eval & Showcase")
     ap.add_argument("--ckpt", type=str, required=True)
     ap.add_argument("--eval-jsonl", type=str, default=str(Path(__file__).resolve().parent / "data_agent1m/rlvr_eval.jsonl"))
