@@ -114,16 +114,19 @@ We want researchers and users to know **exactly** where a `1.0B`-token PoC shine
 ## Quickstart (Apple Silicon MLX)
 
 ```bash
-git clone <repo-url> && cd hydra-uma/omega
+git clone https://github.com/x0rium/gorynych-v8.git && cd gorynych-v8/omega
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python mlx numpy tokenizers
+uv pip install --python .venv/bin/python mlx numpy tokenizers huggingface_hub
 
 # MCP Tool-Calling + Lossless MTP-2 + 64K Exact Generation NIAH (< 1.8 GB total RAM!)
-.venv/bin/python demo_v8_agent1m.py --ckpt checkpoints/gorynych_v8_500m_agent1m_4k --mode all
+.venv/bin/python demo_v8_agent1m.py --hf-repo x0rium/Gorynych-v8-0.5B-Agent-1M --mode all
 
 # 1,000,000-Token Exact Generative NIAH (~4.5 GB total RAM on Apple Silicon)
-.venv/bin/python demo_v8_agent1m.py --ckpt checkpoints/gorynych_v8_500m_agent1m_4k --mode niah --length 1000000
+.venv/bin/python demo_v8_agent1m.py --hf-repo x0rium/Gorynych-v8-0.5B-Agent-1M --mode niah --length 1000000
 ```
+
+- **Code, Triton/FLA & 15 Apple Metal Kernels:** [github.com/x0rium/gorynych-v8](https://github.com/x0rium/gorynych-v8)
+- **Raw `1.0B` DCLM Base Checkpoint:** [x0rium/Gorynych-v8-0.5B-Base-1B](https://huggingface.co/x0rium/Gorynych-v8-0.5B-Base-1B)
 
 > **Tip for MLX on 64 GB+ Macs:** Always call `mx.set_cache_limit(512 * 1024 * 1024)` (already built into `demo_v8_agent1m.py` and `eval_agent1m_mlx.py`), otherwise MLX's default Metal buffer pool can retain up to `65 GB` of freed intermediate buffers across variable-length prompts.
 

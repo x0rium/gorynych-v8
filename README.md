@@ -8,7 +8,8 @@ Gorynych v8 is a 100% from-scratch research architecture combining:
 - **Sparse Padé-GLU MoE:** `16` fine-grained routed experts (`top-2`) + shared Padé-GLU expert (`512.9M` total / `~210M` active non-embedding)
 - **Built-in Lossless `MTP-2` Speculative Decoding** (`518/518` bit-matched `safetensors` keys between PyTorch CUDA and Apple Silicon MLX, **48/48 Metal GPU invariants passing**)
 
-- **HuggingFace Model Card (0.5B PoC):** [`docs/HF_MODEL_CARD_V8_05B.md`](docs/HF_MODEL_CARD_V8_05B.md)
+- **Weights (HuggingFace):** [`x0rium/Gorynych-v8-0.5B-Agent-1M`](https://huggingface.co/x0rium/Gorynych-v8-0.5B-Agent-1M) (post-trained flagship) · [`x0rium/Gorynych-v8-0.5B-Base-1B`](https://huggingface.co/x0rium/Gorynych-v8-0.5B-Base-1B) (raw `1.0B` DCLM base)
+- **Model Cards:** [`docs/HF_MODEL_CARD_V8_05B.md`](docs/HF_MODEL_CARD_V8_05B.md) · [`docs/HF_MODEL_CARD_V8_05B_BASE.md`](docs/HF_MODEL_CARD_V8_05B_BASE.md)
 - **Canonical Math & Kernel Spec:** [`docs/GORYNYCH_V7_SPEC.md`](docs/GORYNYCH_V7_SPEC.md)
 - **Experimental & Falsification Ledger:** [`docs/SHOWDOWNS.md`](docs/SHOWDOWNS.md)
 
@@ -86,18 +87,18 @@ hydra-uma/
 ## Quickstart (Apple Silicon MLX)
 
 ```bash
-cd omega
+git clone https://github.com/x0rium/gorynych-v8.git && cd gorynych-v8/omega
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python mlx numpy tiktoken tokenizers pyarrow requests
+uv pip install --python .venv/bin/python mlx numpy tiktoken tokenizers huggingface_hub
 
 # 1. Verify all 48 Metal GPU mathematical, causality & parity invariants
 .venv/bin/python tests/test_invariants.py
 
-# 2. Run one-command live demo (MCP Tool-Calling + lossless MTP-2 + 64K Exact NIAH in < 1.8 GB RAM!)
-.venv/bin/python demo_v8_agent1m.py --ckpt checkpoints/gorynych_v8_500m_agent1m_4k --mode all
+# 2. One-command live demo (auto-downloads from HuggingFace: MCP + lossless MTP-2 + 64K Exact NIAH in < 1.8 GB RAM!)
+.venv/bin/python demo_v8_agent1m.py --hf-repo x0rium/Gorynych-v8-0.5B-Agent-1M --mode all
 
 # 3. Run the 1,000,000-token exact generative NIAH benchmark (~4.5 GB total RAM on Apple Silicon)
-.venv/bin/python demo_v8_agent1m.py --ckpt checkpoints/gorynych_v8_500m_agent1m_4k --mode niah --length 1000000
+.venv/bin/python demo_v8_agent1m.py --hf-repo x0rium/Gorynych-v8-0.5B-Agent-1M --mode niah --length 1000000
 
 # 4. Reproduce the full 320-task held-out MCP + Long-QA evaluation (~47s in ~1.2 GB RAM)
 .venv/bin/python eval_agent1m_mlx.py --ckpt checkpoints/gorynych_v8_500m_agent1m_4k --max-tasks 320

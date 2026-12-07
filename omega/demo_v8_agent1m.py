@@ -198,13 +198,18 @@ def main():
     mx.set_cache_limit(256 * 1024 * 1024)  # Hard 256 MB Metal pool cap (prevents 65 GB macOS pool bloat!)
     ap = argparse.ArgumentParser(description="One-command live Apple Silicon demo for Gorynych-v8-0.5B-Agent-1M")
     ap.add_argument("--ckpt", type=str, default=str(Path(__file__).resolve().parent / "checkpoints/gorynych_v8_500m_agent1m_4k"))
+    ap.add_argument("--hf-repo", type=str, default="", help="Optional HuggingFace repo ID to auto-download (e.g. x0rium/Gorynych-v8-0.5B-Agent-1M)")
     ap.add_argument("--mode", type=str, choices=("all", "mcp", "niah"), default="all")
     ap.add_argument("--length", type=int, default=65536, help="Context length for --mode niah/all (e.g. 16384, 65536, 262144, 1000000)")
     ap.add_argument("--rec-scale", type=float, default=None, help="Optional 0%-RoPE log-recency scale override (auto: 1.0 <=64K, 0.25 >64K)")
     ap.add_argument("--quant-bits", type=int, default=0, help="0=BF16 (1.03 GB), 4=4-bit MLX (0.72 GB)")
     args = ap.parse_args()
 
-    ckpt_dir = Path(args.ckpt)
+    if args.hf_repo:
+        from huggingface_hub import snapshot_download
+        ckpt_dir = Path(snapshot_download(repo_id=args.hf_repo))
+    else:
+        ckpt_dir = Path(args.ckpt)
     t0 = time.perf_counter()
     model, tok, eos_id = load_model(ckpt_dir, quant_bits=args.quant_bits)
     tag = f"{args.quant_bits}-bit" if args.quant_bits > 0 else "BF16"
