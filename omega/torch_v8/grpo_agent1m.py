@@ -209,7 +209,10 @@ def main():
         p.requires_grad_(False)
     shutil.copy2(sft_dir / "tokenizer.json", out_dir / "tokenizer.json")
 
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.0, fused=True)
+    # FP32 Master-Weight Fused AdamW: eliminates BF16 ULP underflow for lr=1e-5..5e-5 while keeping model BF16 fast!
+    model_params = [p for p in model.parameters() if p.requires_grad]
+    master_params = [p.detach().float().clone().requires_grad_(True) for p in model_params]
+    opt = torch.optim.AdamW(master_params, lr=args.lr, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.0, fused=True)
     rng = random.Random(2026)
     rng.shuffle(train_tasks)
 
@@ -286,7 +289,9 @@ def main():
         last_pg = 0.0
         last_kl = 0.0
         last_clip_frac = 0.0
+        last_gnorm = 0.0
         for ppo_ep in range(args.ppo_epochs):
+            model.zero_grad(set_to_none=True)
             opt.zero_grad(set_to_none=True)
             ep_pg = 0.0
             ep_kl = 0.0
@@ -321,15 +326,23 @@ def main():
 
             if step == 1 and ppo_ep == 0:
                 print(f"  [SANITY CHECK @ step 1 ep 0] Exact policy==ref KL = {ep_kl:.6f} (must be ~0.0000!)", flush=True)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            for mp, p in zip(master_params, model_params):
+                if p.grad is not None:
+                    mp.grad = p.grad.float()
+            gnorm = float(torch.nn.utils.clip_grad_norm_(master_params, 1.0).item())
             opt_step += 1
             cur_lr = args.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * opt_step / max(1, total_opt_steps))))
             for pg_opt in opt.param_groups:
                 pg_opt["lr"] = cur_lr
             opt.step()
+            with torch.no_grad():
+                for mp, p in zip(master_params, model_params):
+                    p.copy_(mp.to(p.dtype))
+            model.zero_grad(set_to_none=True)
             opt.zero_grad(set_to_none=True)
             last_pg = ep_pg
             last_kl = ep_kl
+            last_gnorm = gnorm
             last_clip_frac = 100.0 * n_clipped_ep / max(1, n_toks_ep)
 
         if step % 5 == 0:
@@ -342,7 +355,7 @@ def main():
             vram_gb = torch.cuda.max_memory_allocated(device) / 1e9
             print(
                 f"  RLVR step {step:3d}/{args.steps} (opt={opt_step:3d}) | R_avg={avg_r:.3f} | pg={last_pg:+.4f} | kl={last_kl:.4f} "
-                f"| clip={last_clip_frac:4.1f}% | DAPO={keep_pct:4.1f}% ({dapo_kept}/{dapo_kept+dapo_skipped}) | VRAM={vram_gb:.1f}GB | {dt/60:5.1f}m",
+                f"| gnorm={last_gnorm:.2f} | clip={last_clip_frac:4.1f}% | DAPO={keep_pct:4.1f}% ({dapo_kept}/{dapo_kept+dapo_skipped}) | VRAM={vram_gb:.1f}GB | {dt/60:5.1f}m",
                 flush=True,
             )
 
