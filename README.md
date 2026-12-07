@@ -1,33 +1,66 @@
-# Горыныч v7 / HYDRA-Ω
+# Gorynych v8 (Горыныч v8) / HYDRA-Ω
 
-**L2-Cache-First Post-Transformer LLM & `1,000,000`-Token Apple Silicon Engine** built on MLX + **14 custom fused Apple Metal GPU kernels**:  
-**`DeltaNet (DK=128)`** + **Trig-Free Cayley `Givens SO(d)`** + **Nonlinear `Titans-MLP` + Surprise Momentum** + **Pre-RoPE `NoPE INT8 Flash-BSA`** + **4-Stream Sinkhorn–Knopp `mHC`** + **`ResFormer Value-Residual`** + **`Allen-Zhu Canon-AC`** + **Layer-2 `PLE`** + **Zero-Matrix `Butterfly-2 Padé MoE`** + **Optional `Inkling` Cross-Pass Looped Core & `MTP-2` Speculative Decoding** + **`MuonAdamW`**.
+**0%-RoPE Hybrid Post-Transformer Architecture with `1,000,000`-Token Exact Retrieval in `4.5 GB` RAM & 1-to-1 CUDA Triton/FLA ↔ Apple Silicon MLX Parity**
 
+Gorynych v8 is a 100% from-scratch research architecture combining:
+- **Zero RoPE** (`SymTopKAttention`, `K=16` exact sparse cosine attention with role-split symmetric QK-init & log-recency) — eliminating periodic positional decay at `100×–1,000×` out-of-distribution context lengths
+- **O(1)-state Recurrent Backbone:** `Householder DeltaNet` (FLA Triton Tensor-Core / custom Apple Metal) + **`Polar Titans-MLP`** (5-step Newton-Schulz fast-weight memory with surprise momentum) + **4-stream Sinkhorn–Knopp `mHC`** + **`ResFormer Value-Residual`** + **`Canon-AC`** causal depthwise convs
+- **Sparse Padé-GLU MoE:** `16` fine-grained routed experts (`top-2`) + shared Padé-GLU expert (`512.9M` total / `~210M` active non-embedding)
+- **Built-in Lossless `MTP-2` Speculative Decoding** (`518/518` bit-matched `safetensors` keys between PyTorch CUDA and Apple Silicon MLX, **48/48 Metal GPU invariants passing**)
+
+- **HuggingFace Model Card (0.5B PoC):** [`docs/HF_MODEL_CARD_V8_05B.md`](docs/HF_MODEL_CARD_V8_05B.md)
 - **Canonical Math & Kernel Spec:** [`docs/GORYNYCH_V7_SPEC.md`](docs/GORYNYCH_V7_SPEC.md)
-- **Full 32-Showdown Experimental & Falsification Ledger:** [`docs/SHOWDOWNS.md`](docs/SHOWDOWNS.md)
-- **Implementation Guide & Benchmarks:** [`omega/README.md`](omega/README.md)
+- **Experimental & Falsification Ledger:** [`docs/SHOWDOWNS.md`](docs/SHOWDOWNS.md)
 
 ---
 
-## Verified 2026 Frontier Results (Single Apple M5 Max, 16 MB L2, 64 GB UMA)
+## Flagship PoC: `Gorynych-v8-0.5B-Agent-1M` (`$28` Pretrain + `$0` Local Post-Train)
 
-### 1. From-Scratch 2026 Frontier Arena (`45M` Active, `16.4M` FineWeb-Edu, `T=1024`, `seed=2026`, `MuonAdamW`)
+Trained **entirely from scratch** on **`1.0B` tokens** of English DCLM at `T = 1,024` (`2h 10m` on `8× RTX 5090`, `$28` total compute), followed by a **`$0` local post-training pipeline on a single RTX 4090 (24 GB)**:
+1. **Phase 1 — Response-Masked SFT + `MTP-2` + 15% DCLM Replay** (`25 min`, `20.4k` examples: `Toucan-1.5M` MCP tool-calling + `SQuAD-v2` packed multi-doc QA w/ unanswerables + procedural `RULER-2026`).
+2. **Phase 2 — `Dr.GRPO + DAPO` (Clip-Higher `[0.80, 1.28]`, FP32 master weights, zero-drop exact MoE, frozen SFT `k3` KL anchor)** with 100%-deterministic MCP & Long-QA verifiers.
+3. **Phase 3 — 18-Minute `4K` Long-RULER + MCP + DCLM Extension** (`Val 4K Needle NLL: 1.217 → 0.0094`).
 
-| Architecture | Active | Train / Decode | `Val@1K` | `Val@4K` | **`Val@8K` (`8×`)** | **`HellaSwag`** | **`LAMBADA` (`ppl`)** | **`S_4` `8× / 16×`** |
-|---|---:|---|---:|---:|---:|---:|---:|---:|
-| `DeepSeek-V4-Mini` (`MLA + mHC + Engram`) | `48.95M` | `38.1k` / `118.4` | `79.12` | `154.31` | `300.04` (collapse) | `31.0%` | `3.5%` (`2194.9`) | `5.1%` / `4.8%` |
-| **`Горыныч v7`** (flat 8L, `+VRes + Canon-AC`) 🏆 | **`45.12M`** (`-8%`) | **`32.6k`** / `260–390*` | **`69.00`** (`-10.12`) | 🏆 **`68.89`** | **`61.32`** (`4.89×`) | `34.5%` | 🏆 **`6.5%` (`1038.7`)** | 🏆 **`100%` / `97.3%`** |
-| **`Горыныч v7 Inkling-Looped`** (`12L` from `8L`) 🏆 | **`45.39M`** (`-7%`) | `20.9k` / `86.2` | 🏆 **`68.60`** (`-10.52`) | `69.40` | 🏆 **`61.04`** (**`4.92×`!**) | 🏆 **`35.5%`** | `6.0%` (`1168.0`) | — |
+### 1. Zero-Shot `16K → 1,000,000` Exact Generative NIAH (Apple M5 Max, MLX BF16, 100%-Unique Unseen Haystack)
 
-*\*`390.5 tok/s` with 100% bit-exact `MTP-2` Speculative Decoding (`1.42×`, `acc = 2.69/3`, `3.30×` faster than `DeepSeek-V4-Mini`).*
+Needle planted at **10% depth** (`90%` distance back) inside a 100%-unique non-repeating unseen text haystack. Zero RoPE; beyond `64K` we apply closed-form **0%-RoPE Log-Recency Scaling** (`rec_scale`, leaving short context `< 4K` untouched at `1.00`):
 
-### 2. Zero-Tokenizer Raw UTF-8 Byte Arena (`enwik8`, `V=256`, `32.8 MB`, `23.2M` Active)
-- **`Горыныч v6 Hybrid + mHC Byte`** crushes `DeepSeek-V4-Mini Byte` by **`-0.0937 bpb` @ `2K` (`1.3941` vs `1.4878`)**, improves monotonically to **`1.3753 bpb` @ `16K` (`8×`, vs `DeepSeek-V4` collapse `2.9901` = `3.06×` lower byte-ppl!)**, and doubles **`Byte-NIAH 2K` (`88.9%` vs `44.4%`)**.
-- **`H-Net Byte`** (`14L, R=4.0`, exact `O(log M)` parallel EMA) achieves `57.9 kB/s` train and **`511.6 B/s` streaming decode (`3.40×` faster via `76.6%` 0-FLOP Core skip)** with organic EN (`4.00×`) & zero-shot RU (`4.31×`) morpheme chunking.
+| Context Length | Extrapolation vs Pretrain (`1K`) | Needle Distance | `rec_scale` | Generated vs Gold | Exact | Decode Speed | Total Mac RAM (`Active + Cache`) |
+|---:|---:|---:|---:|---|---:|---:|---:|
+| **`16,384`** | `16×` | `14,721` tok | `1.00` (raw) | `'749281'` == `'749281'` | **True** | `107.5 tok/s` | **`1.13 GB`** |
+| **`65,536`** | `64×` | `58,958` tok | `1.00` (raw) | `'381946'` == `'381946'` | **True** | `88.0 tok/s` | **`1.43 GB`** |
+| **`262,144`** | `256×` | `235,905` tok | `0.25–0.35` | `'905173'` == `'905173'` | **True** | `30.9 tok/s` | **`2.91 GB`** (`2.64 + 0.27`) |
+| **`1,000,000`** | **`~1,000×`** | **`899,975` tok** | `0.25` | **`'624819'` == `'624819'`** | **True** | **`41.1 tok/s`** | **`4.52 GB`** (`4.25 + 0.27`) |
 
-### 3. `1,000,000`-Token (`1M`) Surgical Metal Transplants (`omega/transplants/`)
-- **«Горыныч 35B-A3B v4.5»** (`4-bit`, `3B` active, `29.2 GB` UMA): **`1,000,000`** real Russian Wikipedia NIAH **`HIT @ 55.5 tok/s`** (`9.82 GB` KV cache); sweeps stock `Qwen4-35B-4bit` on 400 Zero-Shot IQ + 40 StateTrack (`AVG-4 IQ 71.0% → 74.25%`, `ARC-C 55% → 60%`, `StateTrack 65% → 80%`); live `TTT-Padé` (`0.71–1.38s`, `-52.5%` unseen spec PPL, `0.0000` rollback); live OpenAI-compatible FastAPI server (`omega/transplants/serve_gorynych_35b.py`).
-- **«Горыныч-0.65B»** (`BF16`): **`1,000,000`** Russian Wikipedia NIAH **`HIT @ 160.8 tok/s`** (`5.87 GB` KV cache).
+*(CUDA `eval_public_benchmarks.py` also confirms `100.0%` exact NIAH across `1K / 4K / 16K / 32K` with `+6.92 nats` @ 16K and `+6.50 nats` @ 32K.)*
+
+### 2. Post-Training Progression (`320` Held-Out Tasks on M5 Max MLX) & Official `lm-eval` (`limit=500`, 0-Shot)
+
+| Metric | **Base `1.0B` DCLM** | **+ Phase 1 SFT** | **+ Phase 2 Dr.GRPO+DAPO** | **+ 4K Ext (`Final`)** | Reference (`Pythia-410M`, **`300B` tok**) |
+|---|---:|---:|---:|---:|---:|
+| **MCP Valid JSON (`120` tasks)** | `0.83%` | `89.17%` | **`99.17%`** | `95.83%` | — |
+| **Long-Context Exact (`200` tasks)** | `0.00%` | `57.50%` | `58.50%` *(62.5% CUDA)* | **`63.00%`** (`65.0%` cont.) | — |
+| **Combined Verifier Score (`n=320`)** | `0.0394` | `0.6106` | `0.6269` *(0.6444 CUDA)* | **`0.6426`** | — |
+| **`MTP-2` Lossless MCP Decode (M5 Max)** | `307.5 tok/s` *(prose)* | `245.0` (`289` 4-bit) | **`251.2 tok/s`** (`1.94×`) | **`248.6 tok/s`** (`1.69×`, `exact=True`) | — |
+| **`HellaSwag`** (`lm-eval` 0-shot) | `42.0%` | — | `42.6%` | **`42.8%`** | `40.6%` *(300× more data)* |
+| **`ARC-Easy`** (`lm-eval` 0-shot) | `46.2%` | — | `46.8%` | **`47.0%`** | `45.6%` *(300× more data)* |
+| **`PIQA`** (`lm-eval` 0-shot) | `61.8%` | — | `62.8%` | **`63.0%`** | `67.2%` |
+| **`BoolQ`** (`lm-eval` 0-shot) | `56.0%` | — | **`59.6%`** | `58.8%` | `60.4%` |
+| **`WinoGrande`** (`lm-eval` 0-shot) | `53.4%` | — | `53.2%` | `52.4%` | `53.8%` |
+
+### 3. Honest Scope & Current Limitations
+This checkpoint is an **architectural Proof-of-Concept trained on only `1.0B` pretraining tokens** (for context, `Qwen2.5-0.5B` was trained on `18,000B` tokens — `18,000×` more data):
+- **Strong today:** `16K–1M` exact factual/passcode retrieval in `< 4.6 GB` RAM, `96–99%` syntactically valid MCP JSON on in-distribution schemas, lossless `250–307 tok/s` `MTP-2` on Apple Silicon, and `300×` data-efficiency against `Pythia-410M` on `HellaSwag`/`ARC-E`.
+- **Not yet ready for production chat/coding:** zero-shot generalization to brand-new custom tool schemas is still limited (`~54–56%` tool selection accuracy on multi-tool Toucan prompts), free-form greedy generation loops without repetition penalty, and Russian/multilingual coverage is minimal because DCLM pretraining is English-only.
+- **Next milestone:** scaling this verified architecture to **`50B–200B` tokens (`0.5B` and `2B-A0.5B`)** via open-research compute grants.
+
+---
+
+## Earlier Verified Frontier Benchmarks (Gorynych v7 & 35B Transplants)
+
+- **From-Scratch `45M` Arena (`16.4M` FineWeb-Edu, `T=1024`, `MuonAdamW`):** `Gorynych v7` (`45.1M`) beats `DeepSeek-V4-Mini` (`49.0M`, `MLA + mHC + Engram`) by **`-10.12` PPL @ `1K`** (`69.00` vs `79.12`), improves to **`61.32` @ `8K`** (vs `DeepSeek-V4` collapse `300.04` = **`4.89×`** better), reaches **`100% / 97.3%` on `S_4` `8×/16×`**, and decodes at **`390.5 tok/s` (`MTP-2`, bit-exact)**.
+- **Zero-Tokenizer Raw UTF-8 Byte Arena (`enwik8`, `V=256`):** `Gorynych v6 Byte` beats `DeepSeek-V4-Mini Byte` by **`-0.0937 bpb` @ `2K`** and `3.06×` lower byte-PPL @ `16K`.
+- **`1M` Surgical Metal Transplants (`omega/transplants/`):** `Gorynych 35B-A3B v4.5` (`4-bit`, `29.2 GB` UMA) hits **`1,000,000`-token Russian Wikipedia NIAH @ `55.5 tok/s`** (`9.82 GB` KV) and improves stock `Qwen4-35B-4bit` (`AVG-4 IQ 71.0% → 74.25%`, `StateTrack 65% → 80%`).
 
 ---
 
@@ -35,40 +68,37 @@
 
 ```text
 hydra-uma/
-├── README.md                  # Project overview & headline benchmarks
+├── README.md                          # Project overview & headline benchmarks
 ├── docs/
-│   ├── GORYNYCH_V7_SPEC.md    # Canonical mathematical & 14-Metal-kernel specification
-│   ├── SHOWDOWNS.md           # Complete Showdowns 1–32 experimental & falsification ledger
-│   └── archive/               # Phase-1 C/AMX design notes
-├── omega/                     # Active Apple Silicon MLX + 14 Custom Metal GPU Kernels
-│   ├── hydra_omega/           # Pure from-scratch «Горыныч v7» package
-│   ├── transplants/           # Surgical Qwen3.5 (0.65B) & Qwen4 (35B-A3B v4.5) Metal transplants
-│   ├── benchmarks/            # Active 2026 frontier benchmarks (+ archive/ for early runs)
-│   ├── tests/                 # 40 strict GPU mathematical, causality & Metal VJP invariants
-│   └── train*.py / eval_iq.py / generate.py
-└── archive/
-    └── phase1_c/              # Archived Phase-1 pure-C / AMX research prototypes
+│   ├── HF_MODEL_CARD_V8_05B.md        # Ready-to-publish HuggingFace Model Card for Gorynych-v8-0.5B-Agent-1M
+│   ├── GORYNYCH_V7_SPEC.md            # Canonical mathematical & 15-Metal-kernel specification
+│   └── SHOWDOWNS.md                   # Experimental & falsification ledger
+└── omega/
+    ├── hydra_omega/                   # Apple Silicon MLX + 15 Custom Metal GPU Kernels (K15 Flash-TopK)
+    ├── torch_v8/                      # 1-to-1 PyTorch CUDA/Triton/FLA mirror + SFT + Dr.GRPO/DAPO + 4K Ext
+    ├── demo_v8_agent1m.py             # One-command live Apple Silicon demo (MCP + MTP-2 + 64K/1M NIAH)
+    ├── eval_agent1m_mlx.py            # 320-task held-out MCP + Long-QA evaluator (BF16 & 4-bit MLX)
+    ├── transplants/                   # Surgical 35B-A3B v4.5 & 0.65B Metal transplants
+    ├── benchmarks/                    # Controlled frontier arenas
+    └── tests/                         # 48 strict GPU mathematical, causality & Metal VJP invariants
 ```
 
-## Quickstart
+## Quickstart (Apple Silicon MLX)
 
 ```bash
 cd omega
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python mlx numpy tiktoken tokenizers pyarrow requests
 
-# 1. Verify all 40 GPU mathematical & Metal kernel invariants
+# 1. Verify all 48 Metal GPU mathematical, causality & parity invariants
 .venv/bin/python tests/test_invariants.py
 
-# 2. Run 2026 Frontier Arena (Gorynych v7 vs DeepSeek-V4-Mini)
-.venv/bin/python benchmarks/bench_deepseek_v4_arena.py --part a --variants gorynych_v7_canon --steps 2000
+# 2. Run one-command live demo (MCP Tool-Calling + lossless MTP-2 + 64K Exact NIAH in < 1.8 GB RAM!)
+.venv/bin/python demo_v8_agent1m.py --ckpt checkpoints/gorynych_v8_500m_agent1m_4k --mode all
 
-# 3. Train & evaluate from-scratch 125M model on FineWeb-Edu
-.venv/bin/python fetch_iq_data.py --shards 2
-.venv/bin/python train_125m.py --tokens-m 50.0 --batch 8 --seq-len 1024
-.venv/bin/python eval_iq.py checkpoints/fineweb_edu/hydra_v6_128m.safetensors --limit 800 --niah
+# 3. Run the 1,000,000-token exact generative NIAH benchmark (~4.5 GB total RAM on Apple Silicon)
+.venv/bin/python demo_v8_agent1m.py --ckpt checkpoints/gorynych_v8_500m_agent1m_4k --mode niah --length 1000000
 
-# 4. Run «Горыныч 35B-A3B v4.5» chat, OpenAI API server, or 1M RU Wiki NIAH
-.venv/bin/python transplants/run_gorynych_35b.py --v4 --chat
-.venv/bin/python transplants/serve_gorynych_35b.py --v4 --port 8000
+# 4. Reproduce the full 320-task held-out MCP + Long-QA evaluation (~47s in ~1.2 GB RAM)
+.venv/bin/python eval_agent1m_mlx.py --ckpt checkpoints/gorynych_v8_500m_agent1m_4k --max-tasks 320
 ```

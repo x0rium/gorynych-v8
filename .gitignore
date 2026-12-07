@@ -7,3 +7,5 @@ models/
 .DS_Store
 *.swp
 .env*
+docs/GRANT_PROPOSALS_2026.md
+docs/private/
