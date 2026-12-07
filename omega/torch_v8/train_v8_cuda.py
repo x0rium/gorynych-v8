@@ -198,8 +198,8 @@ def broadcast_moe_biases(model: GorynychTorch, world_size: int) -> None:
 def main():
     ap = argparse.ArgumentParser(description="Train Gorynych v8-0.5B from DeepSeek-671B DCLM/Reasoning Logits")
     ap.add_argument("--dataset", type=str, default="dclm", choices=["dclm", "reasoning", "qwen235b"])
-    ap.add_argument("--out-dir", type=str, default="/home/x0rium/hydra-v8/checkpoints/gorynych_v8_500m_dclm")
-    ap.add_argument("--shard-dir", type=str, default="/home/x0rium/hydra-v8/shards_dclm")
+    ap.add_argument("--out-dir", type=str, default="checkpoints/gorynych_v8_500m_dclm")
+    ap.add_argument("--shard-dir", type=str, default="shards_dclm")
     ap.add_argument("--n-layers", type=int, default=12)
     ap.add_argument("--d-model", type=int, default=1024)
     ap.add_argument("--seq-len", type=int, default=1024)

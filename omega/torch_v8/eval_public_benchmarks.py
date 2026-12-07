@@ -9,7 +9,7 @@ Runs:
 
 Usage:
   python torch_v8/eval_public_benchmarks.py \
-      --ckpt /home/x0rium/hydra-v8/checkpoints/gorynych_v8_500m_dclm_100m \
+      --ckpt checkpoints/gorynych_v8_500m_agent1m_4k \
       --tasks lambada_openai,hellaswag,piqa,arc_easy,arc_challenge,winogrande \
       --niah-lengths 1024,2048,4096,8192,16384
 """

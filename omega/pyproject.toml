@@ -1,11 +1,14 @@
 [project]
-name = "hydra-omega"
-version = "0.3.0"
-description = "HYDRA-Omega v3: Post-Transformer LLM (NoPE + Multi-Scale Householder Padé-Delta + 2-Stage Butterfly FWHT2 + Muon) on Apple MLX"
+name = "gorynych-v8"
+version = "0.8.0"
+description = "Gorynych v8: 0%-RoPE Hybrid Post-Transformer (DeltaNet + Polar Titans + Sparse Flash-TopK + Padé-MoE + MTP-2) with 1:1 CUDA<->Apple Silicon MLX parity"
 requires-python = ">=3.11"
 dependencies = [
-    "mlx>=0.20.0",
+    "mlx>=0.26.0",
     "numpy>=1.26.0",
+    "tokenizers>=0.20.0",
+    "safetensors>=0.4.5",
+    "huggingface_hub>=0.26.0",
     "tiktoken>=0.7.0",
 ]
 

@@ -140,10 +140,10 @@ def eval_sft_val(model: GorynychTorch, val_batches: list[list[tuple[list[int], i
 
 def main():
     ap = argparse.ArgumentParser(description="Phase 1 SFT + MTP-2 + DCLM Replay for Gorynych v8-0.5B-Agent-1M")
-    ap.add_argument("--init-ckpt", type=str, default="/home/x0rium/hydra-v8/checkpoints/gorynych_v8_500m_1b_dclm")
-    ap.add_argument("--data-dir", type=str, default="/home/x0rium/hydra-v8/data_agent1m")
-    ap.add_argument("--out-dir", type=str, default="/home/x0rium/hydra-v8/checkpoints/gorynych_v8_500m_agent1m_sft")
-    ap.add_argument("--dclm-shard", type=str, default="/home/x0rium/hydra-v8/shards_dclm/data/train-00000-of-01377.parquet")
+    ap.add_argument("--init-ckpt", type=str, default="checkpoints/gorynych_v8_500m_1b_dclm")
+    ap.add_argument("--data-dir", type=str, default="data_agent1m")
+    ap.add_argument("--out-dir", type=str, default="checkpoints/gorynych_v8_500m_agent1m_sft")
+    ap.add_argument("--dclm-shard", type=str, default="shards_dclm/data/train-00000-of-01377.parquet")
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--seq-len", type=int, default=2048)
     ap.add_argument("--batch-size", type=int, default=2)

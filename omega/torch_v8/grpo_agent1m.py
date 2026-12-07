@@ -143,9 +143,9 @@ def evaluate_agent1m_benchmark(
 
 def main():
     ap = argparse.ArgumentParser(description="Phase 2 Dr.GRPO + DAPO (Clip-Higher) RLVR for Gorynych v8-0.5B-Agent-1M")
-    ap.add_argument("--sft-ckpt", type=str, default="/home/x0rium/hydra-v8/checkpoints/gorynych_v8_500m_agent1m_sft")
-    ap.add_argument("--data-dir", type=str, default="/home/x0rium/hydra-v8/data_agent1m")
-    ap.add_argument("--out-dir", type=str, default="/home/x0rium/hydra-v8/checkpoints/gorynych_v8_500m_agent1m_rlvr")
+    ap.add_argument("--sft-ckpt", type=str, default="checkpoints/gorynych_v8_500m_agent1m_sft")
+    ap.add_argument("--data-dir", type=str, default="data_agent1m")
+    ap.add_argument("--out-dir", type=str, default="checkpoints/gorynych_v8_500m_agent1m_rlvr")
     ap.add_argument("--eval-only", action="store_true")
     ap.add_argument("--steps", type=int, default=80, help="Outer rollout steps (x ppo_epochs optimizer updates!)")
     ap.add_argument("--groups-per-step", type=int, default=4)

@@ -443,8 +443,8 @@ def build_ruler_2026_examples(uniq_paras: list[str], n_examples: int = 5500, rng
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out-dir", type=str, default="/home/x0rium/hydra-v8/data_agent1m")
-    ap.add_argument("--cache-dir", type=str, default="/home/x0rium/hydra-v8/hf_posttrain_cache")
+    ap.add_argument("--out-dir", type=str, default="data_agent1m")
+    ap.add_argument("--cache-dir", type=str, default="hf_posttrain_cache")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
